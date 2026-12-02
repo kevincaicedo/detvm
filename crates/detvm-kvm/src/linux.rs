@@ -11,7 +11,7 @@ use detvm_boot::cpuid::CpuidEntry;
 use detvm_boot::linux::BootError;
 use detvm_boot::long_mode::{LongMode, Segment};
 use detvm_boot::{GuestMemory, OutOfRange};
-use detvm_core::{Exit, Regs, Vcpu};
+use detvm_core::{Exit, MsrReply, Regs, StateBytes, StatePart, Vcpu, msr};
 
 use crate::sys;
 
@@ -26,6 +26,30 @@ const PAGE_LEN: usize = 4096;
 /// uses. A modern CPU runs real-mode code without touching them, and on AMD the call does
 /// nothing, but the KVM documentation asks for it on every Intel host.
 const TSS_ADDR: libc::c_ulong = 0xFFFB_D000;
+
+/// The size of the floating-point and vector state when the kernel does not say: one page.
+const XSAVE_LEN: usize = 4096;
+
+/// Where the header of an `XSAVE` area starts: after the 512 bytes that hold the x87 and SSE
+/// registers.
+const XSAVE_HEADER: usize = 512;
+
+/// Where the registers beyond SSE start in an `XSAVE` area: after the 64-byte header.
+const XSAVE_EXTENDED: usize = 576;
+
+/// The largest range of register numbers one entry of the filter covers here. The kernel
+/// allows more. Our lists are short and close together.
+const FILTER_RANGE_SPAN: u32 = 4096;
+
+/// What became of the VM's virtual performance counters.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Pmu {
+    /// This host gives no guest any: there was nothing to switch off.
+    #[default]
+    AbsentOnHost,
+    /// The host would have given the guest counters, and detvm switched them off.
+    SwitchedOff,
+}
 
 /// What can go wrong between this crate and KVM.
 #[derive(Debug)]
@@ -52,6 +76,8 @@ pub enum Error {
     ImageTooLarge(usize),
     /// The page shared with the kernel describes an exit we cannot make sense of.
     BadRunPage(&'static str),
+    /// This kernel's KVM lacks something detvm cannot do without.
+    Missing(&'static str),
     /// The kernel to boot could not be loaded into guest memory.
     Boot(BootError),
 }
@@ -73,6 +99,7 @@ impl fmt::Display for Error {
                 write!(f, "a flat image of {len} bytes does not fit below 64 KiB")
             }
             Self::BadRunPage(what) => write!(f, "the shared run page is not as expected: {what}"),
+            Self::Missing(what) => write!(f, "this kernel's KVM cannot {what}"),
             Self::Boot(error) => write!(f, "{error}"),
         }
     }
@@ -170,6 +197,41 @@ impl Kvm {
             })
             .collect())
     }
+}
+
+/// Sorts register numbers into groups that lie close together, with one bitmap per group:
+/// the first number of the group, and a bitmap in which bit n stands for that number plus n.
+/// A one allows the register.
+fn filter_groups(allowed: &[u32]) -> Vec<(u32, Vec<u8>)> {
+    let mut indexes = allowed.to_vec();
+    indexes.sort_unstable();
+    indexes.dedup();
+
+    let mut groups: Vec<(u32, Vec<u8>)> = Vec::new();
+    for index in indexes {
+        match groups.last_mut() {
+            Some((base, bitmap)) if index - *base < FILTER_RANGE_SPAN => {
+                let bit = (index - *base) as usize;
+                if bitmap.len() <= bit / 8 {
+                    bitmap.resize(bit / 8 + 1, 0);
+                }
+                bitmap[bit / 8] |= 1 << (bit % 8);
+            }
+            _ => groups.push((index, vec![1])),
+        }
+    }
+    // The kernel reads a bitmap in units of eight bytes, so each is filled up to a whole
+    // number of them. The added bits are zero: registers that stay denied.
+    for (_, bitmap) in &mut groups {
+        bitmap.resize(bitmap.len().next_multiple_of(8), 0);
+    }
+    groups
+}
+
+/// Asks whether the kernel has a capability. Zero means no. What another number means
+/// depends on the capability.
+fn check_extension(fd: &OwnedFd, capability: u32) -> Result<i32, Error> {
+    ioctl(fd, "KVM_CHECK_EXTENSION", sys::KVM_CHECK_EXTENSION, libc::c_ulong::from(capability))
 }
 
 fn empty_cpuid_table() -> Box<sys::kvm_cpuid2_full> {
@@ -324,6 +386,8 @@ pub struct Vm {
     fd: OwnedFd,
     ram: GuestRam,
     run_len: usize,
+    /// How many bytes the floating-point and vector state of a CPU of this VM takes.
+    xsave_len: usize,
 }
 
 impl Vm {
@@ -363,7 +427,92 @@ impl Vm {
             &mut region,
         )?;
 
-        Ok(Self { fd, ram, run_len })
+        // Zero means the kernel has no KVM_GET_XSAVE2, and the state then fits in one page.
+        let xsave_len = usize::try_from(check_extension(&fd, sys::KVM_CAP_XSAVE2)?)
+            .ok()
+            .filter(|len| *len >= XSAVE_LEN && len.is_multiple_of(4))
+            .unwrap_or(XSAVE_LEN);
+
+        Ok(Self { fd, ram, run_len, xsave_len })
+    }
+
+    /// Switches a capability of this VM on.
+    fn enable_cap(&self, call: &'static str, capability: u32, arg: u64) -> Result<(), Error> {
+        let mut request =
+            sys::kvm_enable_cap { cap: capability, flags: 0, args: [arg, 0, 0, 0], pad: [0; 64] };
+        ioctl_with(&self.fd, call, sys::KVM_ENABLE_CAP, &mut request)
+    }
+
+    /// Makes sure the guest gets no performance counters.
+    ///
+    /// A counter counts real events on the real CPU: cache misses, branches, cycles. What it
+    /// reads depends on everything else the host is doing. Call this before the CPU is
+    /// created.
+    ///
+    /// # Errors
+    ///
+    /// Fails when KVM refuses the call.
+    pub fn switch_off_pmu(&self) -> Result<Pmu, Error> {
+        // The answer is the set of things the capability can do here. It is empty on a host
+        // that gives no guest counters at all, such as one with two kinds of core.
+        let can = check_extension(&self.fd, sys::KVM_CAP_PMU_CAPABILITY)?;
+        if u64::try_from(can).is_ok_and(|can| can & sys::KVM_PMU_CAP_DISABLE != 0) {
+            self.enable_cap(
+                "KVM_ENABLE_CAP(PMU_CAPABILITY)",
+                sys::KVM_CAP_PMU_CAPABILITY,
+                sys::KVM_PMU_CAP_DISABLE,
+            )?;
+            return Ok(Pmu::SwitchedOff);
+        }
+        Ok(Pmu::AbsentOnHost)
+    }
+
+    /// Denies the guest every model-specific register except `allowed`, and has the denied
+    /// accesses handed to us as exits.
+    ///
+    /// Two calls, and both are needed. The filter alone would make a denied access fault
+    /// inside the guest. The second call turns that fault into an exit, so the monitor can
+    /// decide: a fixed value, or the fault after all.
+    ///
+    /// # Errors
+    ///
+    /// Fails when this kernel has no filter, or when KVM refuses a call.
+    pub fn deny_msrs_except(&self, allowed: &[u32]) -> Result<(), Error> {
+        if check_extension(&self.fd, sys::KVM_CAP_X86_MSR_FILTER)? == 0
+            || check_extension(&self.fd, sys::KVM_CAP_X86_USER_SPACE_MSR)? == 0
+        {
+            return Err(Error::Missing("filter model-specific registers (needs Linux 5.10)"));
+        }
+
+        let mut groups = filter_groups(allowed);
+        if groups.len() > sys::KVM_MSR_FILTER_MAX_RANGES {
+            return Err(Error::Missing("filter this many separate groups of registers"));
+        }
+
+        let empty =
+            sys::kvm_msr_filter_range { flags: 0, nmsrs: 0, base: 0, bitmap: ptr::null_mut() };
+        let mut filter = sys::kvm_msr_filter {
+            flags: sys::KVM_MSR_FILTER_DEFAULT_DENY,
+            ranges: [empty; sys::KVM_MSR_FILTER_MAX_RANGES],
+        };
+        for (range, (base, bitmap)) in filter.ranges.iter_mut().zip(&mut groups) {
+            *range = sys::kvm_msr_filter_range {
+                flags: sys::KVM_MSR_FILTER_READ | sys::KVM_MSR_FILTER_WRITE,
+                nmsrs: (bitmap.len() * 8) as u32,
+                base: *base,
+                bitmap: bitmap.as_mut_ptr(),
+            };
+        }
+        // The kernel copies each bitmap during the call: `nmsrs` bits, rounded up to units
+        // of eight bytes, which is exactly the length of the vector the pointer leads to.
+        // `groups` outlives the call.
+        ioctl_with(&self.fd, "KVM_X86_SET_MSR_FILTER", sys::KVM_X86_SET_MSR_FILTER, &mut filter)?;
+
+        self.enable_cap(
+            "KVM_ENABLE_CAP(X86_USER_SPACE_MSR)",
+            sys::KVM_CAP_X86_USER_SPACE_MSR,
+            u64::from(sys::KVM_MSR_EXIT_REASON_FILTER),
+        )
     }
 
     /// The VM's memory.
@@ -548,6 +697,64 @@ impl KvmVcpu {
         self.set_regs(regs)
     }
 
+    /// Reads the values of model-specific registers, as the host holds them. `None` marks a
+    /// register this host's KVM does not have.
+    ///
+    /// This is the monitor asking, not the guest, so the filter does not apply.
+    ///
+    /// # Errors
+    ///
+    /// Fails when KVM refuses the call.
+    pub fn msrs(&self, indexes: &[u32]) -> Result<Vec<Option<u64>>, Error> {
+        let mut values = Vec::with_capacity(indexes.len());
+        // The kernel reads the list in order and stops at the first register it does not
+        // know. So ask for what is left, note the one it stopped at, and go on after it.
+        while values.len() < indexes.len() {
+            let wanted = &indexes[values.len()..];
+            let count = wanted.len().min(sys::MSRS_FULL_LEN);
+            let mut list = Box::new(sys::kvm_msrs_full::default());
+            list.header.nmsrs = count as u32;
+            for (entry, index) in list.entries.iter_mut().zip(wanted) {
+                entry.index = *index;
+            }
+            assert_eq!(sys::request_size(sys::KVM_GET_MSRS), size_of::<sys::kvm_msrs>());
+            // SAFETY: the kernel reads the header, then reads and writes `nmsrs` entries
+            // after it. `nmsrs` is at most the length of the array that follows the header,
+            // and the two are laid out back to back, as the build-time checks in `sys`
+            // confirm. `list` is a live, exclusive reference for the whole call.
+            let read = unsafe {
+                libc::ioctl(
+                    self.fd.as_raw_fd(),
+                    sys::KVM_GET_MSRS as libc::Ioctl,
+                    ptr::from_mut(list.as_mut()),
+                )
+            };
+            let read = usize::try_from(read).map_err(|_| os_error("KVM_GET_MSRS"))?.min(count);
+            values.extend(list.entries[..read].iter().map(|entry| Some(entry.data)));
+            if read < count {
+                values.push(None);
+            }
+        }
+        Ok(values)
+    }
+
+    /// Reads the floating-point and vector registers, in the layout of the CPU's own `XSAVE`
+    /// instruction.
+    fn xsave(&self) -> Result<Vec<u32>, Error> {
+        let mut area = vec![0u32; self.vm.xsave_len / 4];
+        let (call, request) = if self.vm.xsave_len > XSAVE_LEN {
+            ("KVM_GET_XSAVE2", sys::KVM_GET_XSAVE2)
+        } else {
+            ("KVM_GET_XSAVE", sys::KVM_GET_XSAVE)
+        };
+        // SAFETY: KVM_GET_XSAVE writes 4096 bytes, and KVM_GET_XSAVE2 as many as
+        // KVM_CAP_XSAVE2 reported for this VM. `area` is that long in either case (see
+        // `Vm::new`), and is a live, exclusive buffer for the whole call.
+        let ret =
+            unsafe { libc::ioctl(self.fd.as_raw_fd(), request as libc::Ioctl, area.as_mut_ptr()) };
+        if ret < 0 { Err(os_error(call)) } else { Ok(area) }
+    }
+
     /// The header of the page shared with the kernel.
     fn run_header(&self) -> &sys::kvm_run {
         // SAFETY: the mapping is at least as long as the header (checked in `Vm::new`) and
@@ -622,6 +829,19 @@ impl Vcpu for KvmVcpu {
                     Exit::MmioWrite { addr: mmio.phys_addr, data: &mmio.data[..len] }
                 }
             }
+            sys::KVM_EXIT_X86_RDMSR | sys::KVM_EXIT_X86_WRMSR => {
+                // SAFETY: as above, with `msr` the member the kernel filled in. `&mut self`
+                // makes this the only reference into the page.
+                let access = unsafe { &mut (*run).exit.msr };
+                let (index, value) = (access.index, access.data);
+                // The kernel reads these two fields back when the CPU runs again.
+                let reply = MsrReply::new(&mut access.data, &mut access.error);
+                if reason == sys::KVM_EXIT_X86_RDMSR {
+                    Exit::MsrRead { index, reply }
+                } else {
+                    Exit::MsrWrite { index, value, reply }
+                }
+            }
             sys::KVM_EXIT_HLT => Exit::Hlt,
             sys::KVM_EXIT_IRQ_WINDOW_OPEN => Exit::InterruptWindow,
             sys::KVM_EXIT_SHUTDOWN => Exit::Shutdown,
@@ -646,8 +866,146 @@ impl Vcpu for KvmVcpu {
         Ok(from_kvm_regs(&regs))
     }
 
+    fn state(&self) -> Result<Vec<StatePart>, Error> {
+        let sregs = self.sregs()?;
+        let mut special = StateBytes::new();
+        for (name, segment) in [
+            ("cs", &sregs.cs),
+            ("ds", &sregs.ds),
+            ("es", &sregs.es),
+            ("fs", &sregs.fs),
+            ("gs", &sregs.gs),
+            ("ss", &sregs.ss),
+            ("tr", &sregs.tr),
+            ("ldt", &sregs.ldt),
+        ] {
+            special = special
+                .name(name)
+                .u64(segment.base)
+                .u64(u64::from(segment.limit))
+                .u64(u64::from(segment.selector))
+                .u8(segment.type_)
+                .u8(segment.present)
+                .u8(segment.dpl)
+                .u8(segment.db)
+                .u8(segment.s)
+                .u8(segment.l)
+                .u8(segment.g)
+                .u8(segment.avl)
+                .u8(segment.unusable);
+        }
+        for (name, table) in [("gdt", &sregs.gdt), ("idt", &sregs.idt)] {
+            special = special.name(name).u64(table.base).u64(u64::from(table.limit));
+        }
+        for (name, value) in [
+            ("cr0", sregs.cr0),
+            ("cr2", sregs.cr2),
+            ("cr3", sregs.cr3),
+            ("cr4", sregs.cr4),
+            ("cr8", sregs.cr8),
+            ("efer", sregs.efer),
+            ("apic base", sregs.apic_base),
+        ] {
+            special = special.name(name).u64(value);
+        }
+        special = special.name("interrupts waiting in the CPU");
+        for word in sregs.interrupt_bitmap {
+            special = special.u64(word);
+        }
+
+        let mut debug = sys::kvm_debugregs::default();
+        ioctl_with(&self.fd, "KVM_GET_DEBUGREGS", sys::KVM_GET_DEBUGREGS, &mut debug)?;
+        let mut debug_bytes = StateBytes::new();
+        let names = ["dr0", "dr1", "dr2", "dr3", "dr6", "dr7", "flags"];
+        let values = debug.db.into_iter().chain([debug.dr6, debug.dr7, debug.flags]);
+        for (name, value) in names.into_iter().zip(values) {
+            debug_bytes = debug_bytes.name(name).u64(value);
+        }
+
+        // The vector state, and the control register that says which parts of it are in use.
+        let mut xcrs = sys::kvm_xcrs::default();
+        ioctl_with(&self.fd, "KVM_GET_XCRS", sys::KVM_GET_XCRS, &mut xcrs)?;
+        let mut vector = StateBytes::new();
+        for xcr in xcrs.xcrs.iter().take(xcrs.nr_xcrs as usize) {
+            vector = vector.name(format!("xcr{}", xcr.xcr)).u64(u64::from(xcr.xcr)).u64(xcr.value);
+        }
+        // The XSAVE area, as the manual lays it out: 512 bytes for the x87 and SSE
+        // registers, a header of 64 bytes, then the larger registers. The header's first
+        // word says which groups of registers the CPU considers in use.
+        let area: Vec<u8> = self.xsave()?.into_iter().flat_map(u32::to_le_bytes).collect();
+        let vector = vector
+            .name("size of the XSAVE area")
+            .u64(area.len() as u64)
+            .name("x87 and SSE registers")
+            .raw(&area[..XSAVE_HEADER])
+            .name("XSTATE_BV, the groups of registers in use")
+            .raw(&area[XSAVE_HEADER..XSAVE_HEADER + 8])
+            .name("the rest of the XSAVE header")
+            .raw(&area[XSAVE_HEADER + 8..XSAVE_EXTENDED])
+            .name("AVX registers and beyond")
+            .raw(&area[XSAVE_EXTENDED..]);
+
+        let indexes: Vec<u32> = msr::IN_KERNEL.iter().map(|register| register.index).collect();
+        let mut registers = StateBytes::new();
+        for (register, value) in msr::IN_KERNEL.iter().zip(self.msrs(&indexes)?) {
+            registers = registers.name(register.name).option(value);
+        }
+
+        let mut events = sys::kvm_vcpu_events::default();
+        ioctl_with(&self.fd, "KVM_GET_VCPU_EVENTS", sys::KVM_GET_VCPU_EVENTS, &mut events)?;
+        let mut pending = StateBytes::new();
+        for (name, byte) in [
+            ("exception injected", events.exception_injected),
+            ("exception number", events.exception_nr),
+            ("exception has an error code", events.exception_has_error_code),
+            ("exception pending", events.exception_pending),
+            ("interrupt injected", events.interrupt_injected),
+            ("interrupt number", events.interrupt_nr),
+            ("interrupt is a software one", events.interrupt_soft),
+            ("interrupts held off for one instruction", events.interrupt_shadow),
+            ("nmi injected", events.nmi_injected),
+            ("nmi pending", events.nmi_pending),
+            ("nmi masked", events.nmi_masked),
+            ("smm", events.smi_smm),
+            ("smi pending", events.smi_pending),
+            ("smm inside nmi", events.smi_smm_inside_nmi),
+            ("smi latched init", events.smi_latched_init),
+            ("triple fault pending", events.triple_fault_pending),
+            ("exception has a payload", events.exception_has_payload),
+        ] {
+            pending = pending.name(name).u8(byte);
+        }
+        let pending = pending
+            .name("exception error code")
+            .u64(u64::from(events.exception_error_code))
+            .name("start-up vector")
+            .u64(u64::from(events.sipi_vector))
+            .name("exception payload")
+            .u64(events.exception_payload);
+
+        Ok(vec![
+            self.regs()?.to_part(),
+            special.part("segment and control registers"),
+            debug_bytes.part("debug registers"),
+            vector.part("floating-point and vector registers"),
+            registers.part("model-specific registers"),
+            pending.part("pending events"),
+        ])
+    }
+
     fn ready_for_interrupt(&self) -> bool {
-        self.run_header().ready_for_interrupt_injection != 0
+        // KVM's flag describes the CPU at the last exit. One thing can change after that
+        // without the CPU running: our own answer to an access to a model-specific register.
+        // A fault is turned into an exception by the next KVM_RUN. KVM injects the exception,
+        // keeps the interrupt for "later", and forgets it at the next exit. So an interrupt
+        // must not be handed over in the same step as a fault.
+        let run = self.run_header();
+        let answering_msr =
+            matches!(run.exit_reason, sys::KVM_EXIT_X86_RDMSR | sys::KVM_EXIT_X86_WRMSR);
+        // SAFETY: `exit_reason` says that `msr` is the member in use, and every bit pattern
+        // is a valid `u8`.
+        let fault_waiting = answering_msr && unsafe { run.exit.msr.error } != 0;
+        run.ready_for_interrupt_injection != 0 && !fault_waiting
     }
 
     fn interrupts_enabled(&self) -> bool {
@@ -738,5 +1096,159 @@ fn from_kvm_regs(regs: &sys::kvm_regs) -> Regs {
         r15: regs.r15,
         rip: regs.rip,
         rflags: regs.rflags,
+    }
+}
+
+/// The CPUs this thread may run on now, lowest first.
+fn allowed_cpus() -> Result<Vec<usize>, Error> {
+    // SAFETY: an all-zero CPU set is a valid, empty one.
+    let mut set: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+    // SAFETY: the kernel writes at most `size_of::<cpu_set_t>()` bytes into `set`, which is
+    // a live, exclusive reference of that size. A thread id of 0 means this thread.
+    let ret = unsafe { libc::sched_getaffinity(0, size_of::<libc::cpu_set_t>(), &mut set) };
+    if ret != 0 {
+        return Err(os_error("sched_getaffinity"));
+    }
+    Ok((0..libc::CPU_SETSIZE as usize)
+        // SAFETY: CPU_ISSET reads one bit of `set`, and checks the index against its size.
+        .filter(|cpu| unsafe { libc::CPU_ISSET(*cpu, &set) })
+        .collect())
+}
+
+/// Reads a list of CPU numbers from a kernel file, in the form `0-3,8,10-11`. `None` when
+/// the file is missing or is not such a list.
+fn cpu_list(path: &str) -> Option<Vec<usize>> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let mut cpus = Vec::new();
+    for part in text.trim().split(',').filter(|part| !part.is_empty()) {
+        let (first, last) = part.split_once('-').unwrap_or((part, part));
+        cpus.extend(first.parse::<usize>().ok()?..=last.parse::<usize>().ok()?);
+    }
+    Some(cpus)
+}
+
+/// The CPUs to run guests on: one per physical core, fast cores only when the machine has
+/// two kinds, limited to the CPUs this process may use. Lowest first.
+///
+/// A twin check runs its copies on different entries of this list.
+///
+/// On a CPU with two kinds of core, the fast ones are listed by the kernel in
+/// `/sys/devices/cpu_core/cpus`. If the process has been confined to small cores only, those
+/// are returned: the caller asked for them.
+///
+/// # Errors
+///
+/// Fails when the kernel will not say where this thread may run.
+pub fn cores_for_guests() -> Result<Vec<usize>, Error> {
+    let allowed = allowed_cpus()?;
+    let fast = cpu_list("/sys/devices/cpu_core/cpus");
+    let candidates: Vec<usize> = match &fast {
+        Some(fast) if allowed.iter().any(|cpu| fast.contains(cpu)) => {
+            allowed.iter().copied().filter(|cpu| fast.contains(cpu)).collect()
+        }
+        _ => allowed,
+    };
+
+    // Two threads of one core share everything that matters here. Keep the first of each.
+    let mut cores: Vec<usize> = Vec::new();
+    let mut taken: Vec<usize> = Vec::new();
+    for cpu in candidates {
+        if taken.contains(&cpu) {
+            continue;
+        }
+        let siblings =
+            cpu_list(&format!("/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list"))
+                .unwrap_or_else(|| vec![cpu]);
+        taken.extend(siblings);
+        cores.push(cpu);
+    }
+    Ok(cores)
+}
+
+/// Whether `cpu` is one of the small cores of a CPU with two kinds. `false` on any other
+/// machine.
+#[must_use]
+pub fn is_small_core(cpu: usize) -> bool {
+    cpu_list("/sys/devices/cpu_core/cpus").is_some_and(|fast| !fast.contains(&cpu))
+}
+
+/// Keeps this thread on one CPU from now on.
+///
+/// A guest that moves between cores sees nothing of it once the CPU is fixed, but the host
+/// does: the thread's data has to follow it from cache to cache, and the two kinds of core
+/// run at different speeds. Pinning takes that noise out, and makes "the second run was on
+/// another core" something a test can state.
+///
+/// # Errors
+///
+/// Fails when `cpu` does not exist or this process may not use it.
+pub fn pin_to_cpu(cpu: usize) -> Result<(), Error> {
+    if cpu >= libc::CPU_SETSIZE as usize {
+        return Err(Error::Os {
+            call: "sched_setaffinity",
+            source: io::Error::from_raw_os_error(libc::EINVAL),
+        });
+    }
+    // SAFETY: an all-zero CPU set is a valid, empty one.
+    let mut set: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+    // SAFETY: CPU_SET writes one bit of `set`, and `cpu` is below the set's size (checked
+    // above).
+    unsafe { libc::CPU_SET(cpu, &mut set) };
+    // SAFETY: the kernel reads `size_of::<cpu_set_t>()` bytes from `set`, which is a live
+    // reference of that size. A thread id of 0 means this thread.
+    let ret = unsafe { libc::sched_setaffinity(0, size_of::<libc::cpu_set_t>(), &set) };
+    if ret != 0 { Err(os_error("sched_setaffinity")) } else { Ok(()) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn allowed_registers_are_grouped_into_bitmaps() {
+        let allowed: Vec<u32> = msr::IN_KERNEL.iter().map(|register| register.index).collect();
+        let groups = filter_groups(&allowed);
+
+        // Two groups: the low numbers, and the ones at 0xc000_0000.
+        assert_eq!(groups.iter().map(|(base, _)| *base).collect::<Vec<_>>(), [0x174, 0xc000_0080]);
+        for (base, bitmap) in &groups {
+            assert!(bitmap.len().is_multiple_of(8));
+            // Exactly the allowed registers of this group have their bit set.
+            let set: Vec<u32> = (0..bitmap.len() as u32 * 8)
+                .filter(|bit| bitmap[(bit / 8) as usize] >> (bit % 8) & 1 == 1)
+                .map(|bit| base + bit)
+                .collect();
+            let expected: Vec<u32> = allowed
+                .iter()
+                .copied()
+                .filter(|index| index.wrapping_sub(*base) < FILTER_RANGE_SPAN)
+                .collect();
+            assert_eq!(set, expected);
+        }
+        assert_eq!(filter_groups(&[]), Vec::new());
+        assert_eq!(filter_groups(&[5, 5, 4]), [(4, vec![0b11, 0, 0, 0, 0, 0, 0, 0])]);
+    }
+
+    #[test]
+    fn this_thread_may_run_somewhere() {
+        let allowed = allowed_cpus().expect("the kernel answers");
+        assert!(!allowed.is_empty());
+        let cores = cores_for_guests().expect("the kernel answers");
+        assert!(!cores.is_empty());
+        assert!(cores.iter().all(|cpu| allowed.contains(cpu)));
+        assert!(cores.windows(2).all(|pair| pair[0] < pair[1]));
+    }
+
+    #[test]
+    fn pinning_leaves_one_cpu_and_a_missing_cpu_is_refused() {
+        // A thread of its own, so that the test runner's thread keeps its CPUs.
+        std::thread::spawn(|| {
+            let cpu = *cores_for_guests().expect("the kernel answers").last().expect("a core");
+            pin_to_cpu(cpu).expect("pinning to an allowed CPU works");
+            assert_eq!(allowed_cpus().expect("the kernel answers"), [cpu]);
+            assert!(pin_to_cpu(libc::CPU_SETSIZE as usize).is_err());
+        })
+        .join()
+        .expect("the thread ran");
     }
 }

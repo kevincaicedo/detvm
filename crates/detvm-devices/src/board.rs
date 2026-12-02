@@ -1,8 +1,8 @@
 //! The board: the devices of a small PC, wired together.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
-use detvm_core::{Board, PortIo};
+use detvm_core::{Board, PortIo, StateBytes, StatePart, msr};
 
 use crate::pic::Pic;
 use crate::pit::Pit;
@@ -48,6 +48,19 @@ pub struct PcBoard {
     reset: bool,
     unanswered: BTreeSet<u16>,
     unanswered_addresses: BTreeSet<u64>,
+    msr_accesses: BTreeMap<MsrAccess, u64>,
+}
+
+/// One kind of access to a model-specific register that reached the monitor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct MsrAccess {
+    /// The register's number.
+    pub index: u32,
+    /// Whether the guest was writing.
+    pub write: bool,
+    /// Whether the access went through. A read goes through when it gets a value, a write
+    /// when it is accepted. The other outcome is a fault in the guest.
+    pub ok: bool,
 }
 
 impl PcBoard {
@@ -57,10 +70,14 @@ impl PcBoard {
         Self::default()
     }
 
-    /// Everything the guest has sent to the console.
+    /// Every kind of access to a model-specific register that the guest made and the monitor
+    /// answered, with how often, lowest register first.
+    ///
+    /// Registers that stay inside the host's CPU do not show up here: the monitor never sees
+    /// those accesses.
     #[must_use]
-    pub fn console(&self) -> &[u8] {
-        self.serial.output()
+    pub fn msr_accesses(&self) -> Vec<(MsrAccess, u64)> {
+        self.msr_accesses.iter().map(|(access, count)| (*access, *count)).collect()
     }
 
     /// The ports the guest touched that no device answers, in order. A boot that hangs is
@@ -168,9 +185,12 @@ impl Board for PcBoard {
     }
 
     fn next_deadline_ns(&self) -> Option<u64> {
-        // A tick the guest has masked cannot wake it, so it is no deadline at all. Without
-        // this a guest that halts with the timer masked would be waited on for ever.
-        if self.pic.is_masked(TIMER_IRQ) { None } else { self.pit.next_deadline_ns() }
+        // A tick that cannot get through the interrupt controller cannot wake the guest, so
+        // it is no deadline at all: the guest has masked the timer's line, or the handler of
+        // an earlier tick never said it was done. Only the guest can change either, and a
+        // halted guest runs no code. Without this rule such a guest would be waited on for
+        // ever, in silence. With it the run ends, and says how.
+        if self.pic.can_deliver(TIMER_IRQ) { self.pit.next_deadline_ns() } else { None }
     }
 
     fn interrupt_pending(&self) -> bool {
@@ -195,6 +215,36 @@ impl Board for PcBoard {
     fn memory_write(&mut self, addr: u64, _data: &[u8]) -> bool {
         // A write to an address nothing listens on is dropped, as on a real PC.
         self.touch_empty_address(addr)
+    }
+
+    fn msr_read(&mut self, index: u32) -> Option<u64> {
+        let value = msr::read(index);
+        *self
+            .msr_accesses
+            .entry(MsrAccess { index, write: false, ok: value.is_some() })
+            .or_default() += 1;
+        value
+    }
+
+    fn msr_write(&mut self, index: u32, _value: u64) -> bool {
+        let ok = msr::write(index);
+        *self.msr_accesses.entry(MsrAccess { index, write: true, ok }).or_default() += 1;
+        ok
+    }
+
+    fn console(&self) -> &[u8] {
+        self.serial.output()
+    }
+
+    fn state(&self) -> Vec<StatePart> {
+        vec![
+            // What time the board thinks it is. Until M3 this is the host's clock.
+            StateBytes::new().name("the time in nanoseconds").u64(self.now_ns).part("board clock"),
+            self.pit.state().part("timer chip"),
+            self.pic.state().part("interrupt controller"),
+            self.serial.state().part("serial port"),
+            self.rtc.state().part("date clock"),
+        ]
     }
 }
 
@@ -262,6 +312,26 @@ mod tests {
         out(&mut board, 0x21, 0x01);
         assert_eq!(board.next_deadline_ns(), None);
         out(&mut board, 0x21, 0x00);
+        assert!(board.next_deadline_ns().is_some());
+    }
+
+    #[test]
+    fn a_tick_whose_handler_never_finished_is_no_reason_to_wait() {
+        // The guest was given a tick and never told the controller it was done with it.
+        // That is how a lost interrupt looks from here: milestone M2 met one.
+        let mut board = booted();
+        let deadline = board.next_deadline_ns().expect("the timer runs");
+        board.advance(deadline);
+        assert_eq!(board.acknowledge_interrupt(), Some(0x30));
+
+        // Later ticks ask, and cannot get through.
+        board.advance(deadline + 20_000_000);
+        assert!(!board.interrupt_pending());
+        assert_eq!(board.next_deadline_ns(), None);
+
+        // The end-of-interrupt command lets them through again.
+        out(&mut board, 0x20, 0x60);
+        assert!(board.interrupt_pending());
         assert!(board.next_deadline_ns().is_some());
     }
 
@@ -365,5 +435,91 @@ mod tests {
         let mut board = PcBoard::new();
         out(&mut board, 0x70, 0x09);
         assert_eq!(inb(&mut board, 0x71), 0x26);
+    }
+
+    #[test]
+    fn register_accesses_are_counted_by_kind_and_outcome() {
+        let mut board = PcBoard::new();
+        // The microcode version, read the way a kernel reads it, twice.
+        for _ in 0..2 {
+            assert!(board.msr_write(0x8b, 0));
+            assert_eq!(board.msr_read(0x8b), Some(msr::MICROCODE_REVISION));
+        }
+        // A register with no rule.
+        assert_eq!(board.msr_read(0x10), None);
+
+        assert_eq!(
+            board.msr_accesses(),
+            [
+                (MsrAccess { index: 0x10, write: false, ok: false }, 1),
+                (MsrAccess { index: 0x8b, write: false, ok: true }, 2),
+                (MsrAccess { index: 0x8b, write: true, ok: true }, 2),
+            ]
+        );
+    }
+
+    #[test]
+    fn the_state_changes_with_what_the_guest_can_observe_and_with_nothing_else() {
+        let fresh = PcBoard::new();
+        let names: Vec<&str> = fresh.state().iter().map(|part| part.name).collect();
+        assert_eq!(
+            names,
+            ["board clock", "timer chip", "interrupt controller", "serial port", "date clock"]
+        );
+
+        let differing = |board: &PcBoard| -> Vec<&'static str> {
+            fresh
+                .state()
+                .iter()
+                .zip(board.state())
+                .filter(|(a, b)| a.bytes != b.bytes)
+                .map(|(a, _)| a.name)
+                .collect()
+        };
+
+        // Notes for people are not state: a port nothing answers, a register with no rule.
+        let mut board = PcBoard::new();
+        inb(&mut board, 0x1234);
+        assert_eq!(board.msr_read(0x10), None);
+        assert_eq!(differing(&board), Vec::<&str>::new());
+
+        // One byte on the console.
+        let mut board = PcBoard::new();
+        out(&mut board, 0x3f8, b'x');
+        assert_eq!(differing(&board), ["serial port"]);
+        assert_eq!(Board::console(&board), b"x");
+
+        // Time passing, with no timer running.
+        let mut board = PcBoard::new();
+        board.advance(5);
+        assert_eq!(differing(&board), ["board clock"]);
+
+        // A selected clock register, and a masked interrupt line.
+        let mut board = PcBoard::new();
+        out(&mut board, 0x70, 0x09);
+        out(&mut board, 0x21, 0xfe);
+        assert_eq!(differing(&board), ["interrupt controller", "date clock"]);
+
+        // The tick programmed at two different moments, looked at at the same moment: the
+        // timer differs, and nothing else does. This is the difference two boots show until
+        // the board's time is virtual.
+        let mut later = PcBoard::new();
+        later.advance(1_000);
+        for (port, value) in [(0x43, 0x34), (0x40, 0xa5), (0x40, 0x12)] {
+            out(&mut later, port, value);
+        }
+        let mut sooner = PcBoard::new();
+        for (port, value) in [(0x43, 0x34), (0x40, 0xa5), (0x40, 0x12)] {
+            out(&mut sooner, port, value);
+        }
+        sooner.advance(1_000);
+        let parts: Vec<&str> = sooner
+            .state()
+            .iter()
+            .zip(later.state())
+            .filter(|(a, b)| a.bytes != b.bytes)
+            .map(|(a, _)| a.name)
+            .collect();
+        assert_eq!(parts, ["timer chip"]);
     }
 }

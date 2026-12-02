@@ -22,4 +22,4 @@ pub mod pit;
 pub mod rtc;
 pub mod serial;
 
-pub use board::PcBoard;
+pub use board::{MsrAccess, PcBoard};

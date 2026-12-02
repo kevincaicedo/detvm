@@ -151,8 +151,421 @@ pub const HELLO64: FlatImage = FlatImage {
     data: b"hello from long mode\n\0",
 };
 
+/// What [`CPUID`] prints for one leaf and sub-leaf: the leaf in eight hex digits, the
+/// sub-leaf in one, and the four registers.
+#[must_use]
+pub fn cpuid_line(function: u32, index: u32, registers: [u32; 4]) -> String {
+    let [eax, ebx, ecx, edx] = registers;
+    format!("{function:08x} {index}: {eax:08x} {ebx:08x} {ecx:08x} {edx:08x}\n")
+}
+
+/// The most sub-leaves [`CPUID`] prints of one leaf: 0 to 4.
+pub const CPUID_SUB_LEAVES: u32 = 5;
+
+/// The most leaves [`CPUID`] prints of one range, whatever the CPU claims.
+pub const CPUID_RANGE_MAX: u32 = 64;
+
+/// Where the three ranges of leaves start: the basic ones, the ones a hypervisor answers,
+/// the extended ones.
+pub const CPUID_RANGES: [u32; 3] = [0, 0x4000_0000, 0x8000_0000];
+
+/// Everything [`CPUID`] prints, for a CPU that answers leaf and sub-leaf with `answer`.
+///
+/// This is the guest's walk, written a second time: tests compare what the guest printed
+/// with what this gives for the table the CPU was handed, and a program inside a Linux guest
+/// prints the same text from the real instruction.
+///
+/// Each range runs from its first leaf to the highest one that leaf reports in `eax`, cut to
+/// [`CPUID_RANGE_MAX`] leaves. Of each leaf, sub-leaf 0 is printed, then every next one up
+/// to [`CPUID_SUB_LEAVES`] for as long as it answers differently from the one before. That
+/// shows the leaves that have sub-leaves in full and the others once.
+#[must_use]
+pub fn cpuid_dump(answer: impl Fn(u32, u32) -> [u32; 4]) -> String {
+    let mut text = String::new();
+    for first in CPUID_RANGES {
+        let last = answer(first, 0)[0].min(first + (CPUID_RANGE_MAX - 1));
+        let mut function = first;
+        // The first leaf of a range is printed even when it reports a last leaf below itself,
+        // as an Intel CPU does for a range it does not have.
+        loop {
+            let mut before = None;
+            for index in 0..CPUID_SUB_LEAVES {
+                let registers = answer(function, index);
+                if before == Some(registers) {
+                    break;
+                }
+                text.push_str(&cpuid_line(function, index, registers));
+                before = Some(registers);
+            }
+            function += 1;
+            if function > last {
+                break;
+            }
+        }
+    }
+    text
+}
+
+/// Prints what the CPU says about itself: every leaf of `CPUID`, in three ranges. See
+/// [`cpuid_dump`] for which lines, and [`cpuid_line`] for their form.
+///
+/// This is the guest's own view of the CPU the monitor describes. It runs right after reset,
+/// so the few answers that follow the guest's registers show their reset value.
+pub const CPUID: FlatImage = FlatImage {
+    name: "cpuid",
+    about: "prints every CPUID leaf the CPU answers; the same on every host and core",
+    mode: Mode::Real,
+    #[rustfmt::skip]
+    code: &[
+        0xBC, 0x00, 0x10,                   // 1000  mov sp,0x1000
+        0x66, 0x31, 0xF6,                   // 1003  xor esi,esi
+        0xE8, 0x13, 0x00,                   // 1006  call 0x101c
+        0x66, 0xBE, 0x00, 0x00, 0x00, 0x40, // 1009  mov esi,0x40000000
+        0xE8, 0x0A, 0x00,                   // 100f  call 0x101c
+        0x66, 0xBE, 0x00, 0x00, 0x00, 0x80, // 1012  mov esi,0x80000000
+        0xE8, 0x01, 0x00,                   // 1018  call 0x101c
+        0xF4,                               // 101b  hlt
+        // range:
+        0x66, 0x89, 0xF0,                   // 101c  mov eax,esi
+        0x66, 0x31, 0xC9,                   // 101f  xor ecx,ecx
+        0x0F, 0xA2,                         // 1022  cpuid
+        0x66, 0x89, 0xC5,                   // 1024  mov ebp,eax
+        0x66, 0x89, 0xF0,                   // 1027  mov eax,esi
+        0x66, 0x83, 0xC0, 0x3F,             // 102a  add eax,0x3f
+        0x66, 0x39, 0xC5,                   // 102e  cmp ebp,eax
+        0x76, 0x03,                         // 1031  jbe 0x1036
+        0x66, 0x89, 0xC5,                   // 1033  mov ebp,eax
+        // leaf:
+        0x31, 0xFF,                         // 1036  xor di,di
+        // subleaf:
+        0x66, 0x89, 0xF0,                   // 1038  mov eax,esi
+        0x66, 0x0F, 0xB7, 0xCF,             // 103b  movzx ecx,di
+        0x0F, 0xA2,                         // 103f  cpuid
+        0x85, 0xFF,                         // 1041  test di,di
+        0x74, 0x1C,                         // 1043  je 0x1061
+        0x66, 0x39, 0x06, 0x00, 0x0F,       // 1045  cmp Dword ds:0xf00,eax
+        0x75, 0x15,                         // 104a  jne 0x1061
+        0x66, 0x39, 0x1E, 0x04, 0x0F,       // 104c  cmp Dword ds:0xf04,ebx
+        0x75, 0x0E,                         // 1051  jne 0x1061
+        0x66, 0x39, 0x0E, 0x08, 0x0F,       // 1053  cmp Dword ds:0xf08,ecx
+        0x75, 0x07,                         // 1058  jne 0x1061
+        0x66, 0x39, 0x16, 0x0C, 0x0F,       // 105a  cmp Dword ds:0xf0c,edx
+        0x74, 0x4C,                         // 105f  je 0x10ad
+        // print:
+        0x66, 0xA3, 0x00, 0x0F,             // 1061  mov ds:0xf00,eax
+        0x66, 0x89, 0x1E, 0x04, 0x0F,       // 1065  mov Dword ds:0xf04,ebx
+        0x66, 0x89, 0x0E, 0x08, 0x0F,       // 106a  mov Dword ds:0xf08,ecx
+        0x66, 0x89, 0x16, 0x0C, 0x0F,       // 106f  mov Dword ds:0xf0c,edx
+        0x66, 0x89, 0xF0,                   // 1074  mov eax,esi
+        0xE8, 0x3B, 0x00,                   // 1077  call 0x10b5
+        0xB0, 0x20,                         // 107a  mov al,0x20
+        0xE8, 0x51, 0x00,                   // 107c  call 0x10d0
+        0x89, 0xF8,                         // 107f  mov ax,di
+        0x04, 0x30,                         // 1081  add al,0x30
+        0xE8, 0x4A, 0x00,                   // 1083  call 0x10d0
+        0xB0, 0x3A,                         // 1086  mov al,0x3a
+        0xE8, 0x45, 0x00,                   // 1088  call 0x10d0
+        0xBB, 0x00, 0x0F,                   // 108b  mov bx,0xf00
+        // register:
+        0xB0, 0x20,                         // 108e  mov al,0x20
+        0xE8, 0x3D, 0x00,                   // 1090  call 0x10d0
+        0x66, 0x8B, 0x07,                   // 1093  mov eax,Dword [bx]
+        0xE8, 0x1C, 0x00,                   // 1096  call 0x10b5
+        0x83, 0xC3, 0x04,                   // 1099  add bx,0x4
+        0x81, 0xFB, 0x10, 0x0F,             // 109c  cmp bx,0xf10
+        0x72, 0xEC,                         // 10a0  jb 0x108e
+        0xB0, 0x0A,                         // 10a2  mov al,0xa
+        0xE8, 0x29, 0x00,                   // 10a4  call 0x10d0
+        0x47,                               // 10a7  inc di
+        0x83, 0xFF, 0x05,                   // 10a8  cmp di,0x5
+        0x72, 0x8B,                         // 10ab  jb 0x1038
+        // next:
+        0x66, 0x46,                         // 10ad  inc esi
+        0x66, 0x39, 0xEE,                   // 10af  cmp esi,ebp
+        0x76, 0x82,                         // 10b2  jbe 0x1036
+        0xC3,                               // 10b4  ret
+        // hex:
+        0x51,                               // 10b5  push cx
+        0xB9, 0x08, 0x00,                   // 10b6  mov cx,0x8
+        // digit:
+        0x66, 0xC1, 0xC0, 0x04,             // 10b9  rol eax,0x4
+        0x50,                               // 10bd  push ax
+        0x24, 0x0F,                         // 10be  and al,0xf
+        0x3C, 0x0A,                         // 10c0  cmp al,0xa
+        0x72, 0x02,                         // 10c2  jb 0x10c6
+        0x04, 0x27,                         // 10c4  add al,0x27
+        // decimal:
+        0x04, 0x30,                         // 10c6  add al,0x30
+        0xE8, 0x05, 0x00,                   // 10c8  call 0x10d0
+        0x58,                               // 10cb  pop ax
+        0xE2, 0xEB,                         // 10cc  loop 0x10b9
+        0x59,                               // 10ce  pop cx
+        0xC3,                               // 10cf  ret
+        // putc:
+        0x52,                               // 10d0  push dx
+        0xBA, 0xF8, 0x03,                   // 10d1  mov dx,0x3f8
+        0xEE,                               // 10d4  out dx,al
+        0x5A,                               // 10d5  pop dx
+        0xC3,                               // 10d6  ret
+    ],
+    data: &[],
+};
+
+/// What [`RAND`] prints when both instructions fault.
+pub const RAND_FAULTS: &[u8] = b"rdrand: fault\nrdseed: fault\n";
+
+/// Asks the CPU for hardware random numbers with `RDRAND` and `RDSEED`, and prints for each
+/// either the number or `fault`.
+///
+/// On the fixed CPU both instructions are gone. An Intel host then makes them fault, and
+/// every run prints [`RAND_FAULTS`]. Where an instruction still runs, the guest prints its
+/// number, and two runs differ. That is the planted leak of milestone M2.
+pub const RAND: FlatImage = FlatImage {
+    name: "rand",
+    about: "tries RDRAND and RDSEED; both fault on the fixed CPU",
+    mode: Mode::Real,
+    #[rustfmt::skip]
+    code: &[
+        0xBC, 0x00, 0x10,                   // 1000  mov sp,0x1000
+        0xC7, 0x06, 0x18, 0x00, 0x3A, 0x10, // 1003  mov word ds:0x18,0x103a
+        0xC7, 0x06, 0x34, 0x00, 0x3A, 0x10, // 1009  mov word ds:0x34,0x103a
+        0xBE, 0x72, 0x10,                   // 100f  mov si,0x1072
+        0xE8, 0x30, 0x00,                   // 1012  call 0x1045
+        0xBD, 0x24, 0x10,                   // 1015  mov bp,0x1024
+        0x66, 0x0F, 0xC7, 0xF0,             // 1018  rdrand eax
+        0xE8, 0x31, 0x00,                   // 101c  call 0x1050
+        0xB0, 0x0A,                         // 101f  mov al,0xa
+        0xE8, 0x47, 0x00,                   // 1021  call 0x106b
+        // second:
+        0xBE, 0x7B, 0x10,                   // 1024  mov si,0x107b
+        0xE8, 0x1B, 0x00,                   // 1027  call 0x1045
+        0xBD, 0x39, 0x10,                   // 102a  mov bp,0x1039
+        0x66, 0x0F, 0xC7, 0xF8,             // 102d  rdseed eax
+        0xE8, 0x1C, 0x00,                   // 1031  call 0x1050
+        0xB0, 0x0A,                         // 1034  mov al,0xa
+        0xE8, 0x32, 0x00,                   // 1036  call 0x106b
+        // done:
+        0xF4,                               // 1039  hlt
+        // fault:
+        0x83, 0xC4, 0x06,                   // 103a  add sp,0x6
+        0xBE, 0x84, 0x10,                   // 103d  mov si,0x1084
+        0xE8, 0x02, 0x00,                   // 1040  call 0x1045
+        0xFF, 0xE5,                         // 1043  jmp bp
+        // puts:
+        0xAC,                               // 1045  lods al,byte ds:[si]
+        0x84, 0xC0,                         // 1046  test al,al
+        0x74, 0x05,                         // 1048  je 0x104f
+        0xE8, 0x1E, 0x00,                   // 104a  call 0x106b
+        0xEB, 0xF6,                         // 104d  jmp 0x1045
+        // return:
+        0xC3,                               // 104f  ret
+        // hex:
+        0x51,                               // 1050  push cx
+        0xB9, 0x08, 0x00,                   // 1051  mov cx,0x8
+        // digit:
+        0x66, 0xC1, 0xC0, 0x04,             // 1054  rol eax,0x4
+        0x50,                               // 1058  push ax
+        0x24, 0x0F,                         // 1059  and al,0xf
+        0x3C, 0x0A,                         // 105b  cmp al,0xa
+        0x72, 0x02,                         // 105d  jb 0x1061
+        0x04, 0x27,                         // 105f  add al,0x27
+        // decimal:
+        0x04, 0x30,                         // 1061  add al,0x30
+        0xE8, 0x05, 0x00,                   // 1063  call 0x106b
+        0x58,                               // 1066  pop ax
+        0xE2, 0xEB,                         // 1067  loop 0x1054
+        0x59,                               // 1069  pop cx
+        0xC3,                               // 106a  ret
+        // putc:
+        0x52,                               // 106b  push dx
+        0xBA, 0xF8, 0x03,                   // 106c  mov dx,0x3f8
+        0xEE,                               // 106f  out dx,al
+        0x5A,                               // 1070  pop dx
+        0xC3,                               // 1071  ret
+    ],
+    data: b"rdrand: \0rdseed: \0fault\n\0",
+};
+
+/// The registers [`MSR`] reads, in order.
+pub const MSR_READS: &[u32] = &[
+    0x10,
+    0x17,
+    0x1b,
+    0x3a,
+    0x8b,
+    0xce,
+    0xe7,
+    0xe8,
+    0x174,
+    0x198,
+    0x19c,
+    0x1a0,
+    0x277,
+    0x4b56_4d01,
+    0xc000_0080,
+    0xc000_0100,
+    0xc000_0103,
+];
+
+/// The registers [`MSR`] then writes zero to, in order.
+pub const MSR_WRITES: &[u32] = &[0x10, 0x8b];
+
+/// What [`MSR`] prints for a read of register `index`: the value in sixteen hex digits, or
+/// `fault`.
+#[must_use]
+pub fn msr_read_line(index: u32, value: Option<u64>) -> String {
+    match value {
+        Some(value) => format!("msr {index:08x} = {value:016x}\n"),
+        None => format!("msr {index:08x} fault\n"),
+    }
+}
+
+/// What [`MSR`] prints for a write to register `index`.
+#[must_use]
+pub fn msr_write_line(index: u32, accepted: bool) -> String {
+    format!("wrmsr {index:08x} {}\n", if accepted { "ok" } else { "fault" })
+}
+
+/// What [`MSR`] prints last, when reading a performance counter faults.
+pub const MSR_RDPMC_FAULTS: &str = "rdpmc fault\n";
+
+/// Reads the model-specific registers in [`MSR_READS`], writes the ones in [`MSR_WRITES`],
+/// and reads a performance counter with `RDPMC`. For each it prints what happened: a value,
+/// `ok`, or `fault`.
+///
+/// The list mixes the three kinds: registers the guest owns, registers the monitor answers
+/// with a fixed value, and registers that tell the truth about the host, which must fault.
+pub const MSR: FlatImage = FlatImage {
+    name: "msr",
+    about: "reads model-specific registers; each gives a fixed value or a fault",
+    mode: Mode::Real,
+    #[rustfmt::skip]
+    code: &[
+        0xBC, 0x00, 0x10,                   // 1000  mov sp,0x1000
+        0xC7, 0x06, 0x18, 0x00, 0x99, 0x10, // 1003  mov word ds:0x18,0x1099
+        0xC7, 0x06, 0x34, 0x00, 0x99, 0x10, // 1009  mov word ds:0x34,0x1099
+        0xBF, 0xD1, 0x10,                   // 100f  mov di,0x10d1
+        // next:
+        0x66, 0x8B, 0x0D,                   // 1012  mov ecx,Dword [di]
+        0x66, 0x83, 0xF9, 0xFF,             // 1015  cmp ecx,0xffffffff
+        0x74, 0x2E,                         // 1019  je 0x1049
+        0xBE, 0x19, 0x11,                   // 101b  mov si,0x1119
+        0xE8, 0x83, 0x00,                   // 101e  call 0x10a4
+        0x66, 0x89, 0xC8,                   // 1021  mov eax,ecx
+        0xE8, 0x88, 0x00,                   // 1024  call 0x10af
+        0xBD, 0x44, 0x10,                   // 1027  mov bp,0x1044
+        0x0F, 0x32,                         // 102a  rdmsr
+        0x66, 0x50,                         // 102c  push eax
+        0xBE, 0x1E, 0x11,                   // 102e  mov si,0x111e
+        0xE8, 0x70, 0x00,                   // 1031  call 0x10a4
+        0x66, 0x89, 0xD0,                   // 1034  mov eax,edx
+        0xE8, 0x75, 0x00,                   // 1037  call 0x10af
+        0x66, 0x58,                         // 103a  pop eax
+        0xE8, 0x70, 0x00,                   // 103c  call 0x10af
+        0xB0, 0x0A,                         // 103f  mov al,0xa
+        0xE8, 0x86, 0x00,                   // 1041  call 0x10ca
+        // after:
+        0x83, 0xC7, 0x04,                   // 1044  add di,0x4
+        0xEB, 0xC9,                         // 1047  jmp 0x1012
+        // writes:
+        0x66, 0xB9, 0x10, 0x00, 0x00, 0x00, // 1049  mov ecx,0x10
+        0xE8, 0x2A, 0x00,                   // 104f  call 0x107c
+        0x66, 0xB9, 0x8B, 0x00, 0x00, 0x00, // 1052  mov ecx,0x8b
+        0xE8, 0x21, 0x00,                   // 1058  call 0x107c
+        0xBE, 0x36, 0x11,                   // 105b  mov si,0x1136
+        0xE8, 0x43, 0x00,                   // 105e  call 0x10a4
+        0xBD, 0x7B, 0x10,                   // 1061  mov bp,0x107b
+        0x66, 0x31, 0xC9,                   // 1064  xor ecx,ecx
+        0x0F, 0x33,                         // 1067  rdpmc
+        0x66, 0x50,                         // 1069  push eax
+        0xBE, 0x1E, 0x11,                   // 106b  mov si,0x111e
+        0xE8, 0x33, 0x00,                   // 106e  call 0x10a4
+        0x66, 0x58,                         // 1071  pop eax
+        0xE8, 0x39, 0x00,                   // 1073  call 0x10af
+        0xB0, 0x0A,                         // 1076  mov al,0xa
+        0xE8, 0x4F, 0x00,                   // 1078  call 0x10ca
+        // done:
+        0xF4,                               // 107b  hlt
+        // write:
+        0xBE, 0x22, 0x11,                   // 107c  mov si,0x1122
+        0xE8, 0x22, 0x00,                   // 107f  call 0x10a4
+        0x66, 0x89, 0xC8,                   // 1082  mov eax,ecx
+        0xE8, 0x27, 0x00,                   // 1085  call 0x10af
+        0x5D,                               // 1088  pop bp
+        0x66, 0x31, 0xC0,                   // 1089  xor eax,eax
+        0x66, 0x31, 0xD2,                   // 108c  xor edx,edx
+        0x0F, 0x30,                         // 108f  wrmsr
+        0xBE, 0x29, 0x11,                   // 1091  mov si,0x1129
+        0xE8, 0x0D, 0x00,                   // 1094  call 0x10a4
+        0xFF, 0xE5,                         // 1097  jmp bp
+        // fault:
+        0x83, 0xC4, 0x06,                   // 1099  add sp,0x6
+        0xBE, 0x2E, 0x11,                   // 109c  mov si,0x112e
+        0xE8, 0x02, 0x00,                   // 109f  call 0x10a4
+        0xFF, 0xE5,                         // 10a2  jmp bp
+        // puts:
+        0xAC,                               // 10a4  lods al,byte ds:[si]
+        0x84, 0xC0,                         // 10a5  test al,al
+        0x74, 0x05,                         // 10a7  je 0x10ae
+        0xE8, 0x1E, 0x00,                   // 10a9  call 0x10ca
+        0xEB, 0xF6,                         // 10ac  jmp 0x10a4
+        // return:
+        0xC3,                               // 10ae  ret
+        // hex:
+        0x51,                               // 10af  push cx
+        0xB9, 0x08, 0x00,                   // 10b0  mov cx,0x8
+        // digit:
+        0x66, 0xC1, 0xC0, 0x04,             // 10b3  rol eax,0x4
+        0x50,                               // 10b7  push ax
+        0x24, 0x0F,                         // 10b8  and al,0xf
+        0x3C, 0x0A,                         // 10ba  cmp al,0xa
+        0x72, 0x02,                         // 10bc  jb 0x10c0
+        0x04, 0x27,                         // 10be  add al,0x27
+        // decimal:
+        0x04, 0x30,                         // 10c0  add al,0x30
+        0xE8, 0x05, 0x00,                   // 10c2  call 0x10ca
+        0x58,                               // 10c5  pop ax
+        0xE2, 0xEB,                         // 10c6  loop 0x10b3
+        0x59,                               // 10c8  pop cx
+        0xC3,                               // 10c9  ret
+        // putc:
+        0x52,                               // 10ca  push dx
+        0xBA, 0xF8, 0x03,                   // 10cb  mov dx,0x3f8
+        0xEE,                               // 10ce  out dx,al
+        0x5A,                               // 10cf  pop dx
+        0xC3,                               // 10d0  ret
+    ],
+    #[rustfmt::skip]
+    data: &[
+        0x10, 0x00, 0x00, 0x00, // 00000010  the time-stamp counter
+        0x17, 0x00, 0x00, 0x00, // 00000017  which board the CPU is on
+        0x1B, 0x00, 0x00, 0x00, // 0000001b  where the local interrupt controller is
+        0x3A, 0x00, 0x00, 0x00, // 0000003a  feature control
+        0x8B, 0x00, 0x00, 0x00, // 0000008b  the microcode version
+        0xCE, 0x00, 0x00, 0x00, // 000000ce  platform information
+        0xE7, 0x00, 0x00, 0x00, // 000000e7  a counter that runs with real time
+        0xE8, 0x00, 0x00, 0x00, // 000000e8  a counter that runs with the real CPU speed
+        0x74, 0x01, 0x00, 0x00, // 00000174  a system-call register the guest owns
+        0x98, 0x01, 0x00, 0x00, // 00000198  the speed the CPU runs at now
+        0x9C, 0x01, 0x00, 0x00, // 0000019c  the temperature
+        0xA0, 0x01, 0x00, 0x00, // 000001a0  miscellaneous switches
+        0x77, 0x02, 0x00, 0x00, // 00000277  page attributes, which the guest owns
+        0x01, 0x4D, 0x56, 0x4B, // 4b564d01  the clock KVM offers its guests
+        0x80, 0x00, 0x00, 0xC0, // c0000080  long-mode switches, which the guest owns
+        0x00, 0x01, 0x00, 0xC0, // c0000100  the FS base, which the guest owns
+        0x03, 0x01, 0x00, 0xC0, // c0000103  the number RDTSCP returns, which the guest owns
+        0xFF, 0xFF, 0xFF, 0xFF, // ffffffff  the end of the list
+        0x6D, 0x73, 0x72, 0x20, 0x00, // "msr "
+        0x20, 0x3D, 0x20, 0x00, // " = "
+        0x77, 0x72, 0x6D, 0x73, 0x72, 0x20, 0x00, // "wrmsr "
+        0x20, 0x6F, 0x6B, 0x0A, 0x00, // " ok\n"
+        0x20, 0x66, 0x61, 0x75, 0x6C, 0x74, 0x0A, 0x00, // " fault\n"
+        0x72, 0x64, 0x70, 0x6D, 0x63, 0x00, // "rdpmc"
+    ],
+};
+
 /// The built-in guests.
-pub const ALL: &[FlatImage] = &[HELLO, TSC, MMIO, HELLO64];
+pub const ALL: &[FlatImage] = &[HELLO, TSC, MMIO, HELLO64, CPUID, RAND, MSR];
 
 /// Looks a built-in guest up by name.
 #[must_use]
@@ -219,9 +632,108 @@ mod tests {
     }
 
     #[test]
+    fn the_msr_guest_reads_the_list_the_tests_expect() {
+        let list = MSR.data;
+        let numbers: Vec<u32> = list
+            .chunks_exact(4)
+            .map(|word| u32::from_le_bytes([word[0], word[1], word[2], word[3]]))
+            .take_while(|number| *number != u32::MAX)
+            .collect();
+        assert_eq!(numbers, MSR_READS);
+
+        // `mov di, imm16` at offset 15 carries the address of the list: the first byte after
+        // the code.
+        assert_eq!(MSR.code[15], 0xBF);
+        let operand = u64::from(u16::from_le_bytes([MSR.code[16], MSR.code[17]]));
+        assert_eq!(operand, LOAD_ADDR + MSR.code.len() as u64);
+    }
+
+    #[test]
+    fn the_msr_guest_covers_all_three_kinds_of_register() {
+        use crate::msr;
+        let owned = |index: &u32| msr::IN_KERNEL.iter().any(|register| register.index == *index);
+        let ruled = |index: &u32| msr::rule(*index).is_some();
+        assert!(MSR_READS.iter().any(owned));
+        assert!(MSR_READS.iter().any(ruled));
+        assert!(MSR_READS.iter().any(|index| !owned(index) && !ruled(index)));
+        // Every register the monitor answers is read by the guest.
+        assert!(msr::RULES.iter().all(|rule| MSR_READS.contains(&rule.index)));
+    }
+
+    #[test]
+    fn the_rand_guest_points_at_its_texts_and_its_handler() {
+        let code = RAND.code;
+        let end = LOAD_ADDR + code.len() as u64;
+        // `mov si, imm16` at offset 15: the first text, right after the code.
+        assert_eq!(code[15], 0xBE);
+        assert_eq!(u64::from(u16::from_le_bytes([code[16], code[17]])), end);
+        // The two handler slots both hold the address of `add sp, 6`.
+        for at in [7, 13] {
+            let handler = usize::from(u16::from_le_bytes([code[at], code[at + 1]]));
+            let offset = handler - LOAD_ADDR as usize;
+            assert_eq!(code[offset..offset + 3], [0x83, 0xC4, 0x06]);
+        }
+        // The two instructions under test.
+        assert_eq!(code[24..28], [0x66, 0x0F, 0xC7, 0xF0], "rdrand eax");
+        assert_eq!(code[45..49], [0x66, 0x0F, 0xC7, 0xF8], "rdseed eax");
+        assert_eq!(RAND.data, b"rdrand: \0rdseed: \0fault\n\0");
+    }
+
+    #[test]
+    fn the_cpuid_walk_prints_sub_leaves_while_they_differ() {
+        // A CPU with two basic leaves and nothing else. Leaf 1 has three sub-leaves, and a
+        // leaf outside every range answers like the last basic leaf, as on an Intel CPU.
+        let answer = |function: u32, index: u32| match (function, index) {
+            (0, _) => [1, 0xa, 0xb, 0xc],
+            (1, 0..3) => [index, 0, 0, 0],
+            _ => [0; 4],
+        };
+        let lines: Vec<String> = cpuid_dump(answer).lines().map(str::to_owned).collect();
+        assert_eq!(
+            lines,
+            [
+                "00000000 0: 00000001 0000000a 0000000b 0000000c",
+                "00000001 0: 00000000 00000000 00000000 00000000",
+                "00000001 1: 00000001 00000000 00000000 00000000",
+                "00000001 2: 00000002 00000000 00000000 00000000",
+                // Sub-leaf 3 is zero, which differs from sub-leaf 2. Sub-leaf 4 repeats it.
+                "00000001 3: 00000000 00000000 00000000 00000000",
+                // The two other ranges do not exist: their first leaf, once.
+                "40000000 0: 00000000 00000000 00000000 00000000",
+                "80000000 0: 00000000 00000000 00000000 00000000",
+            ]
+        );
+    }
+
+    #[test]
+    fn the_cpuid_walk_stops_after_64_leaves_and_5_sub_leaves() {
+        // Every leaf claims the range never ends, and every sub-leaf differs from the last.
+        let dump = cpuid_dump(|function, index| [u32::MAX, function, index, 0]);
+        assert_eq!(dump.lines().count(), 3 * 64 * 5);
+        assert!(dump.lines().any(|line| line.starts_with("0000003f 4:")));
+        assert!(!dump.contains("00000040 0:"));
+    }
+
+    #[test]
+    fn the_lines_the_guests_print_have_a_fixed_form() {
+        assert_eq!(
+            cpuid_line(0xd, 1, [7, 0x240, 0, 0]),
+            "0000000d 1: 00000007 00000240 00000000 00000000\n"
+        );
+        assert_eq!(msr_read_line(0x8b, Some(0x133 << 32)), "msr 0000008b = 0000013300000000\n");
+        assert_eq!(msr_read_line(0x10, None), "msr 00000010 fault\n");
+        assert_eq!(msr_write_line(0x8b, true), "wrmsr 0000008b ok\n");
+        assert_eq!(msr_write_line(0x10, false), "wrmsr 00000010 fault\n");
+    }
+
+    #[test]
     fn guests_are_found_by_name() {
         assert_eq!(by_name("hello").map(|guest| guest.name), Some("hello"));
         assert_eq!(by_name("tsc").map(|guest| guest.name), Some("tsc"));
         assert!(by_name("nope").is_none());
+        // Every guest has its own name.
+        for guest in ALL {
+            assert_eq!(ALL.iter().filter(|other| other.name == guest.name).count(), 1);
+        }
     }
 }

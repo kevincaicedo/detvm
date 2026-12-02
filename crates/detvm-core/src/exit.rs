@@ -25,6 +25,22 @@ pub struct Regs {
 }
 
 impl Regs {
+    /// The registers as bytes, in the order of [`Regs::named`], each lowest byte first.
+    #[must_use]
+    pub fn to_bytes(&self) -> Vec<u8> {
+        self.named().iter().flat_map(|(_, value)| value.to_le_bytes()).collect()
+    }
+
+    /// The registers as a piece of state, each one a named field.
+    #[must_use]
+    pub fn to_part(&self) -> StatePart {
+        let mut bytes = crate::StateBytes::new();
+        for (name, value) in self.named() {
+            bytes = bytes.name(name).u64(value);
+        }
+        bytes.part("general registers")
+    }
+
     /// Every register with its name, in a fixed order, for comparing and printing.
     #[must_use]
     pub fn named(&self) -> [(&'static str, u64); 18] {
@@ -48,6 +64,94 @@ impl Regs {
             ("rip", self.rip),
             ("rflags", self.rflags),
         ]
+    }
+}
+
+/// One named piece of a machine's state, as bytes: the general registers, the timer chip,
+/// and so on. Two machines in the same state give the same pieces.
+///
+/// State is kept in pieces so that a comparison can say which one differs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StatePart {
+    /// What this piece is, in words a person can read.
+    pub name: &'static str,
+    /// Its content. The layout is whatever the owner chose, as long as it is the same on
+    /// every run.
+    pub bytes: Vec<u8>,
+    /// The names of the fields inside `bytes`: where each one starts, in order. A field
+    /// runs to the start of the next. Empty when the owner named nothing. The names are for
+    /// people, and take no part in the state hash.
+    pub fields: Vec<(usize, String)>,
+}
+
+impl StatePart {
+    /// A piece named `name` holding `bytes`, with no named fields. A piece with named fields
+    /// is built with [`StateBytes`](crate::StateBytes).
+    #[must_use]
+    pub fn new(name: &'static str, bytes: Vec<u8>) -> Self {
+        Self { name, bytes, fields: Vec::new() }
+    }
+
+    /// The names of the fields that are not the same in `other`, in order. Empty when the
+    /// two pieces are equal, and also when this piece has no named fields.
+    #[must_use]
+    pub fn differing_fields(&self, other: &Self) -> Vec<String> {
+        if self.fields.is_empty() {
+            return Vec::new();
+        }
+        let mut names: Vec<String> = Vec::new();
+        let mut note = |name: &str| {
+            if names.last().map(String::as_str) != Some(name) {
+                names.push(name.to_owned());
+            }
+        };
+        // The field a byte belongs to is the last one that starts at or before it.
+        let field_at = |offset: usize| {
+            let next = self.fields.partition_point(|(start, _)| *start <= offset);
+            next.checked_sub(1).map_or("the part with no name", |field| &self.fields[field].1)
+        };
+        let shared = self.bytes.len().min(other.bytes.len());
+        for offset in (0..shared).filter(|&offset| self.bytes[offset] != other.bytes[offset]) {
+            note(field_at(offset));
+        }
+        // One piece is longer: the difference is in the field where the shorter one ends.
+        if self.bytes.len() != other.bytes.len() {
+            note(field_at(shared.saturating_sub(1)));
+        }
+        names
+    }
+}
+
+/// Where the monitor writes its answer to an access to a model-specific register.
+///
+/// Like the slices of a port access, it points into memory shared with the virtual CPU.
+#[derive(Debug)]
+pub struct MsrReply<'a> {
+    value: &'a mut u64,
+    fault: &'a mut u8,
+}
+
+impl<'a> MsrReply<'a> {
+    /// A reply that writes a read's value to `value` and the "fault" mark to `fault`.
+    pub fn new(value: &'a mut u64, fault: &'a mut u8) -> Self {
+        Self { value, fault }
+    }
+
+    /// The read succeeds and gives `value`.
+    pub fn value(&mut self, value: u64) {
+        *self.value = value;
+        *self.fault = 0;
+    }
+
+    /// The write is accepted.
+    pub fn accept(&mut self) {
+        *self.fault = 0;
+    }
+
+    /// The access fails. The guest gets a general-protection fault, as it would on a CPU
+    /// that does not have the register.
+    pub fn fault(&mut self) {
+        *self.fault = 1;
     }
 }
 
@@ -90,6 +194,22 @@ pub enum Exit<'a> {
         addr: u64,
         /// Where the answer goes.
         data: &'a mut [u8],
+    },
+    /// The guest reads a model-specific register that the host does not answer by itself.
+    MsrRead {
+        /// The register's number.
+        index: u32,
+        /// Where the answer goes.
+        reply: MsrReply<'a>,
+    },
+    /// The guest writes a model-specific register that the host does not handle by itself.
+    MsrWrite {
+        /// The register's number.
+        index: u32,
+        /// What the guest wrote.
+        value: u64,
+        /// Where the answer goes.
+        reply: MsrReply<'a>,
     },
     /// The guest executed `hlt`: it has nothing to do until an interrupt arrives.
     Hlt,
@@ -138,9 +258,26 @@ pub trait Vcpu {
     /// Fails when the host cannot read the CPU's state.
     fn regs(&self) -> Result<Regs, Self::Error>;
 
+    /// Everything about the CPU that the guest can observe or that decides what it does
+    /// next, in named pieces: the general registers first, then whatever else this CPU has.
+    ///
+    /// Call it between two runs. It must not change the CPU.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the host cannot read the CPU's state.
+    fn state(&self) -> Result<Vec<StatePart>, Self::Error>;
+
     /// Whether the guest would take an interrupt injected now. False while the guest has
     /// interrupts off, for one instruction after it turns them on, and while an injected
     /// interrupt has not been delivered yet. The answer describes the state at the last exit.
+    ///
+    /// It is also false while the CPU has a fault to deliver: the monitor answered the last
+    /// exit, an access to a model-specific register, with a fault, and the CPU has not run
+    /// since. The next run delivers that fault, and a CPU delivers one thing at a time. KVM
+    /// drops an interrupt that is handed over together with a fault, and says nothing: the
+    /// interrupt controller then waits for ever for a handler that never started. Milestone
+    /// M2 met that as a guest whose timer stopped.
     fn ready_for_interrupt(&self) -> bool;
 
     /// Whether the guest had interrupts enabled at the last exit (its `IF` flag).

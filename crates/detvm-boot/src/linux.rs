@@ -13,6 +13,12 @@
 //! The zero page is how the kernel learns what machine it is on: how much memory there is
 //! and where, where its command line is, and where the initramfs is. A PC's firmware and
 //! boot loader fill it in. Here we do.
+//!
+//! The zero page can also point to a list of extra entries, the "setup data". One kind of
+//! entry is a seed for the kernel's random-number generator. A kernel has no good source of
+//! randomness early in boot, so a boot loader may hand it some. detvm hands it bytes derived
+//! from the run's seed: the kernel's generator is ready at once, and nothing the host could
+//! not repeat went into it.
 
 use std::fmt;
 
@@ -46,12 +52,21 @@ mod field {
     pub const KERNEL_ALIGNMENT: usize = 0x230;
     /// The size of the command line.
     pub const CMDLINE_SIZE: usize = 0x238;
+    /// The address of the first entry of the setup data (64 bits). Zero when there is none.
+    pub const SETUP_DATA: usize = 0x250;
     /// The memory map: entries of 20 bytes each.
     pub const E820_TABLE: usize = 0x2d0;
 }
 
 /// The memory map's type for ordinary, usable memory.
 const E820_RAM: u32 = 1;
+/// The setup-data type for a random seed (`SETUP_RNG_SEED` in the kernel's `setup_data.h`).
+const SETUP_RNG_SEED: u32 = 9;
+/// How many bytes of seed the kernel is given: 256 bits, all its generator needs to be ready.
+pub const RNG_SEED_LEN: usize = 32;
+/// The header of a setup-data entry: the address of the next entry (64 bits), the type and
+/// the length of the data (32 bits each).
+const SETUP_DATA_HEADER_LEN: usize = 16;
 /// The alignment the kernel is built for: 16 MiB.
 const KERNEL_ALIGNMENT: u32 = 0x100_0000;
 
@@ -129,6 +144,11 @@ impl From<OutOfRange> for BootError {
 /// Writes a kernel, its command line, an optional initramfs and everything the boot protocol
 /// asks for into guest memory.
 ///
+/// `rng_seed` is handed to the kernel as the seed of its random-number generator. With
+/// `None` the kernel gets no seed and has to wait until it has gathered randomness from the
+/// timing of events, which is exactly the kind of input a deterministic machine must not
+/// have.
+///
 /// # Errors
 ///
 /// Fails when the kernel is not a loadable `vmlinux`, when something does not fit, or when
@@ -138,6 +158,7 @@ pub fn load(
     kernel: &[u8],
     initrd: Option<&[u8]>,
     cmdline: &str,
+    rng_seed: Option<&[u8; RNG_SEED_LEN]>,
 ) -> Result<Loaded, BootError> {
     let size = memory.size();
     if size > layout::DEVICE_HOLE_START {
@@ -161,7 +182,15 @@ pub fn load(
     text.push(0);
     memory.write(layout::CMDLINE, &text)?;
 
-    memory.write(layout::ZERO_PAGE, &zero_page(size, text.len(), initrd))?;
+    let setup_data = match rng_seed {
+        Some(seed) => {
+            memory.write(layout::SETUP_DATA, &rng_seed_entry(seed))?;
+            Some(layout::SETUP_DATA)
+        }
+        None => None,
+    };
+
+    memory.write(layout::ZERO_PAGE, &zero_page(size, text.len(), initrd, setup_data))?;
     let long_mode = long_mode::set_up(memory)?;
 
     let regs = Regs {
@@ -192,15 +221,28 @@ fn place_initrd(
     Ok((addr, len))
 }
 
+/// The setup-data entry that carries a random seed: a header, then the seed. It is the only
+/// entry, so its "next" field is zero.
+#[must_use]
+pub fn rng_seed_entry(seed: &[u8; RNG_SEED_LEN]) -> [u8; SETUP_DATA_HEADER_LEN + RNG_SEED_LEN] {
+    let mut entry = [0u8; SETUP_DATA_HEADER_LEN + RNG_SEED_LEN];
+    entry[8..12].copy_from_slice(&SETUP_RNG_SEED.to_le_bytes());
+    entry[12..16].copy_from_slice(&(RNG_SEED_LEN as u32).to_le_bytes());
+    entry[SETUP_DATA_HEADER_LEN..].copy_from_slice(seed);
+    entry
+}
+
 /// Builds the zero page for a machine with `memory_size` bytes of memory.
 ///
 /// The memory map has two entries, as on a PC: low memory up to the address where firmware
-/// data would start, and everything from 1 MiB up.
+/// data would start, and everything from 1 MiB up. `setup_data` is the address of the first
+/// extra entry, when there is one.
 #[must_use]
 pub fn zero_page(
     memory_size: u64,
     cmdline_len: usize,
     initrd: Option<(u64, u64)>,
+    setup_data: Option<u64>,
 ) -> [u8; ZERO_PAGE_LEN] {
     let mut page = [0u8; ZERO_PAGE_LEN];
 
@@ -214,6 +256,9 @@ pub fn zero_page(
         // `place_initrd` keeps both below 4 GiB.
         put(&mut page, field::RAMDISK_IMAGE, &(addr as u32).to_le_bytes());
         put(&mut page, field::RAMDISK_SIZE, &(len as u32).to_le_bytes());
+    }
+    if let Some(addr) = setup_data {
+        put(&mut page, field::SETUP_DATA, &addr.to_le_bytes());
     }
 
     let mut regions = vec![(0, layout::LOW_MEMORY_END.min(memory_size))];
@@ -261,7 +306,9 @@ mod tests {
         let mut memory = vec![0u8; (32 * MIB) as usize];
         let initrd = vec![0x5Au8; 5000];
 
-        let loaded = load(&mut memory, &kernel(), Some(&initrd), "console=ttyS0").expect("loads");
+        let seed = [0xA5u8; RNG_SEED_LEN];
+        let loaded = load(&mut memory, &kernel(), Some(&initrd), "console=ttyS0", Some(&seed))
+            .expect("loads");
 
         // Registers: start at the kernel's entry, with rsi pointing at the zero page and
         // interrupts off.
@@ -298,13 +345,55 @@ mod tests {
         assert_eq!(u64_at(&memory, page + 0x2e4), MIB);
         assert_eq!(u64_at(&memory, page + 0x2ec), 31 * MIB);
         assert_eq!(u32_at(&memory, page + 0x2f4), 1);
+
+        // The seed: the zero page points at one entry of type 9 with 32 bytes of data and
+        // no entry after it.
+        let entry = u64_at(&memory, page + 0x250);
+        assert_eq!(entry, layout::SETUP_DATA);
+        assert_eq!(u64_at(&memory, entry), 0);
+        assert_eq!(u32_at(&memory, entry + 8), 9);
+        assert_eq!(u32_at(&memory, entry + 12), 32);
+        assert_eq!(memory[entry as usize + 16..entry as usize + 48], seed);
+    }
+
+    #[test]
+    fn without_a_seed_the_zero_page_points_at_no_extra_data() {
+        let mut memory = vec![0u8; (32 * MIB) as usize];
+        load(&mut memory, &kernel(), None, "", None).expect("loads");
+        assert_eq!(u64_at(&memory, layout::ZERO_PAGE + 0x250), 0);
+        let entry = layout::SETUP_DATA as usize;
+        assert!(memory[entry..entry + 48].iter().all(|&byte| byte == 0));
+    }
+
+    #[test]
+    fn the_boot_tables_do_not_overlap() {
+        // Each of these is written by `load`, at a fixed address, with a fixed size.
+        let mut ranges = [
+            (layout::GDT, 6 * 8),
+            (layout::ZERO_PAGE, ZERO_PAGE_LEN as u64),
+            (layout::PML4, 4096),
+            (layout::PDPT, 4096),
+            (layout::PD, 4096),
+            (layout::SETUP_DATA, (SETUP_DATA_HEADER_LEN + RNG_SEED_LEN) as u64),
+            (layout::CMDLINE, layout::CMDLINE_MAX as u64),
+        ];
+        ranges.sort_unstable();
+        for pair in ranges.windows(2) {
+            assert!(pair[0].0 + pair[0].1 <= pair[1].0, "{pair:x?} overlap");
+        }
+        // The stack grows down from its start into the page above the zero page.
+        const {
+            assert!(layout::BOOT_STACK > layout::ZERO_PAGE + ZERO_PAGE_LEN as u64);
+            assert!(layout::BOOT_STACK <= layout::PML4);
+        }
+        assert!(ranges.iter().all(|(start, len)| start + len <= layout::LOW_MEMORY_END));
     }
 
     #[test]
     fn a_field_the_kernel_treats_as_a_sentinel_stays_zero() {
         // The kernel wipes most of the zero page when the byte at 0x1ef is not zero: it takes
         // that as a sign that the boot loader left old data in the page.
-        let page = zero_page(64 * MIB, 1, None);
+        let page = zero_page(64 * MIB, 1, None, None);
         assert_eq!(page[0x1ef], 0);
         // With no initramfs its two fields are zero as well.
         assert_eq!(page[0x218..0x220], [0; 8]);
@@ -314,7 +403,8 @@ mod tests {
     fn loading_twice_gives_the_same_memory() {
         let run = || {
             let mut memory = vec![0u8; (32 * MIB) as usize];
-            let loaded = load(&mut memory, &kernel(), Some(b"initrd"), "quiet").expect("loads");
+            let loaded = load(&mut memory, &kernel(), Some(b"initrd"), "quiet", Some(&[7; 32]))
+                .expect("loads");
             (memory, loaded)
         };
         assert!(run() == run());
@@ -324,23 +414,32 @@ mod tests {
     fn what_does_not_fit_is_refused() {
         let mut memory = vec![0u8; (32 * MIB) as usize];
         let long_line = "x".repeat(layout::CMDLINE_MAX);
-        assert_eq!(load(&mut memory, &kernel(), None, &long_line), Err(BootError::BadCommandLine));
-        assert_eq!(load(&mut memory, &kernel(), None, "a\0b"), Err(BootError::BadCommandLine));
+        assert_eq!(
+            load(&mut memory, &kernel(), None, &long_line, None),
+            Err(BootError::BadCommandLine)
+        );
+        assert_eq!(
+            load(&mut memory, &kernel(), None, "a\0b", None),
+            Err(BootError::BadCommandLine)
+        );
 
         // An initramfs that would overlap the kernel.
         let huge = vec![0u8; (16 * MIB) as usize];
-        assert_eq!(load(&mut memory, &kernel(), Some(&huge), ""), Err(BootError::NoRoomForInitrd));
+        assert_eq!(
+            load(&mut memory, &kernel(), Some(&huge), "", None),
+            Err(BootError::NoRoomForInitrd)
+        );
 
         // A file that is not a kernel.
         assert_eq!(
-            load(&mut memory, b"not a kernel", None, ""),
+            load(&mut memory, b"not a kernel", None, "", None),
             Err(BootError::Kernel(ElfError::NotElf))
         );
 
         // Memory too small for the kernel's load address.
         let mut small = vec![0u8; (8 * MIB) as usize];
         assert!(matches!(
-            load(&mut small, &kernel(), None, ""),
+            load(&mut small, &kernel(), None, "", None),
             Err(BootError::Kernel(ElfError::OutOfRange(_)))
         ));
     }

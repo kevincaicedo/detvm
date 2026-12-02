@@ -11,6 +11,8 @@
 //! work in between, and it follows whatever clock drives it: the host's in M1, the virtual
 //! one from M3.
 
+use detvm_core::StateBytes;
+
 /// How many times a second the chip's input clock ticks.
 pub const PIT_HZ: u64 = 1_193_182;
 
@@ -209,6 +211,38 @@ impl Default for Pit {
 }
 
 impl Pit {
+    /// Everything the chip remembers, as bytes for the state hash.
+    ///
+    /// The moment each counter was started is part of it. Until virtual time arrives in
+    /// milestone M3 that moment comes from the host's clock, so this piece of state differs
+    /// between two runs as soon as the guest has started a counter.
+    #[must_use]
+    pub fn state(&self) -> StateBytes {
+        let mut bytes = StateBytes::new();
+        for (number, counter) in self.counters.iter().enumerate() {
+            bytes = bytes
+                .name(format!("counter {number}: mode"))
+                .u8(counter.mode)
+                .u8(counter.access as u8)
+                .name(format!("counter {number}: the number loaded"))
+                .u64(counter.reload)
+                .name(format!("counter {number}: the time it was started"))
+                .option(counter.started_ns)
+                .name(format!("counter {number}: a half-done read or write"))
+                .option(counter.low_byte.map(u64::from))
+                .option(counter.high_byte.map(u64::from))
+                .name(format!("counter {number}: the latched value"))
+                .option(counter.latched.map(u64::from));
+        }
+        bytes
+            .name("ticks handed on as interrupts")
+            .u64(self.reported)
+            .name("port 0x61")
+            .bool(self.gate2)
+            .bool(self.speaker)
+            .bool(self.toggle)
+    }
+
     /// A timer with every counter standing still.
     #[must_use]
     pub fn new() -> Self {

@@ -6,7 +6,7 @@
 
 use std::collections::VecDeque;
 
-use crate::exit::{Exit, Regs, Vcpu};
+use crate::exit::{Exit, MsrReply, Regs, StatePart, Vcpu};
 use crate::trace::{ExitKind, Trace, TraceEvent};
 
 /// One thing the scripted CPU does when asked to run.
@@ -45,10 +45,21 @@ pub struct ScriptedVcpu {
     rip: u64,
     /// Plays the part of the memory a real CPU shares with the monitor.
     shared: Vec<u8>,
+    /// The same, for the answer to a register access.
+    msr_value: u64,
+    msr_fault: u8,
+    /// What the monitor answered to each register access, in order: the value, or `None` for
+    /// a fault. A write that was accepted is noted as `Some(0)`.
+    msr_answers: Vec<Option<u64>>,
+    /// Whether the last exit was a register access whose answer has not been noted yet.
+    msr_answer_due: bool,
     interrupts_on: bool,
     /// An injected interrupt the guest has not taken yet. It takes it when it next runs.
     holding_interrupt: bool,
     injected: Vec<u8>,
+    /// Interrupts that were injected while a fault was waiting to be delivered, and so never
+    /// reached the guest.
+    dropped: Vec<u8>,
     window_requests: Vec<bool>,
 }
 
@@ -60,9 +71,14 @@ impl ScriptedVcpu {
             steps: steps.into_iter().collect(),
             rip: 0,
             shared: Vec::new(),
+            msr_value: 0,
+            msr_fault: 0,
+            msr_answers: Vec::new(),
+            msr_answer_due: false,
             interrupts_on: false,
             holding_interrupt: false,
             injected: Vec::new(),
+            dropped: Vec::new(),
             window_requests: Vec::new(),
         }
     }
@@ -83,10 +99,23 @@ impl ScriptedVcpu {
         Self::new(exits)
     }
 
-    /// Every vector injected so far, in order.
+    /// Every vector injected so far that the guest took or will take, in order.
     #[must_use]
     pub fn injected(&self) -> &[u8] {
         &self.injected
+    }
+
+    /// Every vector that was injected while the CPU had a fault to deliver. KVM drops such an
+    /// interrupt without a word, and so does this CPU. A correct monitor leaves this empty.
+    #[must_use]
+    pub fn dropped(&self) -> &[u8] {
+        &self.dropped
+    }
+
+    /// Whether the monitor answered the last exit with a fault that the guest has not been
+    /// given yet.
+    fn fault_waiting(&self) -> bool {
+        self.msr_answer_due && self.msr_fault != 0
     }
 
     /// Every change of the interrupt-window request, in order.
@@ -94,12 +123,32 @@ impl ScriptedVcpu {
     pub fn window_requests(&self) -> &[bool] {
         &self.window_requests
     }
+
+    /// What the monitor answered to each register access so far, in order: the value it gave,
+    /// or `None` for a fault. An accepted write is `Some(0)`.
+    ///
+    /// The answer to the last access is included once the CPU has been asked to run again, or
+    /// to show its state.
+    #[must_use]
+    pub fn msr_answers(&mut self) -> &[Option<u64>] {
+        self.note_msr_answer();
+        &self.msr_answers
+    }
+
+    /// Copies the monitor's answer to the last register access out of the shared fields.
+    fn note_msr_answer(&mut self) {
+        if self.msr_answer_due {
+            self.msr_answer_due = false;
+            self.msr_answers.push((self.msr_fault == 0).then_some(self.msr_value));
+        }
+    }
 }
 
 impl Vcpu for ScriptedVcpu {
     type Error = ScriptEnded;
 
     fn run(&mut self) -> Result<Exit<'_>, ScriptEnded> {
+        self.note_msr_answer();
         let event = loop {
             match self.steps.pop_front().ok_or(ScriptEnded)? {
                 Step::Interrupted => return Ok(Exit::Interrupted),
@@ -127,6 +176,16 @@ impl Vcpu for ScriptedVcpu {
                 self.shared = vec![0; len];
                 Exit::MmioRead { addr, data: &mut self.shared }
             }
+            ExitKind::MsrRead { index, .. } => {
+                (self.msr_value, self.msr_fault, self.msr_answer_due) = (0, 0, true);
+                let reply = MsrReply::new(&mut self.msr_value, &mut self.msr_fault);
+                Exit::MsrRead { index, reply }
+            }
+            ExitKind::MsrWrite { index, value, .. } => {
+                (self.msr_value, self.msr_fault, self.msr_answer_due) = (0, 0, true);
+                let reply = MsrReply::new(&mut self.msr_value, &mut self.msr_fault);
+                Exit::MsrWrite { index, value, reply }
+            }
             ExitKind::Hlt => Exit::Hlt,
             ExitKind::InterruptWindow => Exit::InterruptWindow,
             ExitKind::Shutdown => Exit::Shutdown,
@@ -142,8 +201,12 @@ impl Vcpu for ScriptedVcpu {
         Ok(Regs { rip: self.rip, ..Regs::default() })
     }
 
+    fn state(&self) -> Result<Vec<StatePart>, ScriptEnded> {
+        Ok(vec![self.regs()?.to_part()])
+    }
+
     fn ready_for_interrupt(&self) -> bool {
-        self.interrupts_on && !self.holding_interrupt
+        self.interrupts_on && !self.holding_interrupt && !self.fault_waiting()
     }
 
     fn interrupts_enabled(&self) -> bool {
@@ -151,8 +214,13 @@ impl Vcpu for ScriptedVcpu {
     }
 
     fn inject_interrupt(&mut self, vector: u8) -> Result<(), ScriptEnded> {
-        self.holding_interrupt = true;
-        self.injected.push(vector);
+        if self.fault_waiting() {
+            // The next run delivers the fault, and the interrupt is gone.
+            self.dropped.push(vector);
+        } else {
+            self.holding_interrupt = true;
+            self.injected.push(vector);
+        }
         Ok(())
     }
 

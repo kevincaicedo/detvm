@@ -122,7 +122,10 @@ perl -e 'alarm shift; exec @ARGV' "$timeout_seconds" \
     </dev/null | tee "$log"
 set -e
 
-if result="$(grep '^RIG-RESULT: PASS' "$log")"; then
+# The log is a console's output: it can hold bytes that make grep take it for a binary file
+# (-a reads it as text all the same), and its lines end with a carriage return.
+result="$(grep -a '^RIG-RESULT: PASS' "$log" | tr -d '\r' || true)"
+if [ -n "$result" ]; then
     echo "qemu-rig: ${result#RIG-RESULT: } (log: $log)" >&2
 else
     echo "qemu-rig: FAIL (log: $log)" >&2

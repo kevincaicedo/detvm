@@ -30,6 +30,11 @@ mod machines;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub use host_clock::HostClock;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-pub use linux::{Error, GuestRam, Kvm, KvmVcpu, Vm};
+pub use linux::{
+    Error, GuestRam, Kvm, KvmVcpu, Pmu, Vm, cores_for_guests, is_small_core, pin_to_cpu,
+};
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-pub use machines::{FLAT_RAM_LEN, FLAT64_RAM_LEN, linux_vcpu, run_flat, run_flat64};
+pub use machines::{
+    CHECKPOINT_EVERY, FLAT_RAM_LEN, FLAT64_RAM_LEN, HostReport, LinuxBoot, Machine, flat_machine,
+    linux_machine, on_cpu, record_flat, run_flat, run_flat64, with_memory,
+};

@@ -87,8 +87,8 @@ enum Next {
 ///    the CPU is asked to exit as soon as it can.
 /// 2. **Run.** The guest executes until its next exit.
 /// 3. **Handle.** Port accesses go to the board, and so do accesses to addresses that no
-///    memory backs. A halt waits for the next thing that can wake the guest, and ends the run
-///    when nothing can.
+///    memory backs and to model-specific registers the host leaves to us. A halt waits for
+///    the next thing that can wake the guest, and ends the run when nothing can.
 ///
 /// Every exit and every injection is added to `trace`.
 ///
@@ -108,10 +108,26 @@ pub fn run<V: Vcpu, B: Board, C: Clock>(
     trace: &mut Trace,
     max_exits: u64,
 ) -> Result<Stop, V::Error> {
+    run_counted(vcpu, board, clock, trace, max_exits).map(|(stop, _)| stop)
+}
+
+/// [`run`], which also returns how many exits the guest caused. The count is `max_exits`
+/// exactly when the run ends with [`Stop::ExitLimit`].
+///
+/// # Errors
+///
+/// As for [`run`].
+pub fn run_counted<V: Vcpu, B: Board, C: Clock>(
+    vcpu: &mut V,
+    board: &mut B,
+    clock: &mut C,
+    trace: &mut Trace,
+    max_exits: u64,
+) -> Result<(Stop, u64), V::Error> {
     let mut exits = 0u64;
     loop {
         if exits == max_exits {
-            return Ok(Stop::ExitLimit);
+            return Ok((Stop::ExitLimit, exits));
         }
 
         board.advance(clock.now_ns());
@@ -149,6 +165,23 @@ pub fn run<V: Vcpu, B: Board, C: Clock>(
                 };
                 (ExitKind::MmioRead { addr, len: data.len() }, next)
             }
+            Exit::MsrRead { index, mut reply } => {
+                let value = board.msr_read(index);
+                match value {
+                    Some(value) => reply.value(value),
+                    None => reply.fault(),
+                }
+                (ExitKind::MsrRead { index, value }, Next::Resume)
+            }
+            Exit::MsrWrite { index, value, mut reply } => {
+                let accepted = board.msr_write(index, value);
+                if accepted {
+                    reply.accept();
+                } else {
+                    reply.fault();
+                }
+                (ExitKind::MsrWrite { index, value, accepted }, Next::Resume)
+            }
             Exit::Hlt => (ExitKind::Hlt, Next::Idle),
             Exit::Shutdown => (ExitKind::Shutdown, Next::Stop(Stop::Shutdown)),
             Exit::FailEntry { hardware_reason } => (
@@ -166,16 +199,16 @@ pub fn run<V: Vcpu, B: Board, C: Clock>(
         record(vcpu, trace, kind)?;
 
         match next {
-            Next::Stop(stop) => return Ok(stop),
+            Next::Stop(stop) => return Ok((stop, exits)),
             Next::Resume => {}
             Next::Idle => {
                 if !wait_for_wake_up(vcpu, board, clock) {
-                    return Ok(Stop::Halted);
+                    return Ok((Stop::Halted, exits));
                 }
             }
         }
         if board.reset_requested() {
-            return Ok(Stop::Reset);
+            return Ok((Stop::Reset, exits));
         }
     }
 }
@@ -279,6 +312,58 @@ mod tests {
         assert_eq!(board.console(), b"abc");
         // One exit, however many items it carried.
         assert_eq!(trace.len(), 2);
+    }
+
+    #[test]
+    fn a_register_with_a_rule_reads_its_fixed_value_and_one_without_faults() {
+        let steps = vec![
+            // The microcode version, the way the manual says to read it: write zero first.
+            Step::exit(0x2000, ExitKind::MsrWrite { index: 0x8b, value: 0, accepted: false }),
+            Step::exit(0x2002, ExitKind::MsrRead { index: 0x8b, value: None }),
+            // The time-stamp counter has no rule: it does not exist as a register.
+            Step::exit(0x2004, ExitKind::MsrRead { index: 0x10, value: None }),
+            Step::exit(0x2006, ExitKind::MsrWrite { index: 0x10, value: 5, accepted: true }),
+            hlt(0x2008),
+        ];
+        let mut vcpu = ScriptedVcpu::new(steps);
+        let mut board = FirstBoard::new();
+        let mut trace = Trace::new();
+        let stop = run(&mut vcpu, &mut board, &mut ManualClock::new(), &mut trace, 100);
+        assert_eq!(stop, Ok(Stop::Halted));
+
+        // What the guest was given.
+        assert_eq!(vcpu.msr_answers(), [Some(0), Some(0x133 << 32), None, None]);
+        // What the trace says happened. The script's own idea of the answers is not copied.
+        let kinds: Vec<ExitKind> = trace.events().iter().map(|event| event.kind.clone()).collect();
+        assert_eq!(
+            kinds,
+            [
+                ExitKind::MsrWrite { index: 0x8b, value: 0, accepted: true },
+                ExitKind::MsrRead { index: 0x8b, value: Some(0x133 << 32) },
+                ExitKind::MsrRead { index: 0x10, value: None },
+                ExitKind::MsrWrite { index: 0x10, value: 5, accepted: false },
+                ExitKind::Hlt,
+            ]
+        );
+        assert_eq!(
+            trace.events()[1].to_string(),
+            "rip=0x2002 rdmsr index=0x8b value=0x13300000000"
+        );
+        assert_eq!(trace.events()[2].to_string(), "rip=0x2004 rdmsr index=0x10 fault");
+        assert_eq!(trace.events()[3].to_string(), "rip=0x2006 wrmsr index=0x10 value=0x5 fault");
+    }
+
+    #[test]
+    fn the_exit_count_comes_back_with_the_stop() {
+        let steps = vec![out(0x100b, COM1, b"h"), out(0x100b, COM1, b"i"), hlt(0x100f)];
+        let mut vcpu = ScriptedVcpu::new(steps);
+        let mut board = FirstBoard::new();
+        let mut clock = ManualClock::new();
+        let mut trace = Trace::off();
+        let first = run_counted(&mut vcpu, &mut board, &mut clock, &mut trace, 2);
+        assert_eq!(first, Ok((Stop::ExitLimit, 2)));
+        let second = run_counted(&mut vcpu, &mut board, &mut clock, &mut trace, 2);
+        assert_eq!(second, Ok((Stop::Halted, 1)));
     }
 
     #[test]
@@ -621,6 +706,96 @@ mod tests {
         assert_eq!(stop, Ok(Stop::Halted));
         assert_eq!(vcpu.injected(), [VECTOR]);
         assert_eq!(board.acknowledged, 1);
+    }
+
+    /// A read of the time-stamp counter's register, which has no rule: the monitor answers
+    /// with a fault.
+    fn faulting_read(rip: u64) -> Step {
+        Step::exit(rip, ExitKind::MsrRead { index: 0x10, value: None })
+    }
+
+    #[test]
+    fn an_interrupt_is_not_handed_over_together_with_a_fault() {
+        // A tick is due while the monitor answers a register read with a fault. The CPU's
+        // next run delivers the fault. An interrupt handed over with it would be lost, so it
+        // waits for the next moment the guest can take one.
+        let steps = vec![
+            Step::Interrupts { on: true },
+            faulting_read(0x2000),
+            // The guest's fault handler has run, and the CPU reports the open window.
+            Step::exit(0x2002, ExitKind::InterruptWindow),
+            out(0x2003, COM1, b"a"),
+            Step::Interrupts { on: false },
+            hlt(0x2004),
+        ];
+        let mut vcpu = ScriptedVcpu::new(steps);
+        let mut board = TimerBoard::new();
+        board.pending = true;
+        board.next_ns = None;
+        let mut trace = Trace::new();
+
+        let stop = run(&mut vcpu, &mut board, &mut ManualClock::new(), &mut trace, 100);
+
+        assert_eq!(stop, Ok(Stop::Halted));
+        assert_eq!(vcpu.dropped(), [0u8; 0]);
+        assert_eq!(vcpu.injected(), [VECTOR]);
+        // rdmsr, interrupt-window, inject, out a, hlt
+        assert_eq!(injections(&trace), [2]);
+        assert_eq!(vcpu.window_requests(), [true, false]);
+        assert_eq!(board.acknowledged, 1);
+    }
+
+    #[test]
+    fn a_fault_still_waits_when_the_run_is_taken_up_again() {
+        // The same, with the exit budget running out right after the faulting read. This is
+        // where a state hash is taken, and where milestone M2 lost a timer tick: the loop
+        // starts afresh, and must still know that the CPU has a fault to deliver.
+        let steps = vec![
+            Step::Interrupts { on: true },
+            faulting_read(0x2000),
+            Step::exit(0x2002, ExitKind::InterruptWindow),
+            Step::Interrupts { on: false },
+            hlt(0x2004),
+        ];
+        let mut vcpu = ScriptedVcpu::new(steps);
+        let mut board = TimerBoard::new();
+        board.next_ns = None;
+        let mut clock = ManualClock::new();
+        let mut trace = Trace::new();
+
+        assert_eq!(run(&mut vcpu, &mut board, &mut clock, &mut trace, 1), Ok(Stop::ExitLimit));
+        // The tick comes due while the guest is stopped.
+        board.pending = true;
+        assert_eq!(run(&mut vcpu, &mut board, &mut clock, &mut trace, 100), Ok(Stop::Halted));
+
+        assert_eq!(vcpu.dropped(), [0u8; 0]);
+        assert_eq!(vcpu.injected(), [VECTOR]);
+        assert_eq!(injections(&trace), [2]);
+    }
+
+    #[test]
+    fn the_scripted_cpu_drops_an_interrupt_that_comes_with_a_fault() {
+        // The two tests above pass only if the stand-in CPU really loses such an interrupt,
+        // as KVM does. Hand it one by force.
+        let mut vcpu =
+            ScriptedVcpu::new(vec![Step::Interrupts { on: true }, faulting_read(0x2000)]);
+        match vcpu.run() {
+            Ok(Exit::MsrRead { mut reply, .. }) => reply.fault(),
+            other => panic!("expected a register read, got {other:?}"),
+        }
+        assert!(!vcpu.ready_for_interrupt());
+        vcpu.inject_interrupt(VECTOR).expect("the stand-in takes anything");
+        assert_eq!(vcpu.dropped(), [VECTOR]);
+        assert_eq!(vcpu.injected(), [0u8; 0]);
+
+        // A read that is answered with a value leaves the CPU ready.
+        let read = Step::exit(0x2000, ExitKind::MsrRead { index: 0x8b, value: None });
+        let mut vcpu = ScriptedVcpu::new(vec![Step::Interrupts { on: true }, read]);
+        match vcpu.run() {
+            Ok(Exit::MsrRead { mut reply, .. }) => reply.value(7),
+            other => panic!("expected a register read, got {other:?}"),
+        }
+        assert!(vcpu.ready_for_interrupt());
     }
 
     #[test]

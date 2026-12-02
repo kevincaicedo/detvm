@@ -8,6 +8,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+detvm-boot.workspace = true
 detvm-core.workspace = true
 detvm-devices.workspace = true
 detvm-kvm.workspace = true

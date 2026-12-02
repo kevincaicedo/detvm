@@ -5,28 +5,41 @@
 
 #![forbid(unsafe_code)]
 
+mod report;
+
 use std::io::{self, Write};
+use std::path::Path;
 use std::process::ExitCode;
 
+use detvm_boot::cpuid::{self, Leak};
 use detvm_core::guest::{self, Mode};
-use detvm_core::{Difference, RunRecord, Stop, first_difference};
+use detvm_core::twin::short;
+use detvm_core::{RunRecord, Seed, Stop, first_difference, msr};
 
 const USAGE: &str = "\
-detvm, a deterministic virtual machine monitor (milestone M1)
+detvm, a deterministic virtual machine monitor (milestone M2)
 
 Usage:
   detvm run <guest> [--trace] [--max-exits N] [--long]
       Run a flat guest once. Its serial output goes to standard output.
 
   detvm boot --kernel <vmlinux> [--initrd <cpio>] [--cmdline <text>] [--mem-mib N]
-             [--trace] [--max-exits N]
+             [--seed N] [--trace] [--max-exits N]
       Boot a Linux kernel. Its console goes to standard output as it is written.
 
   detvm twin <guest> [--runs N] [--max-exits N]
   detvm twin --kernel <vmlinux> [--initrd <cpio>] ... [--runs N]
-      Run the guest N times (default 2) and compare each run with the first:
-      every exit and injected interrupt, the registers, the serial output and all
-      of memory.
+      Run the guest N times (default 2), each time on another core, and compare each
+      run with the first: every exit and injected interrupt, a hash of the machine's
+      state every so many exits, the registers, the serial output and all of memory.
+      When two runs differ, show where.
+
+  detvm cpu [--host]
+      Describe the CPU every guest gets: its CPUID table and what each model-specific
+      register answers. With --host, print the table KVM offers on this machine.
+
+  detvm cores
+      List the CPUs detvm runs guests on when --cpu is not given.
 
   detvm guests
       List the built-in flat guests.
@@ -37,7 +50,22 @@ Usage:
 <guest> is the name of a built-in guest, or the path of a file holding raw machine
 code: 16-bit code loaded at 0x1000, or with --long 64-bit code loaded at 0x100000.
 
---trace prints every exit and every injected interrupt to standard error.
+Options for run, boot and twin:
+  --seed N              The seed all of the run's randomness comes from (default 0).
+                        A kernel gets its random-number seed from it.
+  --cpu LIST            The CPUs to run on, such as 2 or 2,6 or 0-7. Run k of a twin
+                        check uses entry k of the list. Default: one CPU per core, the
+                        fast cores only on a machine with two kinds.
+  --out DIR             Write each run's trace, console and state hashes to files in DIR.
+  --trace               Print every exit and every injected interrupt to standard error.
+  --checkpoint-every N  For twin: hash the machine's state every N exits (default 100).
+  --context N           For twin: show N events before and after the first difference
+                        (default 3).
+
+Options that break determinism on purpose, to show that the checks catch it:
+  --leak rdrand         Put the RDRAND instruction back in the CPU's description.
+  --leak host-cpuid     Describe the host's CPU to the guest, not the fixed one.
+  --no-rng-seed         Boot the kernel without a seed for its random numbers.
 
 Exit status: 0 the guest ran and halted, 1 twin runs differ, 2 detvm could not run
 the guest, 3 the guest ended in another way (reset, fault, exit limit).
@@ -62,6 +90,15 @@ const FLAT_MAX_EXITS: u64 = 1_000_000;
 const LINUX_MAX_EXITS: u64 = 100_000_000;
 /// Guest memory for a kernel, in MiB.
 const DEFAULT_MEM_MIB: u64 = 128;
+/// How many exits pass between two state hashes of a twin check.
+const DEFAULT_CHECKPOINT_EVERY: u64 = 100;
+/// How many exits pass between two looks at the console of a booting kernel. Output appears
+/// on the terminal at most this many exits late.
+const LIVE_BURST: u64 = 64;
+
+/// What the kernel's random-number seed is derived for. Part of the derivation: changing it
+/// changes every seed's bytes.
+const RNG_SEED_PURPOSE: &str = "detvm 2026: the seed of the guest kernel's random-number generator";
 
 /// The exit status when twin runs differ.
 const DIFFERENT: u8 = 1;
@@ -91,6 +128,12 @@ fn command(args: &[String]) -> Result<ExitCode, String> {
         "boot" => boot(&Options::parse(rest)?),
         "twin" => twin(&Options::parse(rest)?),
         "image" => image(&Options::parse(rest)?),
+        "cpu" => cpu(&Options::parse(rest)?),
+        "cores" => {
+            let cores: Vec<String> = guest_cores()?.iter().map(usize::to_string).collect();
+            println!("{}", cores.join(" "));
+            Ok(ExitCode::SUCCESS)
+        }
         "guests" => {
             for guest in guest::ALL {
                 println!("{:<8} {}", guest.name, guest.about);
@@ -115,6 +158,14 @@ struct Options {
     trace: bool,
     runs: u64,
     max_exits: Option<u64>,
+    seed: u64,
+    rng_seed: bool,
+    cpus: Option<Vec<usize>>,
+    leak: Option<Leak>,
+    out: Option<String>,
+    checkpoint_every: u64,
+    context: usize,
+    host: bool,
 }
 
 impl Options {
@@ -129,18 +180,42 @@ impl Options {
             trace: false,
             runs: 2,
             max_exits: None,
+            seed: 0,
+            rng_seed: true,
+            cpus: None,
+            leak: None,
+            out: None,
+            checkpoint_every: DEFAULT_CHECKPOINT_EVERY,
+            context: 3,
+            host: false,
         };
         let mut args = args.iter();
         while let Some(arg) = args.next() {
             match arg.as_str() {
                 "--trace" => options.trace = true,
                 "--long" => options.long = true,
+                "--host" => options.host = true,
+                "--no-rng-seed" => options.rng_seed = false,
                 "--runs" => options.runs = number(arg, args.next())?,
                 "--max-exits" => options.max_exits = Some(number(arg, args.next())?),
                 "--mem-mib" => options.mem_mib = number(arg, args.next())?,
+                "--seed" => options.seed = number(arg, args.next())?,
+                "--checkpoint-every" => options.checkpoint_every = number(arg, args.next())?,
+                "--context" => {
+                    options.context = usize::try_from(number(arg, args.next())?)
+                        .map_err(|_| "--context is too large".to_owned())?;
+                }
                 "--kernel" => options.kernel = Some(text(arg, args.next())?),
                 "--initrd" => options.initrd = Some(text(arg, args.next())?),
                 "--cmdline" => options.cmdline = text(arg, args.next())?,
+                "--out" => options.out = Some(text(arg, args.next())?),
+                "--cpu" => options.cpus = Some(cpu_list(&text(arg, args.next())?)?),
+                "--leak" => {
+                    let name = text(arg, args.next())?;
+                    options.leak = Some(Leak::by_name(&name).ok_or_else(|| {
+                        format!("--leak takes `rdrand` or `host-cpuid`, got `{name}`")
+                    })?);
+                }
                 flag if flag.starts_with("--") => return Err(format!("unknown option `{flag}`")),
                 name if options.guest.is_none() => options.guest = Some(name.to_owned()),
                 extra => return Err(format!("unexpected argument `{extra}`")),
@@ -148,6 +223,9 @@ impl Options {
         }
         if options.runs < 2 {
             return Err("--runs needs at least 2: a twin check compares runs".to_owned());
+        }
+        if options.checkpoint_every == 0 {
+            return Err("--checkpoint-every needs at least 1".to_owned());
         }
         Ok(options)
     }
@@ -186,17 +264,62 @@ impl Options {
             initrd: self.initrd.as_deref().map(read).transpose()?,
             cmdline: self.cmdline.clone(),
             ram_len,
+            rng_seed: self.rng_seed.then(|| Seed(self.seed).bytes_for(RNG_SEED_PURPOSE)),
         })
+    }
+
+    /// How run number `index` (counting from zero) of this command should behave.
+    fn mode(&self, guest: &Guest, index: usize, kind: Kind) -> RunMode {
+        RunMode {
+            max_exits: self.max_exits.unwrap_or(guest.default_max_exits()),
+            trace: kind != Kind::Boot || self.trace || self.out.is_some(),
+            live: kind == Kind::Boot,
+            keep_memory: kind != Kind::Boot,
+            burst: if kind == Kind::Boot { LIVE_BURST } else { self.checkpoint_every },
+            checkpoints: kind != Kind::Boot,
+            leak: self.leak,
+            cpu: self.cpus.as_ref().map(|cpus| cpus[index % cpus.len()]),
+            index,
+        }
     }
 }
 
+/// Which command a run is for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Run,
+    Boot,
+    Twin,
+}
+
+/// A number, in decimal or, after `0x`, in hex.
 fn number(flag: &str, value: Option<&String>) -> Result<u64, String> {
     let value = value.ok_or_else(|| format!("{flag} needs a number"))?;
-    value.parse().map_err(|_| format!("{flag} needs a number, got `{value}`"))
+    let parsed = match value.strip_prefix("0x") {
+        Some(hex) => u64::from_str_radix(hex, 16),
+        None => value.parse(),
+    };
+    parsed.map_err(|_| format!("{flag} needs a number, got `{value}`"))
 }
 
 fn text(flag: &str, value: Option<&String>) -> Result<String, String> {
     value.cloned().ok_or_else(|| format!("{flag} needs a value"))
+}
+
+/// A list of CPU numbers such as `2`, `2,6` or `0-3,8`.
+fn cpu_list(text: &str) -> Result<Vec<usize>, String> {
+    let bad = || format!("--cpu needs a list of CPU numbers such as 2,6 or 0-7, got `{text}`");
+    let mut cpus = Vec::new();
+    for part in text.split(',') {
+        let (first, last) = part.split_once('-').unwrap_or((part, part));
+        let first: usize = first.trim().parse().map_err(|_| bad())?;
+        let last: usize = last.trim().parse().map_err(|_| bad())?;
+        if first > last || last - first > 4096 {
+            return Err(bad());
+        }
+        cpus.extend(first..=last);
+    }
+    Ok(cpus)
 }
 
 /// Something detvm can run.
@@ -204,7 +327,13 @@ enum Guest {
     /// Raw machine code.
     Flat { image: Vec<u8>, mode: Mode },
     /// A Linux kernel, given as the contents of its `vmlinux` file.
-    Linux { kernel: Vec<u8>, initrd: Option<Vec<u8>>, cmdline: String, ram_len: usize },
+    Linux {
+        kernel: Vec<u8>,
+        initrd: Option<Vec<u8>>,
+        cmdline: String,
+        ram_len: usize,
+        rng_seed: Option<[u8; 32]>,
+    },
 }
 
 impl Guest {
@@ -222,10 +351,29 @@ struct RunMode {
     max_exits: u64,
     /// Keep every exit. Costs a system call per exit.
     trace: bool,
-    /// Write console output to standard output as it appears.
+    /// Write console output to standard output as it appears, and say afterwards what the
+    /// guest asked for that the machine does not have.
     live: bool,
     /// Keep a copy of guest memory at the end, for comparing runs.
     keep_memory: bool,
+    /// How many exits pass between two stops.
+    burst: u64,
+    /// Hash the machine's state at every stop.
+    checkpoints: bool,
+    /// A leak to plant.
+    leak: Option<Leak>,
+    /// The CPU to run on, when the user chose.
+    cpu: Option<usize>,
+    /// Which run of the command this is, counting from zero. Without a chosen CPU, run k
+    /// goes to the k-th core.
+    index: usize,
+}
+
+/// A finished run, and where it ran.
+struct Ran {
+    record: RunRecord,
+    /// The CPU the run was pinned to.
+    cpu: usize,
 }
 
 fn image(options: &Options) -> Result<ExitCode, String> {
@@ -235,23 +383,87 @@ fn image(options: &Options) -> Result<ExitCode, String> {
     Ok(ExitCode::SUCCESS)
 }
 
+/// `detvm cpu`: the CPU every guest gets, as text.
+fn cpu(options: &Options) -> Result<ExitCode, String> {
+    if options.host {
+        print!("{}", host_cpuid_text()?);
+        return Ok(ExitCode::SUCCESS);
+    }
+    let table = cpuid::fixed();
+    println!("The CPU every guest gets: {}", cpuid::BRAND);
+    println!("Its clock runs at {} MHz, by its own description.", cpuid::CLOCK_HZ / 1_000_000);
+    println!();
+    println!("Features ({}):", cpuid::FEATURES.len());
+    let names: Vec<&str> = cpuid::FEATURES.iter().map(|feature| feature.name).collect();
+    for line in wrap(&names.join(", "), 86) {
+        println!("  {line}");
+    }
+    println!();
+    println!(
+        "CPUID table ({} entries). A leaf outside both ranges answers like the last basic \
+         leaf, as on an Intel CPU:",
+        table.len()
+    );
+    for line in cpuid::to_text(&table).lines() {
+        println!("  {line}");
+    }
+    println!();
+    println!("Model-specific registers the guest reaches directly ({}):", msr::IN_KERNEL.len());
+    for register in msr::IN_KERNEL {
+        println!("  {:#010x}  {:<22} {}", register.index, register.name, squeeze(register.why));
+    }
+    println!();
+    println!("Model-specific registers the monitor answers ({}):", msr::RULES.len());
+    for rule in msr::RULES {
+        let read = match rule.read {
+            msr::OnRead::Value(value) => format!("reads {value:#x}"),
+            msr::OnRead::Fault => "a read faults".to_owned(),
+        };
+        let write = match rule.write {
+            msr::OnWrite::Ignore => "a write is ignored",
+            msr::OnWrite::Fault => "a write faults",
+        };
+        println!("  {:#010x}  {:<22} {read}, {write}", rule.index, rule.name);
+        println!("  {:<10}  {}", "", squeeze(rule.why));
+    }
+    println!();
+    println!("Every other model-specific register faults, read or written.");
+    Ok(ExitCode::SUCCESS)
+}
+
+/// Collapses the line breaks of a long description into single spaces.
+fn squeeze(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Breaks `text` into lines of at most `width` characters, at spaces.
+fn wrap(text: &str, width: usize) -> Vec<String> {
+    let mut lines: Vec<String> = Vec::new();
+    for word in text.split(' ') {
+        match lines.last_mut() {
+            Some(line) if line.len() + 1 + word.len() <= width => {
+                line.push(' ');
+                line.push_str(word);
+            }
+            _ => lines.push(word.to_owned()),
+        }
+    }
+    lines
+}
+
 fn run(options: &Options) -> Result<ExitCode, String> {
     let guest = options.guest()?;
     if matches!(guest, Guest::Linux { .. }) {
         return Err("`run` is for flat guests. Use `detvm boot` for a kernel.".to_owned());
     }
-    let mode = RunMode {
-        max_exits: options.max_exits.unwrap_or(guest.default_max_exits()),
-        trace: true,
-        live: false,
-        keep_memory: true,
-    };
-    let record = run_guest(&guest, mode)?;
+    let ran = run_guest(&guest, options.mode(&guest, 0, Kind::Run))?;
+    let record = &ran.record;
     if options.trace {
         eprint!("{}", record.trace);
     }
+    save(options, 1, record)?;
     write_stdout(&record.console)?;
-    eprintln!("detvm: {}", summary(&record));
+    eprintln!("detvm: on CPU {}: {}", ran.cpu, summary(record));
     Ok(match record.stop {
         // A flat guest that pokes at missing memory did what it was written to do.
         Stop::Halted | Stop::UnmappedMmio { .. } => ExitCode::SUCCESS,
@@ -264,17 +476,16 @@ fn boot(options: &Options) -> Result<ExitCode, String> {
     if matches!(guest, Guest::Flat { .. }) {
         return Err("`boot` needs --kernel. Use `detvm run` for a flat guest.".to_owned());
     }
-    let mode = RunMode {
-        max_exits: options.max_exits.unwrap_or(guest.default_max_exits()),
-        trace: options.trace,
-        live: true,
-        keep_memory: false,
-    };
-    let record = run_guest(&guest, mode)?;
+    let ran = run_guest(&guest, options.mode(&guest, 0, Kind::Boot))?;
+    let record = &ran.record;
     if options.trace {
         eprint!("{}", record.trace);
     }
-    eprintln!("detvm: the guest ended: {}", record.stop);
+    save(options, 1, record)?;
+    eprintln!(
+        "detvm: the guest ended: {} (on CPU {}, after {} exits)",
+        record.stop, ran.cpu, record.exits
+    );
     Ok(match record.stop {
         Stop::Halted => ExitCode::SUCCESS,
         _ => ExitCode::from(GUEST_ENDED_BADLY),
@@ -283,41 +494,73 @@ fn boot(options: &Options) -> Result<ExitCode, String> {
 
 fn twin(options: &Options) -> Result<ExitCode, String> {
     let guest = options.guest()?;
-    let mode = RunMode {
-        max_exits: options.max_exits.unwrap_or(guest.default_max_exits()),
-        trace: true,
-        live: false,
-        keep_memory: true,
-    };
-    let first = run_guest(&guest, mode)?;
-    eprintln!("detvm: run 1: {}", summary(&first));
+    let first = run_guest(&guest, options.mode(&guest, 0, Kind::Twin))?;
+    eprintln!("detvm: run 1 on CPU {}: {}", first.cpu, summary(&first.record));
+    save(options, 1, &first.record)?;
+
+    let mut cpus = vec![first.cpu];
     for index in 2..=options.runs {
-        let again = run_guest(&guest, mode)?;
-        if let Some(difference) = first_difference(&first, &again) {
-            eprintln!("detvm: run {index}: {}", summary(&again));
+        let slot = usize::try_from(index - 1).map_err(|_| "--runs is too large".to_owned())?;
+        let again = run_guest(&guest, options.mode(&guest, slot, Kind::Twin))?;
+        eprintln!("detvm: run {index} on CPU {}: {}", again.cpu, summary(&again.record));
+        save(options, index, &again.record)?;
+        cpus.push(again.cpu);
+
+        if let Some(difference) = first_difference(&first.record, &again.record) {
             println!("DIFFERENT: run {index} is not run 1. First difference: {difference}");
-            if let Difference::Trace { index: agree, .. } = difference {
-                println!(
-                    "The runs agree for their first {agree} events, of {} and {}.",
-                    first.trace.len(),
-                    again.trace.len()
-                );
-            }
+            print!("{}", report::differences(&first.record, &again.record, index, options.context));
             return Ok(ExitCode::from(DIFFERENT));
         }
     }
-    println!("identical: {} runs, fingerprint {:016x}", options.runs, first.fingerprint());
+    cpus.sort_unstable();
+    cpus.dedup();
+    let cores = if cpus.len() == 1 {
+        format!("all on CPU {} (the only one on offer)", cpus[0])
+    } else {
+        let names: Vec<String> = cpus.iter().map(usize::to_string).collect();
+        format!("on CPUs {}", names.join(", "))
+    };
+    println!(
+        "identical: {} runs {cores}, {} state hashes each, fingerprint {}",
+        options.runs,
+        first.record.checkpoints.len() + 1,
+        short(&first.record.fingerprint()),
+    );
     Ok(ExitCode::SUCCESS)
+}
+
+/// Writes one run's evidence to files in the directory `--out` names, if it was given.
+fn save(options: &Options, index: u64, record: &RunRecord) -> Result<(), String> {
+    let Some(dir) = &options.out else { return Ok(()) };
+    let dir = Path::new(dir);
+    std::fs::create_dir_all(dir)
+        .map_err(|error| format!("creating `{}` failed: {error}", dir.display()))?;
+    let mut checkpoints = String::new();
+    for (number, checkpoint) in record.checkpoints.iter().enumerate() {
+        checkpoints.push_str(&format!("{number:>6} {checkpoint}\n"));
+    }
+    checkpoints.push_str(&format!("   end {}\n", record.end));
+    let files: [(&str, Vec<u8>); 3] = [
+        ("trace", record.trace.to_string().into_bytes()),
+        ("console", record.console.clone()),
+        ("checkpoints", checkpoints.into_bytes()),
+    ];
+    for (kind, bytes) in files {
+        let path = dir.join(format!("run-{index}.{kind}"));
+        std::fs::write(&path, bytes)
+            .map_err(|error| format!("writing `{}` failed: {error}", path.display()))?;
+    }
+    Ok(())
 }
 
 fn summary(record: &RunRecord) -> String {
     format!(
-        "{} after {} events, rip={:#x}, {} bytes of serial output, fingerprint {:016x}",
+        "{} after {} exits, rip={:#x}, {} bytes of serial output, fingerprint {}",
         record.stop,
-        record.trace.len(),
+        record.exits,
         record.regs.rip,
         record.console.len(),
-        record.fingerprint(),
+        short(&record.fingerprint()),
     )
 }
 
@@ -330,75 +573,176 @@ fn write_stdout(bytes: &[u8]) -> Result<(), String> {
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-fn run_guest(guest: &Guest, mode: RunMode) -> Result<RunRecord, String> {
-    on_kvm::run_guest(guest, mode).map_err(|error| match &error {
+fn kvm_error(error: &detvm_kvm::Error) -> String {
+    match error {
         detvm_kvm::Error::Os { call: "open /dev/kvm", .. } => format!(
             "{error}\n  detvm needs KVM. Check that /dev/kvm exists (virtualization enabled in \
              the firmware, the kvm_intel or kvm_amd module loaded) and that this user may open \
              it (usually: membership of the `kvm` group)."
         ),
         _ => error.to_string(),
-    })
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn run_guest(guest: &Guest, mode: RunMode) -> Result<Ran, String> {
+    on_kvm::run_guest(guest, mode).map_err(|error| kvm_error(&error))
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn guest_cores() -> Result<Vec<usize>, String> {
+    detvm_kvm::cores_for_guests().map_err(|error| kvm_error(&error))
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn host_cpuid_text() -> Result<String, String> {
+    let table = detvm_kvm::Kvm::open()
+        .and_then(|kvm| kvm.supported_cpuid())
+        .map_err(|error| kvm_error(&error))?;
+    Ok(cpuid::to_text(&table))
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod on_kvm {
-    use detvm_core::{RunRecord, Stop, Trace, Vcpu};
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use detvm_core::{Board, Recording, msr};
     use detvm_devices::PcBoard;
-    use detvm_kvm::{Error, HostClock};
+    use detvm_kvm::{Error, HostClock, HostReport, LinuxBoot, Machine};
 
-    use super::{Guest, Mode, RunMode, write_stdout};
+    use super::{Guest, Ran, RunMode, write_stdout};
 
-    /// How many exits pass between two looks at the console. Output appears on the terminal
-    /// at most this many exits late.
-    const BURST: u64 = 64;
+    /// Whether the note about this host's CPU has been printed. Once is enough, however
+    /// many runs a command makes.
+    static HOST_NOTED: AtomicBool = AtomicBool::new(false);
 
-    pub fn run_guest(guest: &Guest, mode: RunMode) -> Result<RunRecord, Error> {
-        match guest {
-            Guest::Flat { image, mode: Mode::Real } => detvm_kvm::run_flat(image, mode.max_exits),
-            Guest::Flat { image, mode: Mode::Long } => detvm_kvm::run_flat64(image, mode.max_exits),
-            Guest::Linux { kernel, initrd, cmdline, ram_len } => {
-                boot(kernel, initrd.as_deref(), cmdline, *ram_len, mode)
+    pub fn run_guest(guest: &Guest, mode: RunMode) -> Result<Ran, Error> {
+        // Pin first: the host's own description of the CPU is read on the core the thread is
+        // on, and guest memory should be touched from there too.
+        let cpu = choose_cpu(mode)?;
+        detvm_kvm::pin_to_cpu(cpu)?;
+
+        let how = Recording {
+            max_exits: mode.max_exits,
+            burst: mode.burst,
+            trace: mode.trace,
+            checkpoints: mode.checkpoints,
+        };
+        let record = match guest {
+            Guest::Flat { image, mode: cpu_mode } => {
+                let mut machine = detvm_kvm::flat_machine(image, *cpu_mode, mode.leak)?;
+                note_host(&machine.host, cpu);
+                detvm_kvm::record_flat(&mut machine, how)?
             }
+            Guest::Linux { kernel, initrd, cmdline, ram_len, rng_seed } => {
+                let boot = LinuxBoot {
+                    kernel,
+                    initrd: initrd.as_deref(),
+                    cmdline,
+                    ram_len: *ram_len,
+                    rng_seed: rng_seed.as_ref(),
+                    leak: mode.leak,
+                };
+                let machine = detvm_kvm::linux_machine(&boot)?;
+                note_host(&machine.host, cpu);
+                boot_linux(machine, how, mode)?
+            }
+        };
+        Ok(Ran { record, cpu })
+    }
+
+    /// The cores this process may run guests on, as they were before the first run pinned the
+    /// thread to one of them. Asking again later would find only that one.
+    static CORES: OnceLock<Vec<usize>> = OnceLock::new();
+
+    /// The CPU for this run: the user's choice, or the core whose turn it is.
+    fn choose_cpu(mode: RunMode) -> Result<usize, Error> {
+        if let Some(cpu) = mode.cpu {
+            return Ok(cpu);
+        }
+        let cores = match CORES.get() {
+            Some(cores) => cores,
+            None => {
+                let cores = detvm_kvm::cores_for_guests()?;
+                CORES.get_or_init(|| cores)
+            }
+        };
+        // The list is never empty: the thread is running somewhere.
+        Ok(cores[mode.index % cores.len()])
+    }
+
+    /// Says, once, when this host cannot give the guest the fixed CPU.
+    fn note_host(host: &HostReport, cpu: usize) {
+        let small = detvm_kvm::is_small_core(cpu);
+        if (host.shortfalls.is_empty() && host.intel && !small)
+            || HOST_NOTED.swap(true, Ordering::Relaxed)
+        {
+            return;
+        }
+        if !host.shortfalls.is_empty() {
+            let names: Vec<&str> = host.shortfalls.iter().map(|s| s.feature.name).collect();
+            eprintln!(
+                "detvm: note: this host's CPU lacks {} of the fixed CPU's features ({}). The \
+                 guest gets the fixed CPU without them, and this run is not comparable with \
+                 one on the reference CPU.",
+                names.len(),
+                names.join(", ")
+            );
+        }
+        if !host.intel {
+            eprintln!(
+                "detvm: note: this host's CPU is not an Intel one. It cannot make RDRAND and \
+                 RDSEED fault, so a guest that executes them anyway gets hardware randomness."
+            );
+        }
+        if small {
+            eprintln!(
+                "detvm: note: CPU {cpu} is a small core. The fixed CPU describes a fast one."
+            );
         }
     }
 
-    fn boot(
-        kernel: &[u8],
-        initrd: Option<&[u8]>,
-        cmdline: &str,
-        ram_len: usize,
+    fn boot_linux(
+        mut machine: Machine,
+        how: Recording,
         mode: RunMode,
-    ) -> Result<RunRecord, Error> {
-        let mut vcpu = detvm_kvm::linux_vcpu(kernel, initrd, cmdline, ram_len)?;
+    ) -> Result<detvm_core::RunRecord, Error> {
         let mut board = PcBoard::new();
         let mut clock = HostClock::start()?;
-        let mut trace = if mode.trace { Trace::new() } else { Trace::off() };
 
         // The guest runs in bursts. Between two bursts it is stopped, which is where the
         // console is copied out, and later where snapshots and commands will go.
         let mut printed = 0;
-        let mut exits_left = mode.max_exits;
-        let stop = loop {
-            let burst = BURST.min(exits_left);
-            let stop = detvm_core::run(&mut vcpu, &mut board, &mut clock, &mut trace, burst)?;
-            if mode.live {
-                // A console that cannot be written to is no reason to stop the guest.
-                let _ = write_stdout(&board.console()[printed..]);
-                printed = board.console().len();
-            }
-            exits_left -= burst;
-            if stop != Stop::ExitLimit || exits_left == 0 {
-                break stop;
-            }
-        };
+        let record = detvm_core::record(
+            &mut machine.vcpu,
+            &mut board,
+            &mut clock,
+            how,
+            |board: &PcBoard| {
+                if mode.live {
+                    // A console that cannot be written to is no reason to stop the guest.
+                    let _ = write_stdout(&board.console()[printed..]);
+                    printed = board.console().len();
+                }
+            },
+        )?;
 
-        if mode.live && !board.unanswered_ports().is_empty() {
+        if mode.live {
+            note_what_the_guest_looked_for(&board);
+        }
+        Ok(if mode.keep_memory { detvm_kvm::with_memory(record, &machine.vcpu) } else { record })
+    }
+
+    /// After a boot: what the guest reached for that this machine does not have, and which
+    /// model-specific registers it asked the monitor for.
+    fn note_what_the_guest_looked_for(board: &PcBoard) {
+        if !board.unanswered_ports().is_empty() {
             let ports: Vec<String> =
                 board.unanswered_ports().iter().map(|port| format!("{port:#x}")).collect();
             eprintln!("detvm: ports the guest touched that no device answers: {}", ports.join(" "));
         }
-        if mode.live && !board.unanswered_addresses().is_empty() {
+        if !board.unanswered_addresses().is_empty() {
             let addresses: Vec<String> =
                 board.unanswered_addresses().iter().map(|addr| format!("{addr:#x}")).collect();
             eprintln!(
@@ -406,18 +750,39 @@ mod on_kvm {
                 addresses.join(" ")
             );
         }
-        Ok(RunRecord {
-            stop,
-            trace,
-            regs: vcpu.regs()?,
-            console: board.console().to_vec(),
-            memory: if mode.keep_memory { vcpu.vm().ram().to_vec() } else { Vec::new() },
-        })
+        let accesses = board.msr_accesses();
+        if !accesses.is_empty() {
+            eprintln!("detvm: model-specific registers the guest asked the monitor for:");
+        }
+        for (access, count) in accesses {
+            let name = msr::rule(access.index).map_or("no rule", |rule| rule.name);
+            let what = match (access.write, access.ok) {
+                (false, true) => "read",
+                (false, false) => "read, which faulted",
+                (true, true) => "written, and the write dropped",
+                (true, false) => "written, which faulted",
+            };
+            eprintln!("detvm:   {:#x} ({name}): {what}, {count} time(s)", access.index);
+        }
     }
 }
 
 #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
-fn run_guest(guest: &Guest, mode: RunMode) -> Result<RunRecord, String> {
+const NO_KVM: &str = "this machine cannot run guests: detvm uses KVM, which exists only on \
+                      Linux, and supports x86-64 only.";
+
+#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+fn guest_cores() -> Result<Vec<usize>, String> {
+    Err(NO_KVM.to_owned())
+}
+
+#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+fn host_cpuid_text() -> Result<String, String> {
+    Err(format!("{NO_KVM}\n  `detvm cpu` without --host describes the fixed CPU on any machine."))
+}
+
+#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+fn run_guest(guest: &Guest, mode: RunMode) -> Result<Ran, String> {
     let what = match guest {
         Guest::Flat { image, mode: Mode::Real } => {
             format!(
@@ -433,19 +798,29 @@ fn run_guest(guest: &Guest, mode: RunMode) -> Result<RunRecord, String> {
                 guest::LOAD_ADDR_64
             )
         }
-        Guest::Linux { kernel, initrd, cmdline, ram_len } => format!(
-            "a kernel of {} bytes with {} MiB of memory, an initramfs of {} bytes, and the \
+        Guest::Linux { kernel, initrd, cmdline, ram_len, rng_seed } => format!(
+            "a kernel of {} bytes with {} MiB of memory, an initramfs of {} bytes, {}, and the \
              command line `{cmdline}`",
             kernel.len(),
             ram_len >> 20,
             initrd.as_ref().map_or(0, Vec::len),
+            if rng_seed.is_some() { "a random-number seed" } else { "no random-number seed" },
         ),
     };
-    let _ = (mode.max_exits, mode.trace, mode.live, mode.keep_memory);
+    let _ = (
+        mode.max_exits,
+        mode.trace,
+        mode.live,
+        mode.keep_memory,
+        mode.burst,
+        mode.checkpoints,
+        mode.leak,
+        mode.cpu,
+        mode.index,
+    );
     Err(format!(
-        "this machine cannot run guests: detvm uses KVM, which exists only on Linux, and \
-         supports x86-64 only.\n  The guest would be {what}.\n  On this machine `cargo test` \
-         checks the monitor's logic against a scripted CPU, and scripts/qemu-rig/run.sh runs \
-         the real thing inside an emulated x86-64 Linux."
+        "{NO_KVM}\n  The guest would be {what}.\n  On this machine `cargo test` checks the \
+         monitor's logic against a scripted CPU, and scripts/qemu-rig/run.sh runs the real \
+         thing inside an emulated x86-64 Linux."
     ))
 }

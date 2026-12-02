@@ -12,6 +12,8 @@
 //! not need it, but a program's writes to the terminal do: the driver sends a byte, then
 //! waits for this interrupt before sending the next.
 
+use detvm_core::StateBytes;
+
 /// Register offsets from the port's base address.
 mod reg {
     /// Write: the byte to send. Read: the byte received. With the divisor latch open: the low
@@ -63,6 +65,26 @@ pub struct Serial {
 }
 
 impl Serial {
+    /// Everything the port remembers, with all it has sent, as bytes for the state hash.
+    #[must_use]
+    pub fn state(&self) -> StateBytes {
+        StateBytes::new()
+            .name("registers")
+            .u8(self.interrupt_enable)
+            .u8(self.line_control)
+            .u8(self.modem_control)
+            .u8(self.scratch)
+            .u8(self.divisor[0])
+            .u8(self.divisor[1])
+            .bool(self.fifos_on)
+            .name("an interrupt not yet taken")
+            .bool(self.transmit_pending)
+            .name("how many bytes were sent")
+            .u64(self.output.len() as u64)
+            .name("the bytes sent")
+            .raw(&self.output)
+    }
+
     /// A port in its reset state.
     #[must_use]
     pub fn new() -> Self {

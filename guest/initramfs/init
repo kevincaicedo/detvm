@@ -1,6 +1,6 @@
 #!/bin/busybox sh
-# PID 1 of the guest. It shows that the kernel can run a program, keep time and take
-# interrupts, then stops the machine.
+# PID 1 of the guest. It shows what CPU the kernel found, that the kernel can run a program,
+# keep time and take interrupts, then stops the machine.
 #
 # The lines that start with DETVM-GUEST are what the checks look for.
 
@@ -9,11 +9,20 @@
 /bin/busybox mount -t sysfs sys /sys
 /bin/busybox mount -t devtmpfs dev /dev
 exec </dev/console >/dev/console 2>&1
+# busybox offers its tools under their own names, but must not replace our own program.
+/bin/busybox mv /bin/cpuid /cpuid
 /bin/busybox --install -s /bin
 export PATH=/bin
 
 echo "DETVM-GUEST: init is running"
 uname -a
+# What the kernel made of the CPU, and what the CPU itself answers. Both must be the same on
+# every host and every core.
+echo "DETVM-GUEST: cpuinfo"
+cat /proc/cpuinfo
+echo "DETVM-GUEST: cpuid"
+/cpuid
+echo "DETVM-GUEST: cpu end"
 echo "DETVM-GUEST: date $(date -u '+%Y-%m-%d')"
 echo "DETVM-GUEST: sleeping one second"
 sleep 1

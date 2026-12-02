@@ -3,6 +3,9 @@
 //! The real devices (interrupt controller, timer, clock, virtio) arrive from M1 and move to
 //! their own crate, `detvm-devices`.
 
+use crate::exit::StatePart;
+use crate::msr;
+
 /// The I/O port of the first serial port (COM1) on a PC. Writing a byte here sends it.
 pub const COM1: u16 = 0x3F8;
 
@@ -66,6 +69,34 @@ pub trait Board: PortIo {
         let _ = (addr, data);
         false
     }
+
+    /// The guest reads model-specific register `index`, one the host leaves to the monitor.
+    /// `None` means the register does not exist, and the guest gets a fault.
+    ///
+    /// The answers are the same on every board: they come from the table in [`msr`]. A board
+    /// overrides this only to take note of what the guest asked for.
+    fn msr_read(&mut self, index: u32) -> Option<u64> {
+        msr::read(index)
+    }
+
+    /// The guest writes `value` to model-specific register `index`. `false` means a fault.
+    fn msr_write(&mut self, index: u32, value: u64) -> bool {
+        let _ = value;
+        msr::write(index)
+    }
+
+    /// What the guest has sent to the console so far.
+    fn console(&self) -> &[u8] {
+        &[]
+    }
+
+    /// The state of every device, in named pieces, for the state hash.
+    ///
+    /// Only what the guest can observe belongs here. Notes the monitor keeps for people, such
+    /// as the list of ports nothing answered, do not.
+    fn state(&self) -> Vec<StatePart> {
+        Vec::new()
+    }
 }
 
 /// The whole "computer" of milestone M0: a CPU, some memory and one output port.
@@ -81,12 +112,6 @@ impl FirstBoard {
         Self::default()
     }
 
-    /// Every byte the guest has sent to the serial port, in order.
-    #[must_use]
-    pub fn console(&self) -> &[u8] {
-        &self.console
-    }
-
     /// Takes the console bytes out of the board.
     #[must_use]
     pub fn into_console(self) -> Vec<u8> {
@@ -94,7 +119,15 @@ impl FirstBoard {
     }
 }
 
-impl Board for FirstBoard {}
+impl Board for FirstBoard {
+    fn console(&self) -> &[u8] {
+        &self.console
+    }
+
+    fn state(&self) -> Vec<StatePart> {
+        vec![crate::StateBytes::new().name("the bytes sent").raw(&self.console).part("serial port")]
+    }
+}
 
 impl PortIo for FirstBoard {
     fn port_out(&mut self, port: u16, data: &[u8]) {

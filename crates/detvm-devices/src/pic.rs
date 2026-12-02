@@ -17,6 +17,8 @@
 //! and moves the line from "requests" to "in service". It stays there until the guest's
 //! handler writes "end of interrupt".
 
+use detvm_core::StateBytes;
+
 /// The master's line that the slave is wired to.
 const CASCADE_LINE: u8 = 2;
 
@@ -97,6 +99,14 @@ impl Chip {
         Some(line)
     }
 
+    /// Whether a request on `line` would be passed on as things stand: the line is not
+    /// masked, and no line of the same or a higher priority is being served.
+    fn can_deliver(&self, line: u8) -> bool {
+        let waits_behind_another =
+            self.in_service != 0 && self.in_service.trailing_zeros() as u8 <= line;
+        self.mask & (1 << line) == 0 && !waits_behind_another
+    }
+
     /// The CPU accepted `line`.
     fn serve(&mut self, line: u8) {
         self.requests &= !(1 << line);
@@ -171,6 +181,30 @@ impl Default for Pic {
 }
 
 impl Pic {
+    /// Everything the pair remembers, as bytes for the state hash.
+    #[must_use]
+    pub fn state(&self) -> StateBytes {
+        let mut bytes = StateBytes::new();
+        for (which, chip) in [("first chip", &self.master), ("second chip", &self.slave)] {
+            bytes = bytes
+                .name(format!("{which}: requests"))
+                .u8(chip.requests)
+                .name(format!("{which}: lines being served"))
+                .u8(chip.in_service)
+                .name(format!("{which}: mask"))
+                .u8(chip.mask)
+                .name(format!("{which}: line levels"))
+                .u8(chip.lines)
+                .name(format!("{which}: set-up"))
+                .u8(chip.vector_base)
+                .u8(chip.setup as u8)
+                .bool(chip.wants_mode_word)
+                .bool(chip.auto_end)
+                .bool(chip.read_in_service);
+        }
+        bytes
+    }
+
     /// Both chips with every line masked.
     #[must_use]
     pub fn new() -> Self {
@@ -215,6 +249,20 @@ impl Pic {
         }
         self.master.serve(line);
         Some(self.master.vector_base + line)
+    }
+
+    /// Whether a request on `irq` would reach the CPU as things stand.
+    ///
+    /// It would not while the line is masked, and not while the handler of that line, or of
+    /// a more urgent one, has not told the controller it is done. Only the guest changes
+    /// either, so for a guest that has halted the answer is final.
+    #[must_use]
+    pub fn can_deliver(&self, irq: u8) -> bool {
+        match irq {
+            0..8 => self.master.can_deliver(irq),
+            8..16 => self.slave.can_deliver(irq - 8) && self.master.can_deliver(CASCADE_LINE),
+            _ => false,
+        }
     }
 
     /// Whether the guest has told the controller to ignore `irq`.
@@ -299,6 +347,41 @@ mod tests {
         pic.write(0x20, 0x60);
         assert!(pic.interrupt_pending());
         assert_eq!(pic.acknowledge(), Some(0x30));
+    }
+
+    #[test]
+    fn a_line_cannot_deliver_while_masked_or_while_a_handler_is_not_done() {
+        let mut pic = linux_setup();
+        assert!(pic.can_deliver(0) && pic.can_deliver(4) && pic.can_deliver(8));
+
+        // Line 4 is being served: line 0 is more urgent and still gets through. Line 4
+        // itself and the lines after it do not.
+        pic.pulse(4);
+        assert_eq!(pic.acknowledge(), Some(0x34));
+        assert!(pic.can_deliver(0));
+        assert!(!pic.can_deliver(4));
+        assert!(!pic.can_deliver(5));
+        // The second chip reports through line 2, which is more urgent than line 4.
+        assert!(pic.can_deliver(8));
+        pic.write(0x20, 0x64);
+        assert!(pic.can_deliver(4));
+
+        // Line 0 is being served: nothing on the first chip gets through, line 0 included.
+        pic.pulse(0);
+        assert_eq!(pic.acknowledge(), Some(0x30));
+        assert!(!pic.can_deliver(0));
+        assert!(!pic.can_deliver(8));
+        pic.write(0x20, 0x60);
+        assert!(pic.can_deliver(0));
+
+        // A mask.
+        pic.write(0x21, 0x01);
+        assert!(!pic.can_deliver(0));
+        assert!(pic.can_deliver(4));
+        // Line 2 masked: the whole second chip is cut off.
+        pic.write(0x21, 0x04);
+        assert!(!pic.can_deliver(8));
+        assert!(!pic.can_deliver(16));
     }
 
     #[test]

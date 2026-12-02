@@ -6,6 +6,8 @@
 //! The date here is a constant. The host's date would be something from outside the guest,
 //! different on every run. From M3 the clock is this constant plus virtual time.
 
+use detvm_core::StateBytes;
+
 /// The date every guest boots at: Thursday, 1 January 2026, 00:00:00 UTC.
 ///
 /// Each register holds two decimal digits, one per half byte, which is the chip's default
@@ -36,6 +38,13 @@ pub struct Rtc {
 }
 
 impl Rtc {
+    /// Everything the clock remembers, as bytes for the state hash: the selected register.
+    /// The date itself is a constant.
+    #[must_use]
+    pub fn state(&self) -> StateBytes {
+        StateBytes::new().name("the selected register").u8(self.selected)
+    }
+
     /// A clock with register 0 selected.
     #[must_use]
     pub fn new() -> Self {

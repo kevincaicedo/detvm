@@ -11,6 +11,7 @@
 //! 0x0000_9000   page table, level 4
 //! 0x0000_a000   page table, level 3
 //! 0x0000_b000   page table, level 2: the first 1 GiB, one entry per 2 MiB
+//! 0x0000_c000   extra boot data: the seed for the kernel's random numbers
 //! 0x0002_0000   kernel command line
 //! 0x0009_fc00   end of low memory, as the memory map reports it
 //! 0x0010_0000   1 MiB: where a flat 64-bit guest is loaded
@@ -36,6 +37,10 @@ pub const PDPT: u64 = 0xa000;
 
 /// The third level: 512 entries of 2 MiB each, which together map the first gibibyte.
 pub const PD: u64 = 0xb000;
+
+/// Extra boot data, which the zero page points to: a list of entries, each with a type and a
+/// length. detvm passes one, the seed for the kernel's random-number generator.
+pub const SETUP_DATA: u64 = 0xc000;
 
 /// The kernel command line, as a C string.
 pub const CMDLINE: u64 = 0x2_0000;

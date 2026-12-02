@@ -17,9 +17,13 @@ detvm-boot = { path = "crates/detvm-boot" }
 detvm-devices = { path = "crates/detvm-devices" }
 detvm-kvm = { path = "crates/detvm-kvm" }
 
-# System calls for the KVM crate. detvm talks to KVM by hand, so this is the only third-party
-# crate.
+# System calls for the KVM crate. detvm talks to KVM by hand.
 libc = "0.2"
+
+# The hash behind state hashes and fingerprints. `pure` keeps the build to Rust alone: with it
+# the crate compiles no C and no assembly, so the cross-build for the test rig needs no C
+# compiler for another system.
+blake3 = { version = "1.8", default-features = false, features = ["std", "pure"] }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
@@ -28,3 +32,13 @@ missing_docs = "warn"
 [workspace.lints.clippy]
 all = { level = "deny", priority = -1 }
 undocumented_unsafe_blocks = "deny"
+
+# For the one program that goes into the guest's initramfs. What runs in the guest is an
+# input of every experiment, so the file should change only when the code it runs changes:
+# no symbol names, one unit of code, and nothing kept that the program does not reach.
+[profile.guest]
+inherits = "release"
+strip = true
+lto = true
+codegen-units = 1
+panic = "abort"

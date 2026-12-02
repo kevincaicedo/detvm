@@ -44,6 +44,23 @@ pub enum ExitKind {
         /// How many bytes the guest asked for.
         len: usize,
     },
+    /// The guest read a model-specific register that the monitor answers. `None` means the
+    /// monitor answered with a fault.
+    MsrRead {
+        /// The register's number.
+        index: u32,
+        /// What the monitor answered.
+        value: Option<u64>,
+    },
+    /// The guest wrote `value` to a model-specific register that the monitor handles.
+    MsrWrite {
+        /// The register's number.
+        index: u32,
+        /// What the guest wrote.
+        value: u64,
+        /// Whether the write was accepted. A refused write faults.
+        accepted: bool,
+    },
     /// The guest executed `hlt`.
     Hlt,
     /// The guest became able to take an interrupt, and the monitor had asked to be told.
@@ -71,6 +88,28 @@ pub enum ExitKind {
         /// The host's number for the exit.
         reason: u32,
     },
+}
+
+impl ExitKind {
+    /// The kind's name, as the first word of its line in a trace.
+    #[must_use]
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::PortOut { .. } => "out",
+            Self::PortIn { .. } => "in",
+            Self::MmioWrite { .. } => "mmio-write",
+            Self::MmioRead { .. } => "mmio-read",
+            Self::MsrRead { .. } => "rdmsr",
+            Self::MsrWrite { .. } => "wrmsr",
+            Self::Hlt => "hlt",
+            Self::InterruptWindow => "interrupt-window",
+            Self::Injected { .. } => "inject",
+            Self::Shutdown => "shutdown",
+            Self::FailEntry { .. } => "fail-entry",
+            Self::InternalError { .. } => "internal-error",
+            Self::Unhandled { .. } => "unhandled",
+        }
+    }
 }
 
 /// One exit: where the guest was, and what it did.
@@ -166,6 +205,16 @@ impl fmt::Display for ExitKind {
                 write!(f, "mmio-write addr={addr:#x} data={}", Hex(data))
             }
             Self::MmioRead { addr, len } => write!(f, "mmio-read addr={addr:#x} len={len}"),
+            Self::MsrRead { index, value: Some(value) } => {
+                write!(f, "rdmsr index={index:#x} value={value:#x}")
+            }
+            Self::MsrRead { index, value: None } => write!(f, "rdmsr index={index:#x} fault"),
+            Self::MsrWrite { index, value, accepted: true } => {
+                write!(f, "wrmsr index={index:#x} value={value:#x} ignored")
+            }
+            Self::MsrWrite { index, value, accepted: false } => {
+                write!(f, "wrmsr index={index:#x} value={value:#x} fault")
+            }
             Self::Hlt => f.write_str("hlt"),
             Self::InterruptWindow => f.write_str("interrupt-window"),
             Self::Injected { vector } => write!(f, "inject vector={vector:#x}"),

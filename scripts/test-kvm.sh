@@ -35,4 +35,7 @@ fi
 sh guest/initramfs/build.sh
 sh scripts/cli-checks.sh target/release/detvm guest/out
 
+echo "=== the hostile twin: other cores, and the host under load"
+sh scripts/hostile-twin.sh target/release/detvm guest/out
+
 echo "=== all checks passed"

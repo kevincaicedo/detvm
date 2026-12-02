@@ -1,7 +1,7 @@
 //! The KVM interface, written out by hand.
 //!
 //! These are the request numbers and structures from the kernel's `include/uapi/linux/kvm.h`
-//! and `arch/x86/include/uapi/asm/kvm.h`, limited to what milestone M0 uses. The names are the
+//! and `arch/x86/include/uapi/asm/kvm.h`, limited to what detvm uses. The names are the
 //! kernel's, so they can be searched for in its documentation.
 //!
 //! The structures are pure data, so this module builds on every machine. The checks at the
@@ -59,10 +59,15 @@ pub const KVM_CREATE_VM: u32 = io(0x01);
 pub const KVM_GET_VCPU_MMAP_SIZE: u32 = io(0x04);
 pub const KVM_GET_SUPPORTED_CPUID: u32 = iowr::<kvm_cpuid2>(0x05);
 
+// On the `/dev/kvm` descriptor or on a VM descriptor.
+pub const KVM_CHECK_EXTENSION: u32 = io(0x03);
+
 // On a VM descriptor.
 pub const KVM_CREATE_VCPU: u32 = io(0x41);
 pub const KVM_SET_USER_MEMORY_REGION: u32 = iow::<kvm_userspace_memory_region>(0x46);
 pub const KVM_SET_TSS_ADDR: u32 = io(0x47);
+pub const KVM_ENABLE_CAP: u32 = iow::<kvm_enable_cap>(0xa3);
+pub const KVM_X86_SET_MSR_FILTER: u32 = iow::<kvm_msr_filter>(0xc6);
 
 // On a vCPU descriptor.
 pub const KVM_RUN: u32 = io(0x80);
@@ -71,7 +76,48 @@ pub const KVM_SET_REGS: u32 = iow::<kvm_regs>(0x82);
 pub const KVM_GET_SREGS: u32 = ior::<kvm_sregs>(0x83);
 pub const KVM_SET_SREGS: u32 = iow::<kvm_sregs>(0x84);
 pub const KVM_INTERRUPT: u32 = iow::<kvm_interrupt>(0x86);
+pub const KVM_GET_MSRS: u32 = iowr::<kvm_msrs>(0x88);
 pub const KVM_SET_CPUID2: u32 = iow::<kvm_cpuid2>(0x90);
+pub const KVM_GET_VCPU_EVENTS: u32 = ior::<kvm_vcpu_events>(0x9f);
+pub const KVM_GET_DEBUGREGS: u32 = ior::<kvm_debugregs>(0xa1);
+pub const KVM_GET_XSAVE: u32 = ior::<kvm_xsave>(0xa4);
+pub const KVM_GET_XCRS: u32 = ior::<kvm_xcrs>(0xa6);
+/// Like [`KVM_GET_XSAVE`], for a state larger than 4096 bytes: the kernel writes as many
+/// bytes as [`KVM_CAP_XSAVE2`] reports, whatever size the request number encodes.
+pub const KVM_GET_XSAVE2: u32 = ior::<kvm_xsave>(0xcf);
+
+// ---- Capabilities ---------------------------------------------------------------------------
+//
+// A capability is a number. `KVM_CHECK_EXTENSION` says whether this kernel has it, and
+// `KVM_ENABLE_CAP` switches on the ones that are off by default.
+
+/// A register access that KVM will not finish alone can be handed to us as an exit.
+pub const KVM_CAP_X86_USER_SPACE_MSR: u32 = 188;
+/// The VM can be told which model-specific registers its guest may reach.
+pub const KVM_CAP_X86_MSR_FILTER: u32 = 189;
+/// `KVM_GET_XSAVE2` exists. Checked on a VM, the answer is the size of the state in bytes.
+pub const KVM_CAP_XSAVE2: u32 = 208;
+/// The VM's virtual performance counters can be switched off.
+pub const KVM_CAP_PMU_CAPABILITY: u32 = 212;
+
+/// For [`KVM_CAP_PMU_CAPABILITY`]: no performance counters for this VM.
+pub const KVM_PMU_CAP_DISABLE: u64 = 1 << 0;
+
+/// For [`KVM_CAP_X86_USER_SPACE_MSR`]: exit when the register number or the value is not valid.
+pub const KVM_MSR_EXIT_REASON_INVAL: u32 = 1 << 0;
+/// For [`KVM_CAP_X86_USER_SPACE_MSR`]: exit when KVM does not know the register.
+pub const KVM_MSR_EXIT_REASON_UNKNOWN: u32 = 1 << 1;
+/// For [`KVM_CAP_X86_USER_SPACE_MSR`]: exit when the filter denies the access.
+pub const KVM_MSR_EXIT_REASON_FILTER: u32 = 1 << 2;
+
+/// In a filter range: the bitmap decides reads.
+pub const KVM_MSR_FILTER_READ: u32 = 1 << 0;
+/// In a filter range: the bitmap decides writes.
+pub const KVM_MSR_FILTER_WRITE: u32 = 1 << 1;
+/// In the filter: a register that no range covers is denied.
+pub const KVM_MSR_FILTER_DEFAULT_DENY: u32 = 1 << 0;
+/// The most ranges a filter may have.
+pub const KVM_MSR_FILTER_MAX_RANGES: usize = 16;
 
 /// The only API version KVM has had since 2007. Anything else means "not the KVM we know".
 pub const KVM_API_VERSION: i32 = 12;
@@ -86,6 +132,8 @@ pub const KVM_EXIT_SHUTDOWN: u32 = 8;
 pub const KVM_EXIT_FAIL_ENTRY: u32 = 9;
 pub const KVM_EXIT_INTR: u32 = 10;
 pub const KVM_EXIT_INTERNAL_ERROR: u32 = 17;
+pub const KVM_EXIT_X86_RDMSR: u32 = 29;
+pub const KVM_EXIT_X86_WRMSR: u32 = 30;
 
 pub const KVM_EXIT_IO_IN: u8 = 0;
 pub const KVM_EXIT_IO_OUT: u8 = 1;
@@ -222,6 +270,138 @@ pub struct kvm_interrupt {
     pub irq: u32,
 }
 
+/// "Switch this capability on", with up to four arguments whose meaning depends on it.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct kvm_enable_cap {
+    pub cap: u32,
+    pub flags: u32,
+    pub args: [u64; 4],
+    pub pad: [u8; 64],
+}
+
+/// One range of register numbers in a filter. Bit `n` of the bitmap stands for register
+/// `base + n`: a one allows the kinds of access named in `flags`, a zero denies them.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct kvm_msr_filter_range {
+    pub flags: u32,
+    /// How many registers the bitmap covers.
+    pub nmsrs: u32,
+    pub base: u32,
+    pub bitmap: *mut u8,
+}
+
+/// Which model-specific registers the guest may reach without us.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct kvm_msr_filter {
+    pub flags: u32,
+    pub ranges: [kvm_msr_filter_range; KVM_MSR_FILTER_MAX_RANGES],
+}
+
+/// One model-specific register and its value.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct kvm_msr_entry {
+    pub index: u32,
+    pub reserved: u32,
+    pub data: u64,
+}
+
+/// The header of a list of registers. In the kernel's definition `nmsrs` entries follow it
+/// directly, and the request numbers are computed from this header alone.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct kvm_msrs {
+    pub nmsrs: u32,
+    pub pad: u32,
+}
+
+/// The most registers [`kvm_msrs_full`] has room for. detvm reads a handful.
+pub const MSRS_FULL_LEN: usize = 32;
+
+/// A list of registers with room for [`MSRS_FULL_LEN`] of them: the header, then the entries,
+/// laid out as the kernel expects.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct kvm_msrs_full {
+    pub header: kvm_msrs,
+    pub entries: [kvm_msr_entry; MSRS_FULL_LEN],
+}
+
+/// The debug registers: four breakpoint addresses, their status and their control.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct kvm_debugregs {
+    pub db: [u64; 4],
+    pub dr6: u64,
+    pub dr7: u64,
+    pub flags: u64,
+    pub reserved: [u64; 9],
+}
+
+/// The floating-point and vector registers, in the layout the CPU's own `XSAVE` instruction
+/// writes: 512 bytes of x87 and SSE state, a 64-byte header, then one area per newer
+/// extension.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct kvm_xsave {
+    pub region: [u32; 1024],
+}
+
+/// One extended control register. Number 0 says which parts of the vector state are in use.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct kvm_xcr {
+    pub xcr: u32,
+    pub reserved: u32,
+    pub value: u64,
+}
+
+/// The extended control registers.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct kvm_xcrs {
+    pub nr_xcrs: u32,
+    pub flags: u32,
+    pub xcrs: [kvm_xcr; 16],
+    pub padding: [u64; 16],
+}
+
+/// What the CPU has been handed and has not acted on yet: an exception, an interrupt, a
+/// non-maskable interrupt. Between two instructions this is part of the CPU's state.
+///
+/// The kernel's definition groups the bytes into small structures. Here they are flat, at
+/// the same offsets.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct kvm_vcpu_events {
+    pub exception_injected: u8,
+    pub exception_nr: u8,
+    pub exception_has_error_code: u8,
+    pub exception_pending: u8,
+    pub exception_error_code: u32,
+    pub interrupt_injected: u8,
+    pub interrupt_nr: u8,
+    pub interrupt_soft: u8,
+    pub interrupt_shadow: u8,
+    pub nmi_injected: u8,
+    pub nmi_pending: u8,
+    pub nmi_masked: u8,
+    pub nmi_pad: u8,
+    pub sipi_vector: u32,
+    pub flags: u32,
+    pub smi_smm: u8,
+    pub smi_pending: u8,
+    pub smi_smm_inside_nmi: u8,
+    pub smi_latched_init: u8,
+    pub triple_fault_pending: u8,
+    pub reserved: [u8; 26],
+    pub exception_has_payload: u8,
+    pub exception_payload: u64,
+}
+
 /// The start of the page a vCPU shares with us. After `KVM_RUN` returns, `exit_reason` says
 /// why, and `exit` holds the details for that reason.
 ///
@@ -249,6 +429,7 @@ pub union kvm_run_exit {
     pub mmio: kvm_run_mmio,
     pub fail_entry: kvm_run_fail_entry,
     pub internal: kvm_run_internal,
+    pub msr: kvm_run_msr,
     pub padding: [u8; 256],
 }
 
@@ -291,6 +472,22 @@ pub struct kvm_run_internal {
     pub suberror: u32,
     pub ndata: u32,
     pub data: [u64; 16],
+}
+
+/// `KVM_EXIT_X86_RDMSR` and `KVM_EXIT_X86_WRMSR`: the guest reached for a model-specific
+/// register that KVM leaves to us.
+///
+/// For a read we put the answer in `data`. For either we may set `error`, and the guest gets
+/// a general-protection fault in place of the access.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct kvm_run_msr {
+    pub error: u8,
+    pub pad: [u8; 7],
+    /// Why KVM did not handle the access: one of the `KVM_MSR_EXIT_REASON` bits.
+    pub reason: u32,
+    pub index: u32,
+    pub data: u64,
 }
 
 // ---- Checks against the kernel's values -----------------------------------------------------
@@ -337,4 +534,48 @@ const _: () = {
 
     assert!(request_size(KVM_SET_SREGS) == size_of::<kvm_sregs>());
     assert!(request_size(KVM_RUN) == 0);
+
+    // Milestone M2. The values were printed by a C program built against the headers of
+    // Linux 7.0 (`linux/kvm.h`), and are the same in 6.18.
+    assert!(size_of::<kvm_enable_cap>() == 104);
+    assert!(offset_of!(kvm_enable_cap, args) == 8);
+    assert!(offset_of!(kvm_enable_cap, pad) == 40);
+    assert!(size_of::<kvm_msr_filter_range>() == 24);
+    assert!(offset_of!(kvm_msr_filter_range, nmsrs) == 4);
+    assert!(offset_of!(kvm_msr_filter_range, base) == 8);
+    assert!(offset_of!(kvm_msr_filter_range, bitmap) == 16);
+    assert!(size_of::<kvm_msr_filter>() == 392);
+    assert!(offset_of!(kvm_msr_filter, ranges) == 8);
+    assert!(size_of::<kvm_msr_entry>() == 16);
+    assert!(size_of::<kvm_msrs>() == 8);
+    assert!(offset_of!(kvm_msrs_full, entries) == 8);
+    assert!(size_of::<kvm_debugregs>() == 128);
+    assert!(size_of::<kvm_xsave>() == 4096);
+    assert!(size_of::<kvm_xcr>() == 16);
+    assert!(size_of::<kvm_xcrs>() == 392);
+    assert!(offset_of!(kvm_xcrs, xcrs) == 8);
+    assert!(offset_of!(kvm_xcrs, padding) == 264);
+    assert!(size_of::<kvm_vcpu_events>() == 64);
+    assert!(offset_of!(kvm_vcpu_events, interrupt_injected) == 8);
+    assert!(offset_of!(kvm_vcpu_events, nmi_injected) == 12);
+    assert!(offset_of!(kvm_vcpu_events, sipi_vector) == 16);
+    assert!(offset_of!(kvm_vcpu_events, flags) == 20);
+    assert!(offset_of!(kvm_vcpu_events, smi_smm) == 24);
+    assert!(offset_of!(kvm_vcpu_events, triple_fault_pending) == 28);
+    assert!(offset_of!(kvm_vcpu_events, reserved) == 29);
+    assert!(offset_of!(kvm_vcpu_events, exception_has_payload) == 55);
+    assert!(offset_of!(kvm_vcpu_events, exception_payload) == 56);
+    assert!(offset_of!(kvm_run_msr, reason) == 8);
+    assert!(offset_of!(kvm_run_msr, index) == 12);
+    assert!(offset_of!(kvm_run_msr, data) == 16);
+
+    assert!(KVM_CHECK_EXTENSION == 0xAE03);
+    assert!(KVM_ENABLE_CAP == 0x4068_AEA3);
+    assert!(KVM_X86_SET_MSR_FILTER == 0x4188_AEC6);
+    assert!(KVM_GET_MSRS == 0xC008_AE88);
+    assert!(KVM_GET_VCPU_EVENTS == 0x8040_AE9F);
+    assert!(KVM_GET_DEBUGREGS == 0x8080_AEA1);
+    assert!(KVM_GET_XSAVE == 0x9000_AEA4);
+    assert!(KVM_GET_XSAVE2 == 0x9000_AECF);
+    assert!(KVM_GET_XCRS == 0x8188_AEA6);
 };
