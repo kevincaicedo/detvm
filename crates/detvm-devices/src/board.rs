@@ -24,6 +24,13 @@ const KEYBOARD_DATA: u16 = 0x60;
 const PULSE_RESET: u8 = 0xfe;
 /// A port that firmware uses for progress codes. Kernels write to it to waste a little time.
 const DELAY_PORT: u16 = 0x80;
+/// Where a CPU with a local interrupt controller (APIC) keeps that controller's registers.
+const LOCAL_APIC: std::ops::RangeInclusive<u64> = 0xfee0_0000..=0xfee0_0fff;
+/// Where a board with the newer board-level interrupt controller (I/O APIC) keeps it.
+const IO_APIC: std::ops::RangeInclusive<u64> = 0xfec0_0000..=0xfec0_0fff;
+/// How many addresses that nothing answers are remembered. A guest can walk through any
+/// number of them, and the list is for a person to read.
+const UNANSWERED_ADDRESSES_KEPT: usize = 64;
 
 /// A PC with a serial console, an interrupt controller, a timer and a clock, and nothing
 /// else: no screen, no keyboard, no disk, no bus to find more devices on.
@@ -40,6 +47,7 @@ pub struct PcBoard {
     now_ns: u64,
     reset: bool,
     unanswered: BTreeSet<u16>,
+    unanswered_addresses: BTreeSet<u64>,
 }
 
 impl PcBoard {
@@ -60,6 +68,35 @@ impl PcBoard {
     #[must_use]
     pub fn unanswered_ports(&self) -> Vec<u16> {
         self.unanswered.iter().copied().collect()
+    }
+
+    /// The addresses outside memory that the guest touched, lowest first. Only the first 64
+    /// different ones are remembered.
+    ///
+    /// Nothing answers at any of them. A kernel looks at such addresses to find out what
+    /// machine it is on, so the list shows which hardware it went looking for.
+    #[must_use]
+    pub fn unanswered_addresses(&self) -> Vec<u64> {
+        self.unanswered_addresses.iter().copied().collect()
+    }
+
+    /// Whether the guest may touch `addr`, an address with no memory and no device.
+    ///
+    /// It may not touch the two interrupt controllers this board leaves out on purpose. The
+    /// CPU tells the guest it has no local APIC, and no table describes an I/O APIC, so a
+    /// guest that goes there was told otherwise: the monitor described the CPU wrongly.
+    /// Ending the run at that access names the mistake. Reading on would bury it under
+    /// whatever the kernel does with a controller made of ones.
+    ///
+    /// Every other address is an empty place on the bus, and is remembered.
+    fn touch_empty_address(&mut self, addr: u64) -> bool {
+        if LOCAL_APIC.contains(&addr) || IO_APIC.contains(&addr) {
+            return false;
+        }
+        if self.unanswered_addresses.len() < UNANSWERED_ADDRESSES_KEPT {
+            self.unanswered_addresses.insert(addr);
+        }
+        true
     }
 
     fn read_byte(&mut self, port: u16) -> u8 {
@@ -146,6 +183,18 @@ impl Board for PcBoard {
 
     fn reset_requested(&self) -> bool {
         self.reset
+    }
+
+    fn memory_read(&mut self, addr: u64, data: &mut [u8]) -> bool {
+        // Nothing drives the bus, so every line reads as one, as with a port. A kernel that
+        // probes for hardware takes all ones to mean "not there".
+        data.fill(0xff);
+        self.touch_empty_address(addr)
+    }
+
+    fn memory_write(&mut self, addr: u64, _data: &[u8]) -> bool {
+        // A write to an address nothing listens on is dropped, as on a real PC.
+        self.touch_empty_address(addr)
     }
 }
 
@@ -262,6 +311,53 @@ mod tests {
         out(&mut board, 0x80, 0x00);
         assert_eq!(inb(&mut board, 0x71), 0x00);
         assert_eq!(board.unanswered_ports(), [0x2f8, 0xcf8]);
+    }
+
+    #[test]
+    fn addresses_nothing_answers_read_all_ones_and_are_remembered() {
+        let mut board = PcBoard::new();
+        // Where an AMD chipset keeps the reason for the last reset. A kernel on an AMD CPU
+        // reads it, and takes all ones to mean that the register is not there.
+        let mut data = [0; 4];
+        assert!(board.memory_read(0xfed8_03c0, &mut data));
+        assert_eq!(data, [0xff; 4]);
+        assert!(board.memory_write(0xd000_0000, &[1]));
+        assert!(board.memory_read(0xfed8_03c0, &mut data));
+        assert_eq!(board.unanswered_addresses(), [0xd000_0000, 0xfed8_03c0]);
+        assert!(board.unanswered_ports().is_empty());
+    }
+
+    #[test]
+    fn the_interrupt_controllers_the_board_leaves_out_have_no_answer() {
+        let mut board = PcBoard::new();
+        let mut data = [0; 4];
+        // The local APIC's identity register, the first thing a kernel reads there, and both
+        // ends of each controller's page.
+        for addr in [0xfee0_0020, 0xfee0_0000, 0xfee0_0fff, 0xfec0_0000, 0xfec0_0fff] {
+            assert!(!board.memory_read(addr, &mut data), "read of {addr:#x}");
+            assert!(!board.memory_write(addr, &data), "write of {addr:#x}");
+        }
+        // The addresses on either side of the two pages are ordinary empty ones.
+        for addr in [0xfebf_ffff, 0xfec0_1000, 0xfedf_ffff, 0xfee0_1000] {
+            assert!(board.memory_read(addr, &mut data), "read of {addr:#x}");
+        }
+        assert_eq!(
+            board.unanswered_addresses(),
+            [0xfebf_ffff, 0xfec0_1000, 0xfedf_ffff, 0xfee0_1000]
+        );
+    }
+
+    #[test]
+    fn the_list_of_empty_addresses_stops_growing() {
+        let mut board = PcBoard::new();
+        let mut data = [0; 1];
+        for addr in 0..1000 {
+            assert!(board.memory_read(0xd000_0000 + addr, &mut data));
+            assert_eq!(data, [0xff]);
+        }
+        let kept = board.unanswered_addresses();
+        assert_eq!(kept.len(), UNANSWERED_ADDRESSES_KEPT);
+        assert_eq!(kept.first(), Some(&0xd000_0000));
     }
 
     #[test]

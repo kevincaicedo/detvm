@@ -21,6 +21,8 @@
 #                          It finds detvm at /rig/detvm and the guest in /rig/guest.
 #   RIG_CMDLINE=<words>    more words for the test machine's kernel command line, such as
 #                          rig.only=tests or rig.only=cli
+#   RIG_CPU=<model>        the CPU that QEMU emulates (default max). EPYC,+svm is an AMD Zen,
+#                          which a Linux guest treats differently from the default
 #   RIG_TIMEOUT=<seconds>  give up after this long (default 900)
 set -euo pipefail
 
@@ -31,6 +33,7 @@ target="x86_64-unknown-linux-musl"
 timeout_seconds="${RIG_TIMEOUT:-900}"
 flat_only="${RIG_FLAT_ONLY:-0}"
 cmdline="${RIG_CMDLINE:-}"
+cpu="${RIG_CPU:-max}"
 
 for tool in qemu-system-x86_64 curl perl cargo; do
     command -v "$tool" >/dev/null || { echo "qemu-rig: missing tool: $tool" >&2; exit 2; }
@@ -50,12 +53,16 @@ kernel_dir="$cache/$(basename "$kernel_apk" .apk)"
 if [ ! -f "$kernel_dir/vmlinuz" ]; then
     rm -rf "$kernel_dir.part"
     mkdir -p "$kernel_dir.part/unpacked"
-    tar -xzf "$kernel_apk" -C "$kernel_dir.part/unpacked" 2>/dev/null \
-        boot/vmlinuz-virt \
-        'lib/modules/*/kernel/virt/lib/irqbypass.ko.gz' \
-        'lib/modules/*/kernel/arch/x86/kvm/kvm.ko.gz' \
-        'lib/modules/*/kernel/arch/x86/kvm/kvm-amd.ko.gz' \
-        'lib/modules/*/kernel/arch/x86/kvm/kvm-intel.ko.gz'
+    # The modules sit in a directory named after the kernel version. The names are looked up
+    # in the archive's listing first: the tar of a Mac accepts a pattern as a file name, and
+    # GNU tar does not.
+    members="$(tar -tzf "$kernel_apk" 2>/dev/null | grep -E \
+        '^(boot/vmlinuz-virt|lib/modules/[^/]+/kernel/(virt/lib/irqbypass|arch/x86/kvm/kvm(-amd|-intel)?)\.ko\.gz)$' \
+        || true)"
+    [ "$(grep -c . <<< "$members")" -eq 5 ] \
+        || { echo "qemu-rig: the kernel package lacks the kernel or a KVM module" >&2; exit 2; }
+    # shellcheck disable=SC2086 # One word per file name, and none of them has a space.
+    tar -xzf "$kernel_apk" -C "$kernel_dir.part/unpacked" $members 2>/dev/null
     cp "$kernel_dir.part/unpacked/boot/vmlinuz-virt" "$kernel_dir.part/vmlinuz"
     find "$kernel_dir.part/unpacked/lib/modules" -name '*.ko.gz' | while read -r module; do
         gzip -dc "$module" > "$kernel_dir.part/$(basename "$module" .gz)"
@@ -99,15 +106,15 @@ chmod 755 "$root/init" "$root/bin/busybox" "$root/rig/detvm" "$root/rig/tests"/*
 sh "$repo/scripts/mkcpio.sh" "$root" | gzip > "$cache/initramfs.gz"
 rm -rf "$root"
 
-# Boot it. `-cpu max` is every feature the emulator has, SVM included. The serial port is the
-# console, and comes out on this terminal. perl's alarm stands in for `timeout`, which a Mac
+# Boot it. The default CPU, `max`, is every feature the emulator has, SVM included. The serial
+# port is the console, and comes out on this terminal. perl's alarm stands in for `timeout`, which a Mac
 # does not have.
-echo "qemu-rig: booting the test machine" >&2
+echo "qemu-rig: booting the test machine (cpu: $cpu)" >&2
 log="$cache/last-run.log"
 set +e
 perl -e 'alarm shift; exec @ARGV' "$timeout_seconds" \
     qemu-system-x86_64 \
-        -machine q35 -accel tcg -cpu max -smp 1 -m 2048 \
+        -machine q35 -accel tcg -cpu "$cpu" -smp 1 -m 2048 \
         -nodefaults -display none -monitor none -serial stdio -no-reboot \
         -kernel "$kernel_dir/vmlinuz" \
         -initrd "$cache/initramfs.gz" \

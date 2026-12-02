@@ -398,6 +398,14 @@ mod on_kvm {
                 board.unanswered_ports().iter().map(|port| format!("{port:#x}")).collect();
             eprintln!("detvm: ports the guest touched that no device answers: {}", ports.join(" "));
         }
+        if mode.live && !board.unanswered_addresses().is_empty() {
+            let addresses: Vec<String> =
+                board.unanswered_addresses().iter().map(|addr| format!("{addr:#x}")).collect();
+            eprintln!(
+                "detvm: addresses outside memory the guest touched, which read as all ones: {}",
+                addresses.join(" ")
+            );
+        }
         Ok(RunRecord {
             stop,
             trace,

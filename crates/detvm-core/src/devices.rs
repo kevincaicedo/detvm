@@ -49,6 +49,23 @@ pub trait Board: PortIo {
     fn reset_requested(&self) -> bool {
         false
     }
+
+    /// The guest reads from an address that no guest memory backs. A board with an answer
+    /// fills `data` and returns `true`. A board with none returns `false`, and the run ends
+    /// there.
+    ///
+    /// The default has no answer: on M0's board, memory is all there is.
+    fn memory_read(&mut self, addr: u64, data: &mut [u8]) -> bool {
+        let _ = (addr, data);
+        false
+    }
+
+    /// The guest wrote `data` to an address that no guest memory backs. Returns `false` when
+    /// the board has nothing there, and the run ends.
+    fn memory_write(&mut self, addr: u64, data: &[u8]) -> bool {
+        let _ = (addr, data);
+        false
+    }
 }
 
 /// The whole "computer" of milestone M0: a CPU, some memory and one output port.

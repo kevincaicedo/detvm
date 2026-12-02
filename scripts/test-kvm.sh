@@ -19,6 +19,8 @@ fi
 echo "=== host"
 uname -r
 grep -m1 'model name' /proc/cpuinfo
+# A result belongs to a CPU model and a microcode version (design, section 19).
+grep -m1 'microcode' /proc/cpuinfo || true
 grep -m1 -o -w -E 'vmx|svm' /proc/cpuinfo
 
 echo "=== tests"

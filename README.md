@@ -4,7 +4,7 @@ A deterministic virtual machine monitor in Rust, built on Linux KVM.
 
 A normal computer gives a program three things it cannot predict: the time, random numbers, and the moment outside events arrive. `detvm` is a virtual computer where all three come from the monitor. The same disk image, configuration and seed then give the same run, instruction for instruction, so a bug found once can be replayed for ever.
 
-> **Status: milestone M1, Linux boots. Nothing here is usable yet.** `detvm` boots an unmodified Linux 6.18 kernel to a shell script, on its own serial port, interrupt controller and timer, and compares runs. It controls no source of nondeterminism yet (M2 onwards): two boots agree for their first 1,352 events of about 18,200, and that number is what the next milestones raise.
+> **Status: milestone M1, Linux boots. Nothing here is usable yet.** `detvm` boots an unmodified Linux 6.18 kernel to a shell script, on its own serial port, interrupt controller and timer, and compares runs. M0 and M1 are done: both pass on the Intel reference machine (an i7-13700KF). `detvm` controls no source of nondeterminism yet (M2 onwards): on that machine two boots agree for their first 1,550 events or so, of about 34,000, and that number is what the next milestones raise.
 
 ## What works today
 
@@ -48,7 +48,7 @@ scripts/qemu-rig/run.sh    # the real KVM code, inside an emulated x86-64 Linux 
 guests/check.sh            # the hand-assembled guests, against clang's assembler
 ```
 
-The rig boots a stock Linux kernel inside QEMU, which emulates AMD's virtualization instructions in software, and runs detvm's static Linux binaries against the `/dev/kvm` in there, the Linux boot included. It checks that detvm drives KVM correctly. It says nothing about Intel CPUs, hardware counters or speed. `RIG_SCRIPT=my.sh scripts/qemu-rig/run.sh` runs a script of yours in that machine.
+The rig boots a stock Linux kernel inside QEMU, which emulates AMD's virtualization instructions in software, and runs detvm's static Linux binaries against the `/dev/kvm` in there, the Linux boot included. It checks that detvm drives KVM correctly. It says nothing about Intel CPUs, hardware counters or speed. `RIG_SCRIPT=my.sh scripts/qemu-rig/run.sh` runs a script of yours in that machine, and `RIG_CPU='EPYC,+svm'` makes the emulated CPU a modern AMD one.
 
 ## Layout
 
@@ -79,8 +79,8 @@ There is one dependency outside this repository: `libc`, for the system calls.
 
 | # | Milestone | State |
 |---|---|---|
-| M0 | A few bytes of machine code in a VM, printing through a port | Built. Passes on emulated KVM |
-| M1 | Boot Linux to the serial console, with the interrupt controller and timer in user space | Built. Passes on emulated KVM |
+| M0 | A few bytes of machine code in a VM, printing through a port | Done 2026-12-02 |
+| M1 | Boot Linux to the serial console, with the interrupt controller and timer in user space | Done 2026-12-02 |
 | M2 | A fixed CPU identity, filtered registers, no hardware randomness. Twin runs with a state hash | Next |
 | M3 | Virtual time: the guest's clock reads come to the monitor | |
 | M4 | Time counted from the guest's own instructions | |

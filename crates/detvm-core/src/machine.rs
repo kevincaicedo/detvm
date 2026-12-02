@@ -17,7 +17,7 @@ pub enum Stop {
     Reset,
     /// The guest faulted three times in a row.
     Shutdown,
-    /// The guest touched an address that neither memory nor a device answers.
+    /// The guest touched an address that no memory backs, and the board had no answer.
     UnmappedMmio {
         /// The guest physical address.
         addr: u64,
@@ -86,8 +86,9 @@ enum Next {
 ///    CPU and the guest can take an interrupt, the interrupt is injected. If the guest cannot,
 ///    the CPU is asked to exit as soon as it can.
 /// 2. **Run.** The guest executes until its next exit.
-/// 3. **Handle.** Port accesses go to the board. A halt waits for the next thing that can
-///    wake the guest, and ends the run when nothing can.
+/// 3. **Handle.** Port accesses go to the board, and so do accesses to addresses that no
+///    memory backs. A halt waits for the next thing that can wake the guest, and ends the run
+///    when nothing can.
 ///
 /// Every exit and every injection is added to `trace`.
 ///
@@ -132,14 +133,22 @@ pub fn run<V: Vcpu, B: Board, C: Clock>(
                 }
                 (ExitKind::PortIn { port, size, data: data.to_vec() }, Next::Resume)
             }
-            Exit::MmioWrite { addr, data } => (
-                ExitKind::MmioWrite { addr, data: data.to_vec() },
-                Next::Stop(Stop::UnmappedMmio { addr, write: true }),
-            ),
-            Exit::MmioRead { addr, data } => (
-                ExitKind::MmioRead { addr, len: data.len() },
-                Next::Stop(Stop::UnmappedMmio { addr, write: false }),
-            ),
+            Exit::MmioWrite { addr, data } => {
+                let next = if board.memory_write(addr, data) {
+                    Next::Resume
+                } else {
+                    Next::Stop(Stop::UnmappedMmio { addr, write: true })
+                };
+                (ExitKind::MmioWrite { addr, data: data.to_vec() }, next)
+            }
+            Exit::MmioRead { addr, data } => {
+                let next = if board.memory_read(addr, data) {
+                    Next::Resume
+                } else {
+                    Next::Stop(Stop::UnmappedMmio { addr, write: false })
+                };
+                (ExitKind::MmioRead { addr, len: data.len() }, next)
+            }
             Exit::Hlt => (ExitKind::Hlt, Next::Idle),
             Exit::Shutdown => (ExitKind::Shutdown, Next::Stop(Stop::Shutdown)),
             Exit::FailEntry { hardware_reason } => (
@@ -341,6 +350,55 @@ mod tests {
         let steps = vec![Step::exit(0x1000, ExitKind::MmioRead { addr: 0xD000_0000, len: 4 })];
         let (stop, _, _) = run_script(steps, 100);
         assert_eq!(stop, Ok(Stop::UnmappedMmio { addr: 0xD000_0000, write: false }));
+    }
+
+    /// A board that answers every address, the way an empty bus does.
+    #[derive(Default)]
+    struct EmptyBusBoard {
+        reads: Vec<(u64, usize)>,
+        writes: Vec<(u64, Vec<u8>)>,
+    }
+
+    impl PortIo for EmptyBusBoard {
+        fn port_out(&mut self, _port: u16, _data: &[u8]) {}
+
+        fn port_in(&mut self, _port: u16, data: &mut [u8]) {
+            data.fill(0xFF);
+        }
+    }
+
+    impl Board for EmptyBusBoard {
+        fn memory_read(&mut self, addr: u64, data: &mut [u8]) -> bool {
+            self.reads.push((addr, data.len()));
+            data.fill(0xFF);
+            true
+        }
+
+        fn memory_write(&mut self, addr: u64, data: &[u8]) -> bool {
+            self.writes.push((addr, data.to_vec()));
+            true
+        }
+    }
+
+    #[test]
+    fn a_board_that_answers_a_memory_access_keeps_the_guest_running() {
+        let steps = vec![
+            Step::exit(0x1000, ExitKind::MmioRead { addr: 0xFED8_03C0, len: 4 }),
+            Step::exit(0x1004, ExitKind::MmioWrite { addr: 0xFED8_03C4, data: vec![1, 2] }),
+            hlt(0x1008),
+        ];
+        let mut vcpu = ScriptedVcpu::new(steps);
+        let mut board = EmptyBusBoard::default();
+        let mut trace = Trace::new();
+
+        let stop = run(&mut vcpu, &mut board, &mut ManualClock::new(), &mut trace, 100);
+
+        assert_eq!(stop, Ok(Stop::Halted));
+        assert_eq!(board.reads, [(0xFED8_03C0, 4)]);
+        assert_eq!(board.writes, [(0xFED8_03C4, vec![1, 2])]);
+        // Both accesses are in the trace, like any other exit.
+        assert_eq!(trace.len(), 3);
+        assert_eq!(trace.events()[0].kind, ExitKind::MmioRead { addr: 0xFED8_03C0, len: 4 });
     }
 
     #[test]

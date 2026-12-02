@@ -1,6 +1,6 @@
 # M0: the first guest
 
-Written 2026-12-01. What milestone M0 built, how it works, and what running it showed.
+Written 2026-12-01. What milestone M0 built, how it works, and what running it showed. **Closed 2026-12-02,** when it passed on the Intel reference box (section 7).
 
 ## 1. What M0 is
 
@@ -98,9 +98,57 @@ It is also the first real leak the project must close. In M3 `rdtsc` exits to th
 |---|---|
 | Mac (arm64), `cargo test --workspace` | 17 tests pass: the run loop against the scripted CPU, the twin comparison, the layout of every KVM structure, the guests' jump targets |
 | Mac, `scripts/qemu-rig/run.sh`: QEMU 11.1.4 emulating x86-64 with AMD SVM, Alpine's Linux 6.18.66 inside, its `kvm-amd` module | 7 of 7 KVM tests pass. `hello` identical over 10 runs, `mmio` identical over 10 runs, `tsc` different on the second run. About 4 seconds for the whole boot and run |
-| Linux reference box (i7-13700KF, Intel VT-x) | **Not run yet.** `scripts/test-kvm.sh` is the run |
+| **Linux reference box,** 2026-12-02: i7-13700KF, Intel VT-x, microcode 0x133, Ubuntu's Linux 7.0.0-44, `scripts/test-kvm.sh` | **Passes.** 7 of 7 KVM tests. `hello` and `mmio` identical over 10 runs, `tsc` different on the second run. The whole script, Linux boots of M1 included, takes under 6 seconds |
+| GitHub's Linux runner, 2026-12-02: AMD EPYC 9V74, Linux 7.0.0-1020-azure, the CI job | 7 of 7 KVM tests pass, and so do the flat-guest checks. The first run on a real AMD CPU |
 
-The rig proves that detvm's use of the KVM interface is correct: the same kernel code handles these calls on both vendors, except for the last step into the CPU. It does not prove the Intel path. M0 is done when `scripts/test-kvm.sh` passes on the box.
+The rig proves that detvm's use of the KVM interface is correct: the same kernel code handles these calls on both vendors, except for the last step into the CPU. It does not prove the Intel path. The run on the box does, and with it M0 is done.
+
+The run on the box, with the 21 trace lines of `hello` cut to three:
+
+```
+=== host
+7.0.0-44-generic
+model name	: 13th Gen Intel(R) Core(TM) i7-13700KF
+microcode	: 0x133
+vmx
+=== tests
+     Running tests/first_guest.rs
+test an_image_too_large_for_real_mode_is_refused ... ok
+test a_write_above_memory_comes_to_the_monitor ... ok
+test a_guest_that_never_halts_stops_at_its_exit_budget ... ok
+test hello_prints_its_text_and_halts ... ok
+test guest_memory_is_the_image_and_zeroes ... ok
+test the_time_stamp_counter_makes_twin_runs_differ ... ok
+test twin_runs_of_hello_are_identical ... ok
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.13s
+=== the detvm command
+--- hello runs, with its trace
+     0 rip=0x100b out port=0x3f8 size=1 data=68
+    ...
+    20 rip=0x100b out port=0x3f8 size=1 data=0a
+    21 rip=0x100f hlt
+hello from the guest
+detvm: halted after 22 events, rip=0x100f, 21 bytes of serial output, fingerprint ce1afbf55c345497
+ok: hello runs, with its trace
+--- hello is identical over 10 runs
+identical: 10 runs, fingerprint ce1afbf55c345497
+ok: hello is identical over 10 runs
+--- tsc differs between runs
+DIFFERENT: run 2 is not run 1. First difference: exit 0: rip=0x1008 out port=0x3f8 size=1 data=d6  vs  rip=0x1008 out port=0x3f8 size=1 data=2b
+ok: tsc differs between runs
+--- a write above memory ends the run
+     0 rip=0x100a mmio-write addr=0x100000 data=5a
+detvm: write to unmapped address 0x100000 after 1 events, rip=0x100a, 0 bytes of serial output, fingerprint 30f1d04ba76715f8
+ok: a write above memory ends the run
+--- the mmio guest is identical over 10 runs
+identical: 10 runs, fingerprint 30f1d04ba76715f8
+ok: the mmio guest is identical over 10 runs
+```
+
+Two things the box adds to what the rig showed:
+
+- **The same guest gives the same record on three CPUs.** The fingerprints of `hello` (`ce1afbf55c345497`) and `mmio` (`30f1d04ba76715f8`) are the same on the Intel box, on the real AMD CPU of the CI runner, and on the emulated AMD CPU of the rig. A fingerprint covers the trace, the general registers, the console and all of memory. It is a hash, so this is evidence and not a comparison of the records (section 8). It says that a guest which asks the outside world for nothing already runs the same way on both vendors.
+- **The three instruction-pointer rules of section 5 hold on Intel** as they do on AMD: `0x100b` at the `out`, `0x100f` after the `hlt`, `0x100a` after the memory write.
 
 ## 8. What M0 does not do
 

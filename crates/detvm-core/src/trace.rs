@@ -35,6 +35,9 @@ pub enum ExitKind {
         data: Vec<u8>,
     },
     /// The guest read `len` bytes from an address with no memory behind it.
+    ///
+    /// The answer is not kept. No board has a device at such an address yet, so a board that
+    /// answers gives the same bytes every time.
     MmioRead {
         /// The guest physical address.
         addr: u64,

@@ -23,4 +23,5 @@ chmod 755 "$root/init" "$root/bin/busybox"
 # The kernel unpacks this archive into memory and runs /init.
 sh "$repo/scripts/mkcpio.sh" "$root" > "$out/initramfs.cpio"
 rm -rf "$root"
-echo "guest initramfs: $out/initramfs.cpio ($(wc -c < "$out/initramfs.cpio" | tr -d ' ') bytes)"
+if command -v sha256sum >/dev/null; then sum="$(sha256sum "$out/initramfs.cpio")"; else sum="$(shasum -a 256 "$out/initramfs.cpio")"; fi
+echo "guest initramfs: $out/initramfs.cpio ($(basename "$busybox_apk" .apk), $(wc -c < "$out/initramfs.cpio" | tr -d ' ') bytes, sha256 ${sum%% *})"
