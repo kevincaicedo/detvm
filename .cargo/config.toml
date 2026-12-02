@@ -1,0 +1,4 @@
+# Link static Linux binaries with the linker that ships inside the Rust toolchain, so a Mac (or
+# any other host) needs no cross-compiler. The musl target brings its own C library.
+[target.x86_64-unknown-linux-musl]
+linker = "rust-lld"

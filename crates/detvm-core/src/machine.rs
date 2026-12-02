@@ -1,0 +1,579 @@
+//! The run loop: deliver what is due, let the guest run, handle its exit, repeat.
+
+use std::fmt;
+
+use crate::clock::Clock;
+use crate::devices::Board;
+use crate::exit::{Exit, Vcpu};
+use crate::trace::{ExitKind, Trace, TraceEvent};
+
+/// Why a run ended.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Stop {
+    /// The guest executed `hlt` and nothing can wake it: its interrupts are off, or no device
+    /// will ever raise one. This is how a guest ends a run on purpose.
+    Halted,
+    /// The guest asked for a reset, as a kernel does to reboot or after a panic.
+    Reset,
+    /// The guest faulted three times in a row.
+    Shutdown,
+    /// The guest touched an address that neither memory nor a device answers.
+    UnmappedMmio {
+        /// The guest physical address.
+        addr: u64,
+        /// Whether the guest was writing.
+        write: bool,
+    },
+    /// The CPU refused to enter guest mode.
+    FailEntry {
+        /// The hardware's reason code.
+        hardware_reason: u64,
+    },
+    /// The host could not go on.
+    InternalError {
+        /// The host's code for what went wrong.
+        suberror: u32,
+    },
+    /// An exit this monitor does not handle yet.
+    Unhandled {
+        /// The host's number for the exit.
+        reason: u32,
+    },
+    /// The guest used up the exit budget it was given. The run can be continued by calling
+    /// [`run`] again.
+    ExitLimit,
+}
+
+impl fmt::Display for Stop {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Halted => f.write_str("halted"),
+            Self::Reset => f.write_str("reset requested by the guest"),
+            Self::Shutdown => f.write_str("shutdown (triple fault)"),
+            Self::UnmappedMmio { addr, write: true } => {
+                write!(f, "write to unmapped address {addr:#x}")
+            }
+            Self::UnmappedMmio { addr, write: false } => {
+                write!(f, "read from unmapped address {addr:#x}")
+            }
+            Self::FailEntry { hardware_reason } => {
+                write!(f, "the CPU refused to enter guest mode (reason {hardware_reason:#x})")
+            }
+            Self::InternalError { suberror } => {
+                write!(f, "host internal error (suberror {suberror})")
+            }
+            Self::Unhandled { reason } => write!(f, "unhandled exit (reason {reason})"),
+            Self::ExitLimit => f.write_str("exit limit reached"),
+        }
+    }
+}
+
+/// What the loop does once an exit has been handled and recorded.
+enum Next {
+    /// Run the guest again.
+    Resume,
+    /// The guest halted. Wait for something that can wake it.
+    Idle,
+    /// The run is over.
+    Stop(Stop),
+}
+
+/// Runs the guest until it stops, or until it has caused `max_exits` exits.
+///
+/// Each trip round the loop has three steps:
+///
+/// 1. **Deliver.** The board catches up with the clock. If its interrupt controller wants the
+///    CPU and the guest can take an interrupt, the interrupt is injected. If the guest cannot,
+///    the CPU is asked to exit as soon as it can.
+/// 2. **Run.** The guest executes until its next exit.
+/// 3. **Handle.** Port accesses go to the board. A halt waits for the next thing that can
+///    wake the guest, and ends the run when nothing can.
+///
+/// Every exit and every injection is added to `trace`.
+///
+/// The budget counts exits, which the guest's own instructions decide. Returning
+/// [`Stop::ExitLimit`] loses nothing: call `run` again to go on. A guest that spins without
+/// ever exiting cannot be stopped this way. That needs a way to interrupt the guest at a
+/// chosen instruction, which arrives with milestone M5.
+///
+/// # Errors
+///
+/// Fails only when the host side fails. Whatever the guest does wrong ends the run with a
+/// [`Stop`] instead.
+pub fn run<V: Vcpu, B: Board, C: Clock>(
+    vcpu: &mut V,
+    board: &mut B,
+    clock: &mut C,
+    trace: &mut Trace,
+    max_exits: u64,
+) -> Result<Stop, V::Error> {
+    let mut exits = 0u64;
+    loop {
+        if exits == max_exits {
+            return Ok(Stop::ExitLimit);
+        }
+
+        board.advance(clock.now_ns());
+        deliver_interrupt(vcpu, board, trace)?;
+
+        let (kind, next) = match vcpu.run()? {
+            // The host interrupted us. The guest saw nothing, so neither does the trace.
+            Exit::Interrupted => continue,
+            Exit::InterruptWindow => (ExitKind::InterruptWindow, Next::Resume),
+            Exit::PortOut { port, size, data } => {
+                for item in data.chunks(item_len(size)) {
+                    board.port_out(port, item);
+                }
+                (ExitKind::PortOut { port, size, data: data.to_vec() }, Next::Resume)
+            }
+            Exit::PortIn { port, size, data } => {
+                for item in data.chunks_mut(item_len(size)) {
+                    board.port_in(port, item);
+                }
+                (ExitKind::PortIn { port, size, data: data.to_vec() }, Next::Resume)
+            }
+            Exit::MmioWrite { addr, data } => (
+                ExitKind::MmioWrite { addr, data: data.to_vec() },
+                Next::Stop(Stop::UnmappedMmio { addr, write: true }),
+            ),
+            Exit::MmioRead { addr, data } => (
+                ExitKind::MmioRead { addr, len: data.len() },
+                Next::Stop(Stop::UnmappedMmio { addr, write: false }),
+            ),
+            Exit::Hlt => (ExitKind::Hlt, Next::Idle),
+            Exit::Shutdown => (ExitKind::Shutdown, Next::Stop(Stop::Shutdown)),
+            Exit::FailEntry { hardware_reason } => (
+                ExitKind::FailEntry { hardware_reason },
+                Next::Stop(Stop::FailEntry { hardware_reason }),
+            ),
+            Exit::InternalError { suberror } => {
+                (ExitKind::InternalError { suberror }, Next::Stop(Stop::InternalError { suberror }))
+            }
+            Exit::Unhandled { reason } => {
+                (ExitKind::Unhandled { reason }, Next::Stop(Stop::Unhandled { reason }))
+            }
+        };
+        exits += 1;
+        record(vcpu, trace, kind)?;
+
+        match next {
+            Next::Stop(stop) => return Ok(stop),
+            Next::Resume => {}
+            Next::Idle => {
+                if !wait_for_wake_up(vcpu, board, clock) {
+                    return Ok(Stop::Halted);
+                }
+            }
+        }
+        if board.reset_requested() {
+            return Ok(Stop::Reset);
+        }
+    }
+}
+
+/// Step 1 of the loop: hand the guest the interrupt its controller is holding, or arrange to
+/// be told when it can take one.
+fn deliver_interrupt<V: Vcpu, B: Board>(
+    vcpu: &mut V,
+    board: &mut B,
+    trace: &mut Trace,
+) -> Result<(), V::Error> {
+    if board.interrupt_pending()
+        && vcpu.ready_for_interrupt()
+        && let Some(vector) = board.acknowledge_interrupt()
+    {
+        vcpu.inject_interrupt(vector)?;
+        record(vcpu, trace, ExitKind::Injected { vector })?;
+    }
+    // Whatever is still pending could not be delivered now: the guest has interrupts off, or
+    // it has just been given one. Ask to be told the moment that changes.
+    vcpu.request_interrupt_window(board.interrupt_pending());
+    Ok(())
+}
+
+/// The guest halted. Waits until the board has an interrupt for it.
+///
+/// Returns `false` when nothing can ever wake the guest. The CPU is not run again before an
+/// interrupt is ready: running a halted CPU with nothing to deliver would make it carry on
+/// past the `hlt` at a moment chosen by the host.
+fn wait_for_wake_up<V: Vcpu, B: Board, C: Clock>(vcpu: &V, board: &mut B, clock: &mut C) -> bool {
+    if !vcpu.interrupts_enabled() {
+        return false;
+    }
+    loop {
+        board.advance(clock.now_ns());
+        if board.interrupt_pending() {
+            return true;
+        }
+        match board.next_deadline_ns() {
+            Some(deadline) => clock.wait_until(deadline),
+            None => return false,
+        }
+    }
+}
+
+fn record<V: Vcpu>(vcpu: &V, trace: &mut Trace, kind: ExitKind) -> Result<(), V::Error> {
+    if trace.is_recording() {
+        let rip = vcpu.regs()?.rip;
+        trace.push(TraceEvent { rip, kind });
+    }
+    Ok(())
+}
+
+/// Bytes per item of a port access. A width of zero would never end the loop over the items,
+/// so it is read as one.
+fn item_len(size: u8) -> usize {
+    usize::from(size.max(1))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::clock::ManualClock;
+    use crate::devices::{COM1, FirstBoard, PortIo};
+    use crate::scripted::{ScriptEnded, ScriptedVcpu, Step};
+
+    fn out(rip: u64, port: u16, data: &[u8]) -> Step {
+        Step::exit(rip, ExitKind::PortOut { port, size: 1, data: data.to_vec() })
+    }
+
+    fn hlt(rip: u64) -> Step {
+        Step::exit(rip, ExitKind::Hlt)
+    }
+
+    fn run_script(
+        steps: Vec<Step>,
+        max_exits: u64,
+    ) -> (Result<Stop, ScriptEnded>, FirstBoard, Trace) {
+        let mut vcpu = ScriptedVcpu::new(steps);
+        let mut board = FirstBoard::new();
+        let mut trace = Trace::new();
+        let stop = run(&mut vcpu, &mut board, &mut ManualClock::new(), &mut trace, max_exits);
+        (stop, board, trace)
+    }
+
+    #[test]
+    fn port_writes_reach_the_console_and_hlt_ends_the_run() {
+        let steps = vec![out(0x100b, COM1, b"h"), out(0x100b, COM1, b"i"), hlt(0x100f)];
+        let (stop, board, trace) = run_script(steps, 100);
+        assert_eq!(stop, Ok(Stop::Halted));
+        assert_eq!(board.console(), b"hi");
+        assert_eq!(trace.len(), 3);
+        assert_eq!(trace.events()[2], TraceEvent { rip: 0x100f, kind: ExitKind::Hlt });
+    }
+
+    #[test]
+    fn a_string_write_is_delivered_item_by_item() {
+        let steps = vec![out(0x1000, COM1, b"abc"), hlt(0x1002)];
+        let (stop, board, trace) = run_script(steps, 100);
+        assert_eq!(stop, Ok(Stop::Halted));
+        assert_eq!(board.console(), b"abc");
+        // One exit, however many items it carried.
+        assert_eq!(trace.len(), 2);
+    }
+
+    #[test]
+    fn a_host_interruption_is_retried_and_leaves_no_trace() {
+        let quiet = vec![out(0x100b, COM1, b"a"), hlt(0x100f)];
+        let noisy = vec![
+            Step::Interrupted,
+            out(0x100b, COM1, b"a"),
+            Step::Interrupted,
+            Step::Interrupted,
+            hlt(0x100f),
+        ];
+        let (quiet_stop, quiet_board, quiet_trace) = run_script(quiet, 2);
+        let (noisy_stop, noisy_board, noisy_trace) = run_script(noisy, 2);
+        assert_eq!(quiet_stop, Ok(Stop::Halted));
+        assert_eq!(noisy_stop, quiet_stop);
+        assert_eq!(noisy_board.console(), quiet_board.console());
+        assert_eq!(noisy_trace, quiet_trace);
+    }
+
+    #[test]
+    fn a_port_nothing_listens_on_reads_all_ones_and_swallows_writes() {
+        let steps = vec![
+            Step::exit(0x1000, ExitKind::PortIn { port: 0x60, size: 1, data: vec![0] }),
+            Step::exit(0x1001, ExitKind::PortIn { port: 0x70, size: 2, data: vec![0, 0] }),
+            out(0x1003, 0x80, b"x"),
+            hlt(0x1005),
+        ];
+        let (stop, board, trace) = run_script(steps, 100);
+        assert_eq!(stop, Ok(Stop::Halted));
+        assert!(board.console().is_empty());
+        assert_eq!(
+            trace.events()[0].kind,
+            ExitKind::PortIn { port: 0x60, size: 1, data: vec![0xFF] }
+        );
+        assert_eq!(
+            trace.events()[1].kind,
+            ExitKind::PortIn { port: 0x70, size: 2, data: vec![0xFF, 0xFF] }
+        );
+    }
+
+    #[test]
+    fn the_exit_budget_ends_a_run_and_the_run_can_go_on() {
+        let steps: Vec<Step> =
+            (0..6).map(|_| out(0x1000, COM1, b".")).chain([hlt(0x1002)]).collect();
+        let mut vcpu = ScriptedVcpu::new(steps);
+        let mut board = FirstBoard::new();
+        let mut clock = ManualClock::new();
+        let mut trace = Trace::new();
+
+        let stop = run(&mut vcpu, &mut board, &mut clock, &mut trace, 4);
+        assert_eq!(stop, Ok(Stop::ExitLimit));
+        assert_eq!(board.console(), b"....");
+
+        let stop = run(&mut vcpu, &mut board, &mut clock, &mut trace, 4);
+        assert_eq!(stop, Ok(Stop::Halted));
+        assert_eq!(board.console(), b"......");
+        assert_eq!(trace.len(), 7);
+    }
+
+    #[test]
+    fn touching_unmapped_memory_ends_the_run() {
+        let steps =
+            vec![Step::exit(0x1000, ExitKind::MmioWrite { addr: 0xD000_0000, data: vec![1, 2] })];
+        let (stop, _, trace) = run_script(steps, 100);
+        assert_eq!(stop, Ok(Stop::UnmappedMmio { addr: 0xD000_0000, write: true }));
+        assert_eq!(trace.len(), 1);
+
+        let steps = vec![Step::exit(0x1000, ExitKind::MmioRead { addr: 0xD000_0000, len: 4 })];
+        let (stop, _, _) = run_script(steps, 100);
+        assert_eq!(stop, Ok(Stop::UnmappedMmio { addr: 0xD000_0000, write: false }));
+    }
+
+    #[test]
+    fn a_guest_fault_is_a_stop_and_a_host_failure_is_an_error() {
+        let (stop, _, _) = run_script(vec![Step::exit(0x1000, ExitKind::Shutdown)], 100);
+        assert_eq!(stop, Ok(Stop::Shutdown));
+
+        // The script ends without a halt: the stand-in for "the host could not run the CPU".
+        let (stop, _, trace) = run_script(vec![out(0x1000, COM1, b"a")], 100);
+        assert_eq!(stop, Err(ScriptEnded));
+        assert_eq!(trace.len(), 1);
+    }
+
+    #[test]
+    fn replaying_a_recorded_trace_reproduces_it() {
+        let steps = vec![
+            out(0x100b, COM1, b"o"),
+            Step::Interrupted,
+            Step::exit(0x100c, ExitKind::PortIn { port: 0x64, size: 1, data: vec![0] }),
+            out(0x100b, COM1, b"k"),
+            hlt(0x100f),
+        ];
+        let (stop, board, trace) = run_script(steps, 100);
+
+        let mut replayed_vcpu = ScriptedVcpu::replay(&trace);
+        let mut replayed_board = FirstBoard::new();
+        let mut replayed_trace = Trace::new();
+        let replayed_stop = run(
+            &mut replayed_vcpu,
+            &mut replayed_board,
+            &mut ManualClock::new(),
+            &mut replayed_trace,
+            100,
+        );
+
+        assert_eq!(replayed_stop, stop);
+        assert_eq!(replayed_board.console(), board.console());
+        assert_eq!(replayed_trace, trace);
+    }
+
+    #[test]
+    fn a_trace_that_is_off_records_nothing() {
+        let mut vcpu = ScriptedVcpu::new(vec![out(0x100b, COM1, b"a"), hlt(0x100f)]);
+        let mut board = FirstBoard::new();
+        let mut trace = Trace::off();
+        let stop = run(&mut vcpu, &mut board, &mut ManualClock::new(), &mut trace, 100);
+        assert_eq!(stop, Ok(Stop::Halted));
+        assert_eq!(board.console(), b"a");
+        assert!(trace.is_empty());
+    }
+
+    /// A board with one timer that asks for interrupt `VECTOR` every `PERIOD` nanoseconds, and
+    /// a reset port.
+    struct TimerBoard {
+        now_ns: u64,
+        next_ns: Option<u64>,
+        pending: bool,
+        acknowledged: u32,
+        reset: bool,
+    }
+
+    const VECTOR: u8 = 0x30;
+    const PERIOD: u64 = 4_000_000;
+    const RESET_PORT: u16 = 0x64;
+
+    impl TimerBoard {
+        fn new() -> Self {
+            Self { now_ns: 0, next_ns: Some(PERIOD), pending: false, acknowledged: 0, reset: false }
+        }
+    }
+
+    impl PortIo for TimerBoard {
+        fn port_out(&mut self, port: u16, _data: &[u8]) {
+            if port == RESET_PORT {
+                self.reset = true;
+            }
+        }
+
+        fn port_in(&mut self, _port: u16, data: &mut [u8]) {
+            data.fill(0xFF);
+        }
+    }
+
+    impl Board for TimerBoard {
+        fn advance(&mut self, now_ns: u64) {
+            self.now_ns = now_ns;
+            if let Some(next) = self.next_ns
+                && now_ns >= next
+            {
+                self.pending = true;
+                self.next_ns = Some(next + PERIOD);
+            }
+        }
+
+        fn next_deadline_ns(&self) -> Option<u64> {
+            self.next_ns
+        }
+
+        fn interrupt_pending(&self) -> bool {
+            self.pending
+        }
+
+        fn acknowledge_interrupt(&mut self) -> Option<u8> {
+            self.pending.then(|| {
+                self.pending = false;
+                self.acknowledged += 1;
+                VECTOR
+            })
+        }
+
+        fn reset_requested(&self) -> bool {
+            self.reset
+        }
+    }
+
+    fn injections(trace: &Trace) -> Vec<usize> {
+        trace
+            .events()
+            .iter()
+            .enumerate()
+            .filter(|(_, event)| event.kind == ExitKind::Injected { vector: VECTOR })
+            .map(|(index, _)| index)
+            .collect()
+    }
+
+    #[test]
+    fn an_idle_guest_jumps_to_the_next_timer_tick_and_gets_its_interrupt() {
+        // The guest halts with interrupts on, three times. Each halt must end with a tick.
+        let steps = vec![
+            Step::Interrupts { on: true },
+            hlt(0x2000),
+            out(0x2001, COM1, b"1"),
+            hlt(0x2000),
+            out(0x2001, COM1, b"2"),
+            Step::Interrupts { on: false },
+            hlt(0x3000),
+        ];
+        let mut vcpu = ScriptedVcpu::new(steps);
+        let mut board = TimerBoard::new();
+        let mut clock = ManualClock::new();
+        let mut trace = Trace::new();
+
+        let stop = run(&mut vcpu, &mut board, &mut clock, &mut trace, 100);
+
+        assert_eq!(stop, Ok(Stop::Halted));
+        assert_eq!(vcpu.injected(), [VECTOR, VECTOR]);
+        // No real time passed. The clock was moved to each tick.
+        assert_eq!(clock.now_ns(), 2 * PERIOD);
+        // hlt, inject, out, hlt, inject, out, hlt
+        assert_eq!(injections(&trace), [1, 4]);
+    }
+
+    #[test]
+    fn a_halt_with_interrupts_off_ends_the_run_even_with_a_timer_running() {
+        let mut vcpu = ScriptedVcpu::new(vec![Step::Interrupts { on: false }, hlt(0x2000)]);
+        let mut board = TimerBoard::new();
+        let mut clock = ManualClock::new();
+        let stop = run(&mut vcpu, &mut board, &mut clock, &mut Trace::new(), 100);
+        assert_eq!(stop, Ok(Stop::Halted));
+        assert!(vcpu.injected().is_empty());
+        assert_eq!(clock.now_ns(), 0);
+    }
+
+    #[test]
+    fn a_halt_that_no_device_can_end_is_the_end_of_the_run() {
+        let mut vcpu = ScriptedVcpu::new(vec![Step::Interrupts { on: true }, hlt(0x2000)]);
+        let mut board = TimerBoard::new();
+        board.next_ns = None;
+        let stop = run(&mut vcpu, &mut board, &mut ManualClock::new(), &mut Trace::new(), 100);
+        assert_eq!(stop, Ok(Stop::Halted));
+    }
+
+    #[test]
+    fn an_interrupt_waits_for_the_guest_to_turn_interrupts_on() {
+        let mut board = TimerBoard::new();
+        board.pending = true;
+        board.next_ns = None;
+        let steps = vec![
+            Step::Interrupts { on: false },
+            out(0x2000, COM1, b"a"),
+            out(0x2001, COM1, b"b"),
+            // The guest executes `sti`. The CPU reports the open window, as it was asked to.
+            Step::Interrupts { on: true },
+            Step::exit(0x2003, ExitKind::InterruptWindow),
+            out(0x2004, COM1, b"c"),
+            Step::Interrupts { on: false },
+            hlt(0x2005),
+        ];
+        let mut vcpu = ScriptedVcpu::new(steps);
+        let mut trace = Trace::new();
+
+        let stop = run(&mut vcpu, &mut board, &mut ManualClock::new(), &mut trace, 100);
+
+        assert_eq!(stop, Ok(Stop::Halted));
+        assert_eq!(vcpu.injected(), [VECTOR]);
+        // out a, out b, interrupt-window, inject, out c, hlt
+        assert_eq!(injections(&trace), [3]);
+        // The window was asked for while the interrupt waited, and given up once it was in.
+        assert_eq!(vcpu.window_requests(), [true, false]);
+    }
+
+    #[test]
+    fn an_interrupt_is_not_injected_twice_before_the_guest_runs() {
+        // Two host interruptions in a row after an injection: the CPU still holds the first
+        // interrupt, so the second tick has to wait.
+        let steps = vec![
+            Step::Interrupts { on: true },
+            out(0x2000, COM1, b"a"),
+            Step::Interrupted,
+            Step::Interrupted,
+            out(0x2001, COM1, b"b"),
+            Step::Interrupts { on: false },
+            hlt(0x2002),
+        ];
+        let mut vcpu = ScriptedVcpu::new(steps);
+        let mut board = TimerBoard::new();
+        board.pending = true;
+        board.next_ns = None;
+        let stop = run(&mut vcpu, &mut board, &mut ManualClock::new(), &mut Trace::new(), 100);
+        assert_eq!(stop, Ok(Stop::Halted));
+        assert_eq!(vcpu.injected(), [VECTOR]);
+        assert_eq!(board.acknowledged, 1);
+    }
+
+    #[test]
+    fn a_reset_request_ends_the_run_at_that_exit() {
+        let steps = vec![out(0x2000, COM1, b"a"), out(0x2001, RESET_PORT, &[0xFE]), hlt(0x2002)];
+        let mut vcpu = ScriptedVcpu::new(steps);
+        let mut board = TimerBoard::new();
+        board.next_ns = None;
+        let mut trace = Trace::new();
+        let stop = run(&mut vcpu, &mut board, &mut ManualClock::new(), &mut trace, 100);
+        assert_eq!(stop, Ok(Stop::Reset));
+        assert_eq!(trace.len(), 2);
+    }
+}

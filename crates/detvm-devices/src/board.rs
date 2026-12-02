@@ -1,0 +1,273 @@
+//! The board: the devices of a small PC, wired together.
+
+use std::collections::BTreeSet;
+
+use detvm_core::{Board, PortIo};
+
+use crate::pic::Pic;
+use crate::pit::Pit;
+use crate::rtc::Rtc;
+use crate::serial::Serial;
+
+/// The first serial port's eight registers.
+const SERIAL_PORTS: std::ops::RangeInclusive<u16> = 0x3f8..=0x3ff;
+/// The serial port's interrupt line.
+const SERIAL_IRQ: u8 = 4;
+/// The timer's interrupt line.
+const TIMER_IRQ: u8 = 0;
+/// The keyboard controller's command port. A PC's reset line hangs off this chip, so this is
+/// where a kernel asks for a reboot.
+const KEYBOARD_COMMAND: u16 = 0x64;
+/// The keyboard controller's data port.
+const KEYBOARD_DATA: u16 = 0x60;
+/// The command that pulses the reset line.
+const PULSE_RESET: u8 = 0xfe;
+/// A port that firmware uses for progress codes. Kernels write to it to waste a little time.
+const DELAY_PORT: u16 = 0x80;
+
+/// A PC with a serial console, an interrupt controller, a timer and a clock, and nothing
+/// else: no screen, no keyboard, no disk, no bus to find more devices on.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PcBoard {
+    /// The interrupt controller.
+    pub pic: Pic,
+    /// The timer.
+    pub pit: Pit,
+    /// The console.
+    pub serial: Serial,
+    /// The date.
+    pub rtc: Rtc,
+    now_ns: u64,
+    reset: bool,
+    unanswered: BTreeSet<u16>,
+}
+
+impl PcBoard {
+    /// A board in its power-on state.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Everything the guest has sent to the console.
+    #[must_use]
+    pub fn console(&self) -> &[u8] {
+        self.serial.output()
+    }
+
+    /// The ports the guest touched that no device answers, in order. A boot that hangs is
+    /// often waiting on one of these.
+    #[must_use]
+    pub fn unanswered_ports(&self) -> Vec<u16> {
+        self.unanswered.iter().copied().collect()
+    }
+
+    fn read_byte(&mut self, port: u16) -> u8 {
+        match port {
+            0x20 | 0x21 | 0xa0 | 0xa1 => self.pic.read(port),
+            0x40..=0x43 => self.pit.read(port, self.now_ns),
+            0x61 => self.pit.read_port_61(self.now_ns),
+            // "No byte waiting, ready for a command": what a kernel checks before it resets.
+            KEYBOARD_COMMAND | KEYBOARD_DATA => 0,
+            0x70 => self.rtc.selected(),
+            0x71 => self.rtc.read(),
+            DELAY_PORT => 0,
+            port if SERIAL_PORTS.contains(&port) => {
+                let value = self.serial.read(port - SERIAL_PORTS.start());
+                self.pic.set_irq(SERIAL_IRQ, self.serial.interrupt());
+                value
+            }
+            _ => {
+                self.unanswered.insert(port);
+                // Nothing drives the bus, so every line reads as one.
+                0xff
+            }
+        }
+    }
+
+    fn write_byte(&mut self, port: u16, value: u8) {
+        match port {
+            0x20 | 0x21 | 0xa0 | 0xa1 => self.pic.write(port, value),
+            0x40..=0x43 => self.pit.write(port, value, self.now_ns),
+            0x61 => self.pit.write_port_61(value, self.now_ns),
+            KEYBOARD_COMMAND if value == PULSE_RESET => self.reset = true,
+            KEYBOARD_COMMAND | KEYBOARD_DATA | DELAY_PORT => {}
+            0x70 => self.rtc.select(value),
+            // The date cannot be set.
+            0x71 => {}
+            port if SERIAL_PORTS.contains(&port) => {
+                self.serial.write(port - SERIAL_PORTS.start(), value);
+                self.pic.set_irq(SERIAL_IRQ, self.serial.interrupt());
+            }
+            _ => {
+                self.unanswered.insert(port);
+            }
+        }
+    }
+}
+
+impl PortIo for PcBoard {
+    fn port_out(&mut self, port: u16, data: &[u8]) {
+        // Every device here has one-byte registers. A wider write is one write per byte to
+        // the ports that follow, as on the bus of a PC.
+        for (offset, &byte) in (0u16..).zip(data) {
+            self.write_byte(port.wrapping_add(offset), byte);
+        }
+    }
+
+    fn port_in(&mut self, port: u16, data: &mut [u8]) {
+        for (offset, byte) in (0u16..).zip(data) {
+            *byte = self.read_byte(port.wrapping_add(offset));
+        }
+    }
+}
+
+impl Board for PcBoard {
+    fn advance(&mut self, now_ns: u64) {
+        self.now_ns = now_ns;
+        if self.pit.advance(now_ns) {
+            self.pic.pulse(TIMER_IRQ);
+        }
+    }
+
+    fn next_deadline_ns(&self) -> Option<u64> {
+        // A tick the guest has masked cannot wake it, so it is no deadline at all. Without
+        // this a guest that halts with the timer masked would be waited on for ever.
+        if self.pic.is_masked(TIMER_IRQ) { None } else { self.pit.next_deadline_ns() }
+    }
+
+    fn interrupt_pending(&self) -> bool {
+        self.pic.interrupt_pending()
+    }
+
+    fn acknowledge_interrupt(&mut self) -> Option<u8> {
+        self.pic.acknowledge()
+    }
+
+    fn reset_requested(&self) -> bool {
+        self.reset
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn out(board: &mut PcBoard, port: u16, value: u8) {
+        board.port_out(port, &[value]);
+    }
+
+    fn inb(board: &mut PcBoard, port: u16) -> u8 {
+        let mut data = [0];
+        board.port_in(port, &mut data);
+        data[0]
+    }
+
+    /// The interrupt controller and the 250 Hz tick, set up the way Linux does it.
+    fn booted() -> PcBoard {
+        let mut board = PcBoard::new();
+        for (port, value) in [
+            (0x21, 0xff),
+            (0x20, 0x11),
+            (0x21, 0x30),
+            (0x21, 0x04),
+            (0x21, 0x01),
+            (0xa0, 0x11),
+            (0xa1, 0x38),
+            (0xa1, 0x02),
+            (0xa1, 0x01),
+            (0x21, 0x00),
+            (0xa1, 0x00),
+            (0x43, 0x34),
+            (0x40, 0xa5),
+            (0x40, 0x12),
+        ] {
+            out(&mut board, port, value);
+        }
+        board
+    }
+
+    #[test]
+    fn the_timer_tick_arrives_as_vector_0x30_once_per_period() {
+        let mut board = booted();
+        let deadline = board.next_deadline_ns().expect("the tick is programmed");
+
+        board.advance(deadline - 1);
+        assert!(!board.interrupt_pending());
+        board.advance(deadline);
+        assert!(board.interrupt_pending());
+        assert_eq!(board.acknowledge_interrupt(), Some(0x30));
+        assert!(!board.interrupt_pending());
+
+        // The handler ends the interrupt. The next tick is one period later.
+        out(&mut board, 0x20, 0x60);
+        let next = board.next_deadline_ns().expect("periodic");
+        assert!(next > deadline);
+        board.advance(next);
+        assert_eq!(board.acknowledge_interrupt(), Some(0x30));
+    }
+
+    #[test]
+    fn a_masked_timer_is_no_reason_to_wait() {
+        let mut board = booted();
+        out(&mut board, 0x21, 0x01);
+        assert_eq!(board.next_deadline_ns(), None);
+        out(&mut board, 0x21, 0x00);
+        assert!(board.next_deadline_ns().is_some());
+    }
+
+    #[test]
+    fn console_output_and_the_serial_interrupt_go_through_the_board() {
+        let mut board = booted();
+        out(&mut board, 0x3f8, b'h');
+        out(&mut board, 0x3f8, b'i');
+        assert_eq!(board.console(), b"hi");
+        assert!(!board.interrupt_pending(), "the transmit interrupt is not enabled yet");
+
+        // The driver enables it: line 4, vector 0x34.
+        out(&mut board, 0x3f9, 0x02);
+        assert_eq!(board.acknowledge_interrupt(), Some(0x34));
+        // Reading the cause drops the line, and the next byte raises it again.
+        assert_eq!(inb(&mut board, 0x3fa) & 0x0f, 0x02);
+        out(&mut board, 0x20, 0x64);
+        assert!(!board.interrupt_pending());
+        out(&mut board, 0x3f8, b'!');
+        assert_eq!(board.acknowledge_interrupt(), Some(0x34));
+    }
+
+    #[test]
+    fn a_wide_port_access_is_one_access_per_byte() {
+        let mut board = PcBoard::new();
+        // A 16-bit write to the serial data port also writes the register after it.
+        board.port_out(0x3f8, &[b'a', 0x02]);
+        assert_eq!(board.console(), b"a");
+        assert_eq!(inb(&mut board, 0x3f9), 0x02);
+    }
+
+    #[test]
+    fn the_reset_command_is_seen_and_other_keyboard_commands_are_not() {
+        let mut board = PcBoard::new();
+        assert_eq!(inb(&mut board, 0x64), 0, "the controller must look ready");
+        out(&mut board, 0x64, 0xd1);
+        assert!(!board.reset_requested());
+        out(&mut board, 0x64, 0xfe);
+        assert!(board.reset_requested());
+    }
+
+    #[test]
+    fn ports_nothing_answers_read_all_ones_and_are_remembered() {
+        let mut board = PcBoard::new();
+        assert_eq!(inb(&mut board, 0x2f8), 0xff);
+        out(&mut board, 0xcf8, 0x00);
+        out(&mut board, 0x80, 0x00);
+        assert_eq!(inb(&mut board, 0x71), 0x00);
+        assert_eq!(board.unanswered_ports(), [0x2f8, 0xcf8]);
+    }
+
+    #[test]
+    fn the_date_is_readable_through_the_board() {
+        let mut board = PcBoard::new();
+        out(&mut board, 0x70, 0x09);
+        assert_eq!(inb(&mut board, 0x71), 0x26);
+    }
+}

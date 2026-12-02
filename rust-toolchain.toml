@@ -1,0 +1,6 @@
+[toolchain]
+# The same pinned stable toolchain as InfinityDB and Ember.
+channel = "1.95.0"
+components = ["rustfmt", "clippy"]
+# The musl target gives one static Linux binary, which scripts/qemu-rig copies into a test VM.
+targets = ["x86_64-unknown-linux-musl"]

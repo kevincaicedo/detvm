@@ -1,0 +1,62 @@
+#!/bin/busybox sh
+# PID 1 of the test machine. Loads KVM, runs the checks, prints one result line, powers off.
+
+/bin/busybox mkdir -p /proc /sys /dev /tmp
+/bin/busybox mount -t proc proc /proc
+/bin/busybox mount -t sysfs sys /sys
+/bin/busybox mount -t devtmpfs dev /dev
+exec </dev/console >/dev/console 2>&1
+/bin/busybox --install -s /bin
+export PATH=/bin
+
+echo "RIG: kernel $(uname -r) on $(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2-)"
+
+failed=0
+insmod /lib/modules/irqbypass.ko || failed=1
+insmod /lib/modules/kvm.ko || failed=1
+if grep -q -w svm /proc/cpuinfo; then
+    echo "RIG: the CPU offers AMD virtualization (svm)"
+    insmod /lib/modules/kvm-amd.ko || failed=1
+elif grep -q -w vmx /proc/cpuinfo; then
+    echo "RIG: the CPU offers Intel virtualization (vmx)"
+    insmod /lib/modules/kvm-intel.ko || failed=1
+else
+    echo "RIG: the CPU offers no virtualization"
+    failed=1
+fi
+if [ ! -c /dev/kvm ]; then
+    echo "RIG: /dev/kvm did not appear"
+    dmesg | grep -i -E 'kvm|svm|vmx' | tail -20
+    failed=1
+fi
+
+# A word on the kernel command line picks one step, for working on a single problem:
+#   rig.only=tests   the test binaries      rig.only=cli   the detvm command
+#   rig.only=script  the script that RIG_SCRIPT named when the rig was built
+only="$(sed -n 's/.*rig\.only=\([a-z]*\).*/\1/p' /proc/cmdline)"
+
+if [ "$failed" -eq 0 ] && [ "${only:-tests}" = tests ]; then
+    for test in /rig/tests/*; do
+        echo "RIG: === guests under KVM: $(basename "$test")"
+        "$test" --test-threads=1 || failed=1
+    done
+fi
+if [ "$failed" -eq 0 ] && [ "${only:-cli}" = cli ]; then
+    echo "RIG: === the detvm command"
+    # /rig/guest holds the Linux guest, when the rig was built with one.
+    guest=""
+    [ -d /rig/guest ] && guest=/rig/guest
+    sh /rig/cli-checks.sh /rig/detvm $guest || failed=1
+fi
+if [ "$failed" -eq 0 ] && [ "$only" = script ]; then
+    echo "RIG: === the given script"
+    sh /rig/script.sh || failed=1
+fi
+
+if [ "$failed" -eq 0 ]; then
+    # A partial run says so on its result line.
+    echo "RIG-RESULT: PASS${only:+ (only: $only)}"
+else
+    echo "RIG-RESULT: FAIL"
+fi
+poweroff -f

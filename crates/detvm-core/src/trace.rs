@@ -1,0 +1,192 @@
+//! The exit trace: one line for every time the guest handed control to the monitor.
+//!
+//! Two runs of a deterministic machine give the same trace. When they do not, the first line
+//! that differs is where determinism broke.
+
+use std::fmt;
+
+/// What happened at one exit. This is [`Exit`](crate::Exit) with the data copied out, so it
+/// can be kept after the CPU runs again.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ExitKind {
+    /// The guest wrote `data` to an I/O port.
+    PortOut {
+        /// The port number.
+        port: u16,
+        /// Bytes per item.
+        size: u8,
+        /// What the guest wrote.
+        data: Vec<u8>,
+    },
+    /// The guest read from an I/O port, and the devices answered with `data`.
+    PortIn {
+        /// The port number.
+        port: u16,
+        /// Bytes per item.
+        size: u8,
+        /// What the devices answered.
+        data: Vec<u8>,
+    },
+    /// The guest wrote `data` to an address with no memory behind it.
+    MmioWrite {
+        /// The guest physical address.
+        addr: u64,
+        /// What the guest wrote.
+        data: Vec<u8>,
+    },
+    /// The guest read `len` bytes from an address with no memory behind it.
+    MmioRead {
+        /// The guest physical address.
+        addr: u64,
+        /// How many bytes the guest asked for.
+        len: usize,
+    },
+    /// The guest executed `hlt`.
+    Hlt,
+    /// The guest became able to take an interrupt, and the monitor had asked to be told.
+    InterruptWindow,
+    /// Not an exit: the monitor handed the guest an interrupt. It is in the trace because
+    /// where interrupts land is the first thing that differs between two runs.
+    Injected {
+        /// The interrupt vector.
+        vector: u8,
+    },
+    /// The guest faulted three times in a row.
+    Shutdown,
+    /// The CPU refused to enter guest mode.
+    FailEntry {
+        /// The hardware's reason code.
+        hardware_reason: u64,
+    },
+    /// The host could not go on.
+    InternalError {
+        /// The host's code for what went wrong.
+        suberror: u32,
+    },
+    /// An exit this monitor does not handle yet.
+    Unhandled {
+        /// The host's number for the exit.
+        reason: u32,
+    },
+}
+
+/// One exit: where the guest was, and what it did.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TraceEvent {
+    /// The instruction pointer the CPU reported at the exit.
+    ///
+    /// For port I/O this is still the address of the `in` or `out` instruction: the host
+    /// finishes that instruction when the CPU runs again. For `hlt` it is the address after
+    /// the instruction.
+    pub rip: u64,
+    /// What happened.
+    pub kind: ExitKind,
+}
+
+/// Every exit of one run, in order.
+///
+/// Exits caused by the host (a signal) are left out on purpose: when they happen depends on
+/// the host, and the trace must depend on the guest alone.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Trace {
+    events: Vec<TraceEvent>,
+    off: bool,
+}
+
+impl Trace {
+    /// An empty trace that records.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// A trace that records nothing. The run loop then also skips reading the instruction
+    /// pointer at every exit, which costs a system call each time.
+    #[must_use]
+    pub fn off() -> Self {
+        Self { events: Vec::new(), off: true }
+    }
+
+    /// Whether events are being kept.
+    #[must_use]
+    pub fn is_recording(&self) -> bool {
+        !self.off
+    }
+
+    /// Adds one event at the end, unless the trace is off.
+    pub fn push(&mut self, event: TraceEvent) {
+        if !self.off {
+            self.events.push(event);
+        }
+    }
+
+    /// The exits, in order.
+    #[must_use]
+    pub fn events(&self) -> &[TraceEvent] {
+        &self.events
+    }
+
+    /// How many exits were recorded.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.events.len()
+    }
+
+    /// Whether no exit was recorded.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.events.is_empty()
+    }
+}
+
+struct Hex<'a>(&'a [u8]);
+
+impl fmt::Display for Hex<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for byte in self.0 {
+            write!(f, "{byte:02x}")?;
+        }
+        Ok(())
+    }
+}
+
+impl fmt::Display for ExitKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::PortOut { port, size, data } => {
+                write!(f, "out port={port:#x} size={size} data={}", Hex(data))
+            }
+            Self::PortIn { port, size, data } => {
+                write!(f, "in port={port:#x} size={size} data={}", Hex(data))
+            }
+            Self::MmioWrite { addr, data } => {
+                write!(f, "mmio-write addr={addr:#x} data={}", Hex(data))
+            }
+            Self::MmioRead { addr, len } => write!(f, "mmio-read addr={addr:#x} len={len}"),
+            Self::Hlt => f.write_str("hlt"),
+            Self::InterruptWindow => f.write_str("interrupt-window"),
+            Self::Injected { vector } => write!(f, "inject vector={vector:#x}"),
+            Self::Shutdown => f.write_str("shutdown"),
+            Self::FailEntry { hardware_reason } => {
+                write!(f, "fail-entry reason={hardware_reason:#x}")
+            }
+            Self::InternalError { suberror } => write!(f, "internal-error suberror={suberror}"),
+            Self::Unhandled { reason } => write!(f, "unhandled reason={reason}"),
+        }
+    }
+}
+
+impl fmt::Display for TraceEvent {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "rip={:#x} {}", self.rip, self.kind)
+    }
+}
+
+impl fmt::Display for Trace {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for (index, event) in self.events.iter().enumerate() {
+            writeln!(f, "{index:>6} {event}")?;
+        }
+        Ok(())
+    }
+}

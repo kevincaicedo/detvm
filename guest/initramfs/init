@@ -1,0 +1,27 @@
+#!/bin/busybox sh
+# PID 1 of the guest. It shows that the kernel can run a program, keep time and take
+# interrupts, then stops the machine.
+#
+# The lines that start with DETVM-GUEST are what the checks look for.
+
+/bin/busybox mkdir -p /proc /sys /dev
+/bin/busybox mount -t proc proc /proc
+/bin/busybox mount -t sysfs sys /sys
+/bin/busybox mount -t devtmpfs dev /dev
+exec </dev/console >/dev/console 2>&1
+/bin/busybox --install -s /bin
+export PATH=/bin
+
+echo "DETVM-GUEST: init is running"
+uname -a
+echo "DETVM-GUEST: date $(date -u '+%Y-%m-%d')"
+echo "DETVM-GUEST: sleeping one second"
+sleep 1
+echo "DETVM-GUEST: awake"
+echo "DETVM-GUEST: interrupts"
+cat /proc/interrupts
+echo "DETVM-GUEST: done"
+
+# The board has no power switch, so the kernel halts the CPU with interrupts off. The monitor
+# sees a halt that nothing can end, and that is the end of the run.
+poweroff -f

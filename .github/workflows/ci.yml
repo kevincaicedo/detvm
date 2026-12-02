@@ -1,0 +1,44 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -D warnings
+
+jobs:
+  check:
+    name: format and lints
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets --locked
+
+  test-anywhere:
+    name: tests without KVM (macOS)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo test --workspace --locked
+      # The Linux-only code is not built on a Mac. Lint it for its real target here too.
+      - run: cargo clippy --workspace --all-targets --locked --target x86_64-unknown-linux-musl
+
+  test-kvm:
+    name: guests under KVM (Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      # GitHub's Linux runners have /dev/kvm, but the runner's user may not open it by default.
+      - name: Let the runner's user open /dev/kvm
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+            | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      # The guest kernel is built in a container. The same sources give the same bytes.
+      - run: guest/kernel/build.sh
+      - run: scripts/test-kvm.sh

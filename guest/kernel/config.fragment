@@ -1,0 +1,62 @@
+# The guest kernel: Linux's smallest configuration (tinyconfig) plus these lines.
+# Reasons are in the design, section 11. guest/kernel/build.sh fails if a line does not
+# make it into the final configuration.
+
+# One CPU, in 64-bit mode, at a fixed address.
+CONFIG_64BIT=y
+# CONFIG_SMP is not set
+# CONFIG_RANDOMIZE_BASE is not set
+# CONFIG_RELOCATABLE is not set
+
+# The kernel must not know it runs in a virtual machine: no paravirtual clock, no host hints.
+# CONFIG_HYPERVISOR_GUEST is not set
+
+# A timer interrupt may switch threads almost anywhere, at a steady 250 ticks a second.
+CONFIG_PREEMPT=y
+CONFIG_HZ_250=y
+CONFIG_HZ_PERIODIC=y
+# CONFIG_HIGH_RES_TIMERS is not set
+
+# The console is the first serial port.
+CONFIG_PRINTK=y
+CONFIG_PRINTK_TIME=y
+CONFIG_EARLY_PRINTK=y
+CONFIG_TTY=y
+CONFIG_SERIAL_8250=y
+CONFIG_SERIAL_8250_CONSOLE=y
+CONFIG_SERIAL_8250_NR_UARTS=1
+CONFIG_SERIAL_8250_RUNTIME_UARTS=1
+
+# Turning on TTY brings these along by default. The board has no screen, keyboard or mouse,
+# and each of these drivers would spend the boot probing for hardware that is not there.
+# CONFIG_VT is not set
+# CONFIG_INPUT is not set
+# CONFIG_SERIO is not set
+# CONFIG_UNIX98_PTYS is not set
+# CONFIG_LEGACY_PTYS is not set
+
+# The initramfs is a plain cpio archive, so no decompressor is needed.
+# CONFIG_RD_GZIP is not set
+# CONFIG_RD_BZIP2 is not set
+# CONFIG_RD_LZMA is not set
+# CONFIG_RD_XZ is not set
+# CONFIG_RD_LZO is not set
+# CONFIG_RD_LZ4 is not set
+# CONFIG_RD_ZSTD is not set
+
+# Enough to run a shell script from an initramfs.
+CONFIG_BLK_DEV_INITRD=y
+CONFIG_BINFMT_ELF=y
+CONFIG_BINFMT_SCRIPT=y
+CONFIG_PROC_FS=y
+CONFIG_SYSFS=y
+CONFIG_DEVTMPFS=y
+CONFIG_SHMEM=y
+CONFIG_TMPFS=y
+CONFIG_MULTIUSER=y
+CONFIG_FUTEX=y
+CONFIG_POSIX_TIMERS=y
+
+# Readable crash reports.
+CONFIG_BUG=y
+CONFIG_KALLSYMS=y

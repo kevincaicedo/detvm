@@ -1,0 +1,30 @@
+[workspace]
+resolver = "3"
+members = ["crates/*", "bins/*"]
+
+[workspace.package]
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.95"
+license = "Apache-2.0"
+publish = false
+
+[workspace.dependencies]
+# detvm's own crates. detvm-core must never depend on detvm-kvm: the core is the part that
+# builds and is tested on any machine.
+detvm-core = { path = "crates/detvm-core" }
+detvm-boot = { path = "crates/detvm-boot" }
+detvm-devices = { path = "crates/detvm-devices" }
+detvm-kvm = { path = "crates/detvm-kvm" }
+
+# System calls for the KVM crate. detvm talks to KVM by hand, so this is the only third-party
+# crate.
+libc = "0.2"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+missing_docs = "warn"
+
+[workspace.lints.clippy]
+all = { level = "deny", priority = -1 }
+undocumented_unsafe_blocks = "deny"

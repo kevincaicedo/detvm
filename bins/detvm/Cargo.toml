@@ -1,0 +1,16 @@
+[package]
+name = "detvm"
+description = "A deterministic virtual machine monitor"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+detvm-core.workspace = true
+detvm-devices.workspace = true
+detvm-kvm.workspace = true
+
+[lints]
+workspace = true

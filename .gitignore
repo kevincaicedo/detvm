@@ -1,0 +1,6 @@
+/target
+.DS_Store
+# Downloads, and what the test rig builds from them.
+/.cache
+# The guest kernel and initramfs that guest/*/build.sh produce.
+/guest/out
