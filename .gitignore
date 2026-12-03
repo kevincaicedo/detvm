@@ -4,3 +4,5 @@
 /.cache
 # The guest kernel and initramfs that guest/*/build.sh produce.
 /guest/out
+# The rig kernel and the patched KVM modules that host/*/build.sh produce.
+/host/out

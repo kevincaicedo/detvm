@@ -41,4 +41,32 @@ jobs:
           sudo udevadm trigger --name-match=kvm
       # The guest kernel is built in a container. The same sources give the same bytes.
       - run: guest/kernel/build.sh
+      # The runner's KVM is stock, without the detvm patch. The script finds that out, lets
+      # the guests read the host's counter, and leaves out the checks of time. Those run in
+      # the job below.
       - run: scripts/test-kvm.sh
+
+  rig:
+    name: the patched KVM, in the QEMU rig
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install the emulator
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends qemu-system-x86
+      # Both kernels are built in a container, and take a while. They change only when
+      # their recipe or the patch does.
+      - name: Keep the two kernels between runs
+        uses: actions/cache@v4
+        with:
+          path: |
+            guest/out/vmlinux
+            host/out/rig-bzImage
+          key: kernels-${{ hashFiles('guest/kernel/**', 'host/rig-kernel/**', 'host/patches/kvm-rdtsc-exit-6.18.patch') }}
+      - run: test -f guest/out/vmlinux || guest/kernel/build.sh
+      - run: test -f host/out/rig-bzImage || host/rig-kernel/build.sh
+      # A whole PC emulated in software, with the patched kernel in it: the one place where
+      # this job can check that two boots of Linux are the same. Slow, and worth it.
+      - run: scripts/qemu-rig/run.sh
+        env:
+          RIG_TIMEOUT: 7200

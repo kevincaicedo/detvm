@@ -211,6 +211,18 @@ pub enum Exit<'a> {
         /// Where the answer goes.
         reply: MsrReply<'a>,
     },
+    /// The guest reads its time-stamp counter with `rdtsc` or `rdtscp`. The handler writes
+    /// the counter's value to `value`, and the CPU hands it to the guest when it runs again.
+    ///
+    /// Only a host that can stop these instructions gives this exit. On any other the guest
+    /// reads the host's counter, and the monitor never hears of it.
+    Tsc {
+        /// Whether the instruction was `rdtscp`, which also reads the CPU's number. The host
+        /// supplies that part.
+        rdtscp: bool,
+        /// Where the answer goes.
+        value: &'a mut u64,
+    },
     /// The guest executed `hlt`: it has nothing to do until an interrupt arrives.
     Hlt,
     /// The guest faulted three times in a row. A real machine would reset.

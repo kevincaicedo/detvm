@@ -5,10 +5,11 @@
 
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 
+use detvm_core::clock::NS_PER_EXIT;
 use detvm_core::devices::COM1;
 use detvm_core::guest::{FlatImage, HELLO, HELLO_TEXT, LOAD_ADDR, MMIO, MMIO_ADDR, MMIO_BYTE, TSC};
 use detvm_core::{Difference, ExitKind, RunRecord, Stop, TraceEvent, first_difference};
-use detvm_kvm::{FLAT_RAM_LEN, run_flat};
+use detvm_kvm::{Counter, FLAT_RAM_LEN, run_flat};
 
 /// Far more exits than any M0 guest causes.
 const BUDGET: u64 = 10_000;
@@ -75,14 +76,37 @@ fn twin_runs_of_hello_are_identical() {
     }
 }
 
-/// The planted leak. If this test fails because every run agreed, the twin-run check has
-/// stopped seeing differences, and a green result from it means nothing.
+/// Milestone M0's planted leak, closed by M3. The guest reads its time-stamp counter and
+/// prints it. On a host whose KVM has the detvm patch the counter is the monitor's clock, and
+/// every run prints the same bytes. On a host with stock KVM the counter is the host's: the
+/// leak is still there, and this test shows that the twin check still sees it.
 #[test]
-fn the_time_stamp_counter_makes_twin_runs_differ() {
+fn the_time_stamp_counter_is_the_monitors_clock() {
     let first = run(TSC);
     assert_eq!(first.stop, Stop::Halted);
     assert_eq!(first.console.len(), 4);
 
+    if Counter::best_here().expect("KVM answers") == Counter::Virtual {
+        // The read is the guest's first exit, so the clock stands at one step.
+        let expected = u32::try_from(NS_PER_EXIT).expect("a small number").to_le_bytes();
+        assert_eq!(first.console, expected);
+        for _ in 0..8 {
+            let again = run(TSC);
+            assert_eq!(first_difference(&first, &again), None);
+            assert_eq!(first.fingerprint(), again.fingerprint());
+        }
+        // The read reached the monitor, which is why it could be answered.
+        assert_eq!(
+            first.trace.events()[0].kind,
+            ExitKind::Tsc { rdtscp: false, value: NS_PER_EXIT }
+        );
+        return;
+    }
+
+    eprintln!(
+        "note: this host's KVM has no detvm patch. The guest reads the host's counter, and \
+         the check that every run prints the same bytes is left out."
+    );
     // Two runs print the same four bytes about once in four billion tries. Eight more runs
     // keep even that from failing the test.
     let difference = (0..8)

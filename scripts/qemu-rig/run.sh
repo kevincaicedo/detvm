@@ -2,20 +2,33 @@
 # Runs detvm against real KVM on a machine that has none, such as a Mac.
 #
 # QEMU emulates a whole x86-64 computer in software, including AMD's virtualization
-# instructions (SVM). A stock Linux kernel boots inside it, loads its KVM modules, and
-# detvm's static Linux binaries run there against a real /dev/kvm:
+# instructions (SVM). A Linux kernel boots inside it, with KVM, and detvm's static Linux
+# binaries run there against a real /dev/kvm:
 #
 #     this machine > QEMU (emulated x86-64) > Linux + KVM > detvm > the guest
 #
-# What this proves: detvm drives the KVM interface correctly, on AMD's side of KVM.
+# The test machine's kernel is Linux with the detvm patch, which lets detvm supply the
+# guest's time-stamp counter. So the rig is also where the patch is tried before it goes
+# anywhere near a real machine. RIG_KERNEL=stock boots Alpine Linux's kernel instead, with
+# stock KVM, to see what detvm does on a host without the patch. RIG_KERNEL=host boots the
+# kernel of the machine this script runs on, with the patched KVM modules that
+# host/modules/build.sh made for it: the very files that host/modules/load.sh would load,
+# tried here first, where a mistake costs nothing.
+#
+# What this proves: detvm drives the KVM interface correctly, on AMD's side of KVM, and the
+# patch does what it says there.
 # What it cannot prove: anything about Intel VT-x, hardware counters, timing or speed. For
 # those, run scripts/test-kvm.sh on the Linux reference box.
 #
-# Needs: qemu-system-x86_64, curl, perl, and the Rust toolchain of this repository. The test
-# machine's kernel and busybox come from Alpine Linux and are cached in .cache.
+# Needs: qemu-system-x86_64, curl, perl, and the Rust toolchain of this repository. busybox,
+# and the stock kernel, come from Alpine Linux and are cached in .cache.
 #
-# The guest kernel must have been built once (guest/kernel/build.sh, which needs Docker).
+# The guest kernel and the rig's kernel must have been built once (guest/kernel/build.sh and
+# host/rig-kernel/build.sh, which need Docker).
 #
+#   RIG_KERNEL=stock       boot Alpine's kernel, whose KVM has no detvm patch
+#   RIG_KERNEL=host        boot this machine's own kernel (Ubuntu) with the patched modules
+#                          from host/out/modules-<release>/
 #   RIG_FLAT_ONLY=1        run only the checks that need no kernel
 #   RIG_SCRIPT=<file>      run this shell script in the test machine, in place of the checks.
 #                          It finds detvm at /rig/detvm and the guest in /rig/guest.
@@ -23,15 +36,16 @@
 #                          rig.only=tests or rig.only=cli
 #   RIG_CPU=<model>        the CPU that QEMU emulates (default max). EPYC,+svm is an AMD Zen,
 #                          which a Linux guest treats differently from the default
-#   RIG_TIMEOUT=<seconds>  give up after this long (default 900)
+#   RIG_TIMEOUT=<seconds>  give up after this long (default 2400)
 set -euo pipefail
 
 here="$(cd "$(dirname "$0")" && pwd)"
 repo="$(cd "$here/../.." && pwd)"
 cache="${DETVM_CACHE:-$repo/.cache}/rig"
 target="x86_64-unknown-linux-musl"
-timeout_seconds="${RIG_TIMEOUT:-900}"
+timeout_seconds="${RIG_TIMEOUT:-2400}"
 flat_only="${RIG_FLAT_ONLY:-0}"
+rig_kernel="${RIG_KERNEL:-patched}"
 cmdline="${RIG_CMDLINE:-}"
 cpu="${RIG_CPU:-max}"
 
@@ -45,12 +59,59 @@ if [ "$flat_only" != 1 ] && [ ! -f "$repo/guest/out/vmlinux" ]; then
 fi
 
 mkdir -p "$cache"
-kernel_apk="$(sh "$repo/scripts/alpine-package.sh" linux-virt)"
 busybox_apk="$(sh "$repo/scripts/alpine-package.sh" busybox-static)"
 
-# Unpack the kernel and the modules KVM needs. An .apk is a gzip-compressed tar file.
-kernel_dir="$cache/$(basename "$kernel_apk" .apk)"
-if [ ! -f "$kernel_dir/vmlinuz" ]; then
+case "$rig_kernel" in
+    patched)
+        # Linux with the detvm patch and KVM built in: one file, and no modules to load.
+        kernel_image="$repo/host/out/rig-bzImage"
+        kernel_dir=""
+        if [ ! -f "$kernel_image" ]; then
+            echo "qemu-rig: host/out/rig-bzImage is missing. Build it once with" >&2
+            echo "          host/rig-kernel/build.sh (needs Docker), or set RIG_KERNEL=stock" >&2
+            echo "          to boot a kernel whose KVM has no detvm patch." >&2
+            exit 2
+        fi
+        ;;
+    stock)
+        kernel_apk="$(sh "$repo/scripts/alpine-package.sh" linux-virt)"
+        kernel_dir="$cache/$(basename "$kernel_apk" .apk)"
+        kernel_image="$kernel_dir/vmlinuz"
+        ;;
+    host)
+        # This machine's kernel, from its package: the installed image in /boot is for root
+        # only. And the modules that KVM is made of here, in the order they load, with the
+        # patched ones in place of the kernel's own.
+        release="$(uname -r)"
+        patched_modules="$repo/host/out/modules-$release"
+        host_cache="${DETVM_CACHE:-$repo/.cache}/host/$release"
+        kernel_dir=""
+        kernel_image="$host_cache/vmlinuz"
+        for tool in apt-get dpkg-deb zstd modprobe; do
+            command -v "$tool" >/dev/null \
+                || { echo "qemu-rig: RIG_KERNEL=host needs $tool (it knows Ubuntu only)" >&2; exit 2; }
+        done
+        if [ ! -f "$patched_modules/kvm.ko" ]; then
+            echo "qemu-rig: $patched_modules/kvm.ko is missing. Build the modules first:" >&2
+            echo "          host/modules/build.sh" >&2
+            exit 2
+        fi
+        if [ ! -f "$kernel_image" ]; then
+            mkdir -p "$host_cache/image"
+            (cd "$host_cache/image" && apt-get download "linux-image-$release" >&2)
+            dpkg-deb --fsys-tarfile "$host_cache/image"/linux-image-*.deb \
+                | tar -xO "./boot/vmlinuz-$release" > "$kernel_image.part"
+            mv "$kernel_image.part" "$kernel_image"
+        fi
+        ;;
+    *)
+        echo "qemu-rig: RIG_KERNEL is patched, stock or host, not $rig_kernel" >&2
+        exit 2
+        ;;
+esac
+
+# Unpack the stock kernel and the modules KVM needs. An .apk is a gzip-compressed tar file.
+if [ -n "$kernel_dir" ] && [ ! -f "$kernel_dir/vmlinuz" ]; then
     rm -rf "$kernel_dir.part"
     mkdir -p "$kernel_dir.part/unpacked"
     # The modules sit in a directory named after the kernel version. The names are looked up
@@ -87,7 +148,25 @@ rm -rf "$root"
 mkdir -p "$root/bin" "$root/lib/modules" "$root/rig/tests"
 cp "$here/init" "$root/init"
 tar -xzOf "$busybox_apk" bin/busybox.static 2>/dev/null > "$root/bin/busybox"
-cp "$kernel_dir"/*.ko "$root/lib/modules/"
+if [ -n "$kernel_dir" ]; then
+    cp "$kernel_dir"/*.ko "$root/lib/modules/"
+fi
+if [ "$rig_kernel" = host ]; then
+    # The emulated CPU is AMD's, so the modules are the ones kvm_amd needs. modprobe lists
+    # them in loading order. `order` tells the test machine's init what to load.
+    modprobe --show-depends -S "$release" kvm_amd | sed -n 's/^insmod \([^ ]*\).*/\1/p' \
+        | while read -r module; do
+            name="$(basename "$module" .zst)"
+            if [ -f "$patched_modules/$name" ]; then
+                cp "$patched_modules/$name" "$root/lib/modules/$name"
+            else
+                zstd -dcq "$module" > "$root/lib/modules/$name"
+            fi
+            echo "$name" >> "$root/lib/modules/order"
+        done
+    grep -q -x 'kvm-amd.ko' "$root/lib/modules/order" \
+        || { echo "qemu-rig: could not work out which modules kvm_amd needs" >&2; exit 2; }
+fi
 cp "target/$target/release/detvm" "$root/rig/detvm"
 cp "$repo/scripts/cli-checks.sh" "$root/rig/cli-checks.sh"
 while read -r name path; do
@@ -109,14 +188,14 @@ rm -rf "$root"
 # Boot it. The default CPU, `max`, is every feature the emulator has, SVM included. The serial
 # port is the console, and comes out on this terminal. perl's alarm stands in for `timeout`, which a Mac
 # does not have.
-echo "qemu-rig: booting the test machine (cpu: $cpu)" >&2
+echo "qemu-rig: booting the test machine (cpu: $cpu, kernel: $rig_kernel)" >&2
 log="$cache/last-run.log"
 set +e
 perl -e 'alarm shift; exec @ARGV' "$timeout_seconds" \
     qemu-system-x86_64 \
         -machine q35 -accel tcg -cpu "$cpu" -smp 1 -m 2048 \
         -nodefaults -display none -monitor none -serial stdio -no-reboot \
-        -kernel "$kernel_dir/vmlinuz" \
+        -kernel "$kernel_image" \
         -initrd "$cache/initramfs.gz" \
         -append "console=ttyS0 panic=-1 loglevel=4 $cmdline" \
     </dev/null | tee "$log"

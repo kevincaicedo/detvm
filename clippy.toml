@@ -1,0 +1,10 @@
+# Nothing that can reach a guest may read the host's clock: time in the guest comes from the
+# monitor's virtual clock and from nothing else (milestone M3). These two calls are the ways
+# the standard library reads a clock, so they are refused everywhere. The few places that
+# need one say so with an `allow` and a reason: the planted leak (detvm-kvm's
+# leaky_clock.rs), and measurements of how long a run took, which are printed for people and
+# decide nothing.
+disallowed-methods = [
+    { path = "std::time::Instant::now", reason = "the host's clock must not reach a guest: use the run loop's Clock" },
+    { path = "std::time::SystemTime::now", reason = "the host's clock must not reach a guest: use the run loop's Clock" },
+]

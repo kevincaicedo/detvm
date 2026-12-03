@@ -12,17 +12,34 @@ export PATH=/bin
 echo "RIG: kernel $(uname -r) on $(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2-)"
 
 failed=0
-insmod /lib/modules/irqbypass.ko || failed=1
-insmod /lib/modules/kvm.ko || failed=1
 if grep -q -w svm /proc/cpuinfo; then
     echo "RIG: the CPU offers AMD virtualization (svm)"
-    insmod /lib/modules/kvm-amd.ko || failed=1
+    vendor=amd
 elif grep -q -w vmx /proc/cpuinfo; then
     echo "RIG: the CPU offers Intel virtualization (vmx)"
-    insmod /lib/modules/kvm-intel.ko || failed=1
+    vendor=intel
 else
     echo "RIG: the CPU offers no virtualization"
+    vendor=""
     failed=1
+fi
+if [ -c /dev/kvm ]; then
+    # The rig's own kernel: Linux with the detvm patch, and KVM inside it.
+    echo "RIG: KVM is part of this kernel"
+elif [ -f /lib/modules/order ]; then
+    # The kernel of a real machine, with the patched KVM modules built for it. The list
+    # says which modules, and in which order.
+    while read -r module; do
+        echo "RIG: loading $module"
+        insmod "/lib/modules/$module" || failed=1
+    done < /lib/modules/order
+    # What the kernel said about modules it did not expect.
+    dmesg | grep -i -E 'taint|module verification|kvm' | tail -5
+elif [ -n "$vendor" ]; then
+    # A stock kernel: KVM comes as modules.
+    insmod /lib/modules/irqbypass.ko || failed=1
+    insmod /lib/modules/kvm.ko || failed=1
+    insmod "/lib/modules/kvm-$vendor.ko" || failed=1
 fi
 if [ ! -c /dev/kvm ]; then
     echo "RIG: /dev/kvm did not appear"

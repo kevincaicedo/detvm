@@ -100,6 +100,11 @@ pub const KVM_CAP_XSAVE2: u32 = 208;
 /// The VM's virtual performance counters can be switched off.
 pub const KVM_CAP_PMU_CAPABILITY: u32 = 212;
 
+/// **Not in mainline Linux: the detvm patch** (`host/patches`). The guest's `rdtsc` and
+/// `rdtscp` instructions can be handed to us as an exit, and we supply the value. The number
+/// is far from the ones mainline hands out, so that no later capability can take it.
+pub const KVM_CAP_X86_RDTSC_EXIT: u32 = 0x6476_0001;
+
 /// For [`KVM_CAP_PMU_CAPABILITY`]: no performance counters for this VM.
 pub const KVM_PMU_CAP_DISABLE: u64 = 1 << 0;
 
@@ -134,6 +139,8 @@ pub const KVM_EXIT_INTR: u32 = 10;
 pub const KVM_EXIT_INTERNAL_ERROR: u32 = 17;
 pub const KVM_EXIT_X86_RDMSR: u32 = 29;
 pub const KVM_EXIT_X86_WRMSR: u32 = 30;
+/// The guest executed `rdtsc` or `rdtscp`. Only with [`KVM_CAP_X86_RDTSC_EXIT`] switched on.
+pub const KVM_EXIT_X86_RDTSC: u32 = 0x6476_0001;
 
 pub const KVM_EXIT_IO_IN: u8 = 0;
 pub const KVM_EXIT_IO_OUT: u8 = 1;
@@ -430,6 +437,7 @@ pub union kvm_run_exit {
     pub fail_entry: kvm_run_fail_entry,
     pub internal: kvm_run_internal,
     pub msr: kvm_run_msr,
+    pub rdtsc: kvm_run_rdtsc,
     pub padding: [u8; 256],
 }
 
@@ -488,6 +496,20 @@ pub struct kvm_run_msr {
     pub reason: u32,
     pub index: u32,
     pub data: u64,
+}
+
+/// `KVM_EXIT_X86_RDTSC`: the guest reads its time-stamp counter, and we say what it shows.
+///
+/// We put the counter's value in `tsc`. For `rdtscp` the kernel has put the CPU's number, as
+/// the guest set it, in `aux`, and we leave it there.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct kvm_run_rdtsc {
+    pub tsc: u64,
+    pub aux: u32,
+    /// 1 for `rdtscp`, 0 for `rdtsc`.
+    pub rdtscp: u8,
+    pub pad: [u8; 3],
 }
 
 // ---- Checks against the kernel's values -----------------------------------------------------
@@ -568,6 +590,9 @@ const _: () = {
     assert!(offset_of!(kvm_run_msr, reason) == 8);
     assert!(offset_of!(kvm_run_msr, index) == 12);
     assert!(offset_of!(kvm_run_msr, data) == 16);
+    assert!(size_of::<kvm_run_rdtsc>() == 16);
+    assert!(offset_of!(kvm_run_rdtsc, aux) == 8);
+    assert!(offset_of!(kvm_run_rdtsc, rdtscp) == 12);
 
     assert!(KVM_CHECK_EXTENSION == 0xAE03);
     assert!(KVM_ENABLE_CAP == 0x4068_AEA3);

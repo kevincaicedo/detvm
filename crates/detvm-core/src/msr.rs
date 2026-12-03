@@ -101,6 +101,8 @@ pub const IN_KERNEL: &[KernelMsr] = &[
 pub enum OnRead {
     /// Always this value.
     Value(u64),
+    /// The monitor's clock, as the time-stamp counter shows it.
+    Clock,
     /// A general-protection fault.
     Fault,
 }
@@ -145,9 +147,21 @@ pub const MISC_ENABLE: u64 = (1 << 0) | (1 << 11) | (1 << 12);
 /// register like this on a machine where virtualization is off.
 pub const FEATURE_CONTROL: u64 = 1 << 0;
 
+/// The number of the time-stamp counter's register.
+pub const TIME_STAMP_COUNTER: u32 = 0x10;
+
 /// The registers the monitor answers, lowest number first. Any register that is neither here
 /// nor in [`IN_KERNEL`] faults.
 pub const RULES: &[Rule] = &[
+    Rule {
+        index: TIME_STAMP_COUNTER,
+        name: "IA32_TIME_STAMP_COUNTER",
+        read: OnRead::Clock,
+        write: OnWrite::Fault,
+        why: "the counter that the RDTSC instruction reads; read as a register it must show \
+              the same clock, and the host would answer with its own; a guest has no business \
+              setting the time, so a write faults",
+    },
     Rule {
         index: 0x17,
         name: "IA32_PLATFORM_ID",
@@ -188,11 +202,13 @@ pub fn rule(index: u32) -> Option<&'static Rule> {
     RULES.iter().find(|rule| rule.index == index)
 }
 
-/// What the guest reads from register `index`: its fixed value, or `None` for a fault.
+/// What the guest reads from register `index`: its value, or `None` for a fault. `tsc` is
+/// what the time-stamp counter shows at this moment, for the one register that is a clock.
 #[must_use]
-pub fn read(index: u32) -> Option<u64> {
+pub fn read(index: u32, tsc: u64) -> Option<u64> {
     match rule(index)?.read {
         OnRead::Value(value) => Some(value),
+        OnRead::Clock => Some(tsc),
         OnRead::Fault => None,
     }
 }
@@ -224,22 +240,33 @@ mod tests {
 
     #[test]
     fn a_register_with_no_rule_faults_both_ways() {
-        // The time-stamp counter, the temperature, the two speed counters.
-        for index in [0x10, 0x19c, 0xe7, 0xe8] {
-            assert_eq!(read(index), None);
+        // The temperature, the two speed counters, the counter's adjustment.
+        for index in [0x19c, 0xe7, 0xe8, 0x3b] {
+            assert_eq!(read(index, 77), None);
             assert!(!write(index));
+        }
+    }
+
+    #[test]
+    fn the_time_stamp_counter_reads_the_clock_and_cannot_be_set() {
+        assert_eq!(read(TIME_STAMP_COUNTER, 0), Some(0));
+        assert_eq!(read(TIME_STAMP_COUNTER, 123_456), Some(123_456));
+        assert!(!write(TIME_STAMP_COUNTER));
+        // It is the only register whose answer moves.
+        for rule in RULES.iter().filter(|rule| rule.index != TIME_STAMP_COUNTER) {
+            assert_eq!(read(rule.index, 1), read(rule.index, 2), "{}", rule.name);
         }
     }
 
     #[test]
     fn the_microcode_version_reads_fixed_and_swallows_the_write_before_it() {
         assert!(write(0x8b));
-        assert_eq!(read(0x8b), Some(0x133 << 32));
+        assert_eq!(read(0x8b, 0), Some(0x133 << 32));
     }
 
     #[test]
     fn a_locked_register_reads_and_refuses_writes() {
-        assert_eq!(read(0x3a), Some(1));
+        assert_eq!(read(0x3a, 0), Some(1));
         assert!(!write(0x3a));
     }
 }

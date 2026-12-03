@@ -10,11 +10,14 @@
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 
 use detvm_boot::cpuid::{self, CpuidEntry, Leak};
+use detvm_core::clock::NS_PER_EXIT;
 use detvm_core::guest::{
     self, CPUID, FlatImage, MSR, MSR_RDPMC_FAULTS, MSR_READS, MSR_WRITES, Mode, RAND, RAND_FAULTS,
 };
 use detvm_core::{Difference, ExitKind, Recording, RunRecord, Stop, first_difference, msr};
-use detvm_kvm::{HostReport, Kvm, Pmu, cores_for_guests, flat_machine, on_cpu, record_flat};
+use detvm_kvm::{
+    Counter, HostReport, Kvm, Pmu, Setup, cores_for_guests, flat_machine, on_cpu, record_flat,
+};
 
 /// Far more exits than any of these guests causes.
 const BUDGET: u64 = 100_000;
@@ -32,7 +35,8 @@ fn run_image(
 ) -> (RunRecord, HostReport, Vec<CpuidEntry>) {
     on_cpu(cpu, || {
         let offered = Kvm::open()?.supported_cpuid()?;
-        let mut machine = flat_machine(&image, mode, leak)?;
+        let setup = Setup { leak, counter: Counter::best_here()? };
+        let mut machine = flat_machine(&image, mode, setup)?;
         let how = Recording { max_exits: BUDGET, burst: BURST, trace: true, checkpoints: true };
         let record = record_flat(&mut machine, how)?;
         Ok((record, machine.host, offered))
@@ -65,7 +69,7 @@ fn the_guest_reads_the_table_the_monitor_chose() {
     assert_eq!(record.stop, Stop::Halted);
 
     // What the monitor handed to KVM: the fixed table, less what this host cannot run.
-    let (table, shortfalls) = cpuid::for_guest(&offered, None);
+    let (table, shortfalls) = cpuid::for_guest(&offered, None, host.counter == Counter::Virtual);
     assert_eq!(shortfalls, host.shortfalls);
 
     // The guest executed CPUID for every leaf. It must have read that table, by the rules
@@ -154,10 +158,27 @@ fn every_register_gives_its_fixed_answer_or_a_fault() {
 
     let owned = |index: u32| msr::IN_KERNEL.iter().any(|register| register.index == index);
 
+    // One register's answer moves: the time-stamp counter reads the clock. This guest takes
+    // no interrupt, so the trace holds its exits and nothing else, and the clock at an exit
+    // is one step for every exit so far.
+    let clock_at_read_of = |index: u32| {
+        let exit = record
+            .trace
+            .events()
+            .iter()
+            .position(|event| matches!(event.kind, ExitKind::MsrRead { index: read, .. } if read == index))
+            .expect("the read reached the monitor");
+        (exit as u64 + 1) * NS_PER_EXIT
+    };
+    let read = |index: u32| {
+        let tsc = if index == msr::TIME_STAMP_COUNTER { clock_at_read_of(index) } else { 0 };
+        msr::read(index, tsc)
+    };
+
     // What the guest should have printed, register by register.
     let mut expected = String::new();
     for &index in MSR_READS {
-        let value = if owned(index) { Some(after_reset(index)) } else { msr::read(index) };
+        let value = if owned(index) { Some(after_reset(index)) } else { read(index) };
         expected.push_str(&guest::msr_read_line(index, value));
     }
     for &index in MSR_WRITES {
@@ -178,7 +199,7 @@ fn every_register_gives_its_fixed_answer_or_a_fault() {
     let mut wanted: Vec<ExitKind> = MSR_READS
         .iter()
         .filter(|index| !owned(**index))
-        .map(|&index| ExitKind::MsrRead { index, value: msr::read(index) })
+        .map(|&index| ExitKind::MsrRead { index, value: read(index) })
         .collect();
     wanted.extend(MSR_WRITES.iter().map(|&index| ExitKind::MsrWrite {
         index,
@@ -189,8 +210,11 @@ fn every_register_gives_its_fixed_answer_or_a_fault() {
 
     // The test names which is which.
     for &index in MSR_READS {
-        let outcome = match (owned(index), msr::read(index)) {
+        let outcome = match (owned(index), read(index)) {
             (true, _) => "the guest's own".to_owned(),
+            (false, Some(_)) if index == msr::TIME_STAMP_COUNTER => {
+                "reads the monitor's clock".to_owned()
+            }
             (false, Some(value)) => format!("fixed at {value:#x}"),
             (false, None) => "faults".to_owned(),
         };
@@ -331,7 +355,7 @@ fn ready_after_a_register_read(code: &[u8], fault: bool) -> bool {
 
     let code = code.to_vec();
     on_cpu(cores()[0], move || {
-        let mut machine = flat_machine(&code, Mode::Real, None)?;
+        let mut machine = flat_machine(&code, Mode::Real, Setup::best_here()?)?;
         match machine.vcpu.run()? {
             Exit::MsrRead { mut reply, .. } if fault => reply.fault(),
             Exit::MsrRead { mut reply, .. } => reply.value(0),
@@ -365,9 +389,10 @@ fn a_cpu_with_a_fault_to_deliver_is_not_ready_for_an_interrupt() {
         code
     };
 
-    // The time-stamp counter's register has no rule. Answered with a fault: not ready.
-    assert!(!ready_after_a_register_read(&read(0x10), true));
+    // A register the monitor answers, here a counter of real CPU cycles, which has no rule.
+    // Answered with a fault: not ready.
+    assert!(!ready_after_a_register_read(&read(0xe7), true));
     // The same exit, answered with a value: ready. So it is the fault that makes the
     // difference, and not the kind of exit.
-    assert!(ready_after_a_register_read(&read(0x10), false));
+    assert!(ready_after_a_register_read(&read(0xe7), false));
 }

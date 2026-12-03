@@ -3,6 +3,7 @@
 //! Two runs of a deterministic machine give the same trace. When they do not, the first line
 //! that differs is where determinism broke.
 
+use std::collections::BTreeMap;
 use std::fmt;
 
 /// What happened at one exit. This is [`Exit`](crate::Exit) with the data copied out, so it
@@ -61,6 +62,13 @@ pub enum ExitKind {
         /// Whether the write was accepted. A refused write faults.
         accepted: bool,
     },
+    /// The guest read its time-stamp counter, and the monitor answered.
+    Tsc {
+        /// Whether the instruction was `rdtscp`.
+        rdtscp: bool,
+        /// What the guest read.
+        value: u64,
+    },
     /// The guest executed `hlt`.
     Hlt,
     /// The guest became able to take an interrupt, and the monitor had asked to be told.
@@ -101,6 +109,8 @@ impl ExitKind {
             Self::MmioRead { .. } => "mmio-read",
             Self::MsrRead { .. } => "rdmsr",
             Self::MsrWrite { .. } => "wrmsr",
+            Self::Tsc { rdtscp: false, .. } => "rdtsc",
+            Self::Tsc { rdtscp: true, .. } => "rdtscp",
             Self::Hlt => "hlt",
             Self::InterruptWindow => "interrupt-window",
             Self::Injected { .. } => "inject",
@@ -133,6 +143,9 @@ pub struct TraceEvent {
 pub struct Trace {
     events: Vec<TraceEvent>,
     off: bool,
+    /// How many events of each kind there were, by [`ExitKind::name`]. Kept even when the
+    /// trace is off: counting costs nothing, and the counts say what a run was made of.
+    counts: BTreeMap<&'static str, u64>,
 }
 
 impl Trace {
@@ -146,7 +159,7 @@ impl Trace {
     /// pointer at every exit, which costs a system call each time.
     #[must_use]
     pub fn off() -> Self {
-        Self { events: Vec::new(), off: true }
+        Self { events: Vec::new(), off: true, counts: BTreeMap::new() }
     }
 
     /// Whether events are being kept.
@@ -155,11 +168,25 @@ impl Trace {
         !self.off
     }
 
-    /// Adds one event at the end, unless the trace is off.
+    /// Adds one event at the end, unless the trace is off. It is counted either way.
     pub fn push(&mut self, event: TraceEvent) {
+        self.count(&event.kind);
         if !self.off {
             self.events.push(event);
         }
+    }
+
+    /// Counts an event without keeping it. For a trace that is off, where building the whole
+    /// event would cost a read of the CPU's registers.
+    pub fn count(&mut self, kind: &ExitKind) {
+        *self.counts.entry(kind.name()).or_default() += 1;
+    }
+
+    /// How many events of each kind the run had, by name, in alphabetical order. Injected
+    /// interrupts are in here as `inject`, although they are not exits.
+    #[must_use]
+    pub fn counts(&self) -> &BTreeMap<&'static str, u64> {
+        &self.counts
     }
 
     /// The exits, in order.
@@ -215,6 +242,7 @@ impl fmt::Display for ExitKind {
             Self::MsrWrite { index, value, accepted: false } => {
                 write!(f, "wrmsr index={index:#x} value={value:#x} fault")
             }
+            Self::Tsc { value, .. } => write!(f, "{} value={value}", self.name()),
             Self::Hlt => f.write_str("hlt"),
             Self::InterruptWindow => f.write_str("interrupt-window"),
             Self::Injected { vector } => write!(f, "inject vector={vector:#x}"),

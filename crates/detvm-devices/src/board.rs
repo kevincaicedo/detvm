@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use detvm_core::{Board, PortIo, StateBytes, StatePart, msr};
+use detvm_core::{Board, EventId, EventQueue, PortIo, StateBytes, StatePart, msr};
 
 use crate::pic::Pic;
 use crate::pit::Pit;
@@ -45,6 +45,10 @@ pub struct PcBoard {
     /// The date.
     pub rtc: Rtc,
     now_ns: u64,
+    /// Everything the board has coming at a known time. Today that is the timer's next tick.
+    events: EventQueue<BoardEvent>,
+    /// The tick that is waiting in the queue, when the timer has one coming.
+    tick: Option<EventId>,
     reset: bool,
     unanswered: BTreeSet<u16>,
     unanswered_addresses: BTreeSet<u64>,
@@ -63,11 +67,32 @@ pub struct MsrAccess {
     pub ok: bool,
 }
 
+/// Something the board has scheduled for a moment of virtual time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BoardEvent {
+    /// Counter 0 of the timer chip expires and asks for interrupt line 0.
+    TimerTick,
+}
+
 impl PcBoard {
     /// A board in its power-on state.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Makes the queue agree with the timer chip: one tick waiting, at the moment counter 0
+    /// expires next, or none when it never will. Called whenever that moment can have
+    /// changed: the guest wrote to the chip, or a tick was delivered.
+    fn schedule_tick(&mut self) {
+        let wanted = self.pit.next_deadline_ns();
+        if self.tick.map(EventId::at_ns) == wanted {
+            return;
+        }
+        if let Some(waiting) = self.tick.take() {
+            self.events.cancel(waiting);
+        }
+        self.tick = wanted.map(|at_ns| self.events.schedule(at_ns, BoardEvent::TimerTick));
     }
 
     /// Every kind of access to a model-specific register that the guest made and the monitor
@@ -142,7 +167,10 @@ impl PcBoard {
     fn write_byte(&mut self, port: u16, value: u8) {
         match port {
             0x20 | 0x21 | 0xa0 | 0xa1 => self.pic.write(port, value),
-            0x40..=0x43 => self.pit.write(port, value, self.now_ns),
+            0x40..=0x43 => {
+                self.pit.write(port, value, self.now_ns);
+                self.schedule_tick();
+            }
             0x61 => self.pit.write_port_61(value, self.now_ns),
             KEYBOARD_COMMAND if value == PULSE_RESET => self.reset = true,
             KEYBOARD_COMMAND | KEYBOARD_DATA | DELAY_PORT => {}
@@ -179,8 +207,18 @@ impl PortIo for PcBoard {
 impl Board for PcBoard {
     fn advance(&mut self, now_ns: u64) {
         self.now_ns = now_ns;
-        if self.pit.advance(now_ns) {
-            self.pic.pulse(TIMER_IRQ);
+        while let Some((_, event)) = self.events.pop_due(now_ns) {
+            match event {
+                BoardEvent::TimerTick => {
+                    self.tick = None;
+                    // The chip counts every expiration up to now. Several since the last
+                    // look are one request: the line can hold only one.
+                    if self.pit.advance(now_ns) {
+                        self.pic.pulse(TIMER_IRQ);
+                    }
+                    self.schedule_tick();
+                }
+            }
         }
     }
 
@@ -190,7 +228,10 @@ impl Board for PcBoard {
         // an earlier tick never said it was done. Only the guest can change either, and a
         // halted guest runs no code. Without this rule such a guest would be waited on for
         // ever, in silence. With it the run ends, and says how.
-        if self.pic.can_deliver(TIMER_IRQ) { self.pit.next_deadline_ns() } else { None }
+        //
+        // The queue holds nothing but that tick today. When it holds more, each kind of
+        // event will have to say whether it can wake the guest.
+        if self.pic.can_deliver(TIMER_IRQ) { self.events.next_ns() } else { None }
     }
 
     fn interrupt_pending(&self) -> bool {
@@ -217,8 +258,8 @@ impl Board for PcBoard {
         self.touch_empty_address(addr)
     }
 
-    fn msr_read(&mut self, index: u32) -> Option<u64> {
-        let value = msr::read(index);
+    fn msr_read(&mut self, index: u32, tsc: u64) -> Option<u64> {
+        let value = msr::read(index, tsc);
         *self
             .msr_accesses
             .entry(MsrAccess { index, write: false, ok: value.is_some() })
@@ -238,8 +279,9 @@ impl Board for PcBoard {
 
     fn state(&self) -> Vec<StatePart> {
         vec![
-            // What time the board thinks it is. Until M3 this is the host's clock.
+            // What time the board thinks it is: the virtual clock, as of the last exit.
             StateBytes::new().name("the time in nanoseconds").u64(self.now_ns).part("board clock"),
+            self.events.state(|BoardEvent::TimerTick| ("timer tick", 0)).part("event queue"),
             self.pit.state().part("timer chip"),
             self.pic.state().part("interrupt controller"),
             self.serial.state().part("serial port"),
@@ -443,17 +485,19 @@ mod tests {
         // The microcode version, read the way a kernel reads it, twice.
         for _ in 0..2 {
             assert!(board.msr_write(0x8b, 0));
-            assert_eq!(board.msr_read(0x8b), Some(msr::MICROCODE_REVISION));
+            assert_eq!(board.msr_read(0x8b, 0), Some(msr::MICROCODE_REVISION));
         }
-        // A register with no rule.
-        assert_eq!(board.msr_read(0x10), None);
+        // A register with no rule, and the time-stamp counter, which reads the clock.
+        assert_eq!(board.msr_read(0xe7, 0), None);
+        assert_eq!(board.msr_read(msr::TIME_STAMP_COUNTER, 42), Some(42));
 
         assert_eq!(
             board.msr_accesses(),
             [
-                (MsrAccess { index: 0x10, write: false, ok: false }, 1),
+                (MsrAccess { index: 0x10, write: false, ok: true }, 1),
                 (MsrAccess { index: 0x8b, write: false, ok: true }, 2),
                 (MsrAccess { index: 0x8b, write: true, ok: true }, 2),
+                (MsrAccess { index: 0xe7, write: false, ok: false }, 1),
             ]
         );
     }
@@ -464,7 +508,14 @@ mod tests {
         let names: Vec<&str> = fresh.state().iter().map(|part| part.name).collect();
         assert_eq!(
             names,
-            ["board clock", "timer chip", "interrupt controller", "serial port", "date clock"]
+            [
+                "board clock",
+                "event queue",
+                "timer chip",
+                "interrupt controller",
+                "serial port",
+                "date clock"
+            ]
         );
 
         let differing = |board: &PcBoard| -> Vec<&'static str> {
@@ -480,7 +531,7 @@ mod tests {
         // Notes for people are not state: a port nothing answers, a register with no rule.
         let mut board = PcBoard::new();
         inb(&mut board, 0x1234);
-        assert_eq!(board.msr_read(0x10), None);
+        assert_eq!(board.msr_read(0xe7, 0), None);
         assert_eq!(differing(&board), Vec::<&str>::new());
 
         // One byte on the console.
@@ -501,8 +552,9 @@ mod tests {
         assert_eq!(differing(&board), ["interrupt controller", "date clock"]);
 
         // The tick programmed at two different moments, looked at at the same moment: the
-        // timer differs, and nothing else does. This is the difference two boots show until
-        // the board's time is virtual.
+        // timer differs, and with it the moment its next tick is queued for. Nothing else
+        // does. This is the difference two boots showed while the board's time was the
+        // host's.
         let mut later = PcBoard::new();
         later.advance(1_000);
         for (port, value) in [(0x43, 0x34), (0x40, 0xa5), (0x40, 0x12)] {
@@ -520,6 +572,61 @@ mod tests {
             .filter(|(a, b)| a.bytes != b.bytes)
             .map(|(a, _)| a.name)
             .collect();
-        assert_eq!(parts, ["timer chip"]);
+        assert_eq!(parts, ["event queue", "timer chip"]);
+    }
+
+    #[test]
+    fn the_queue_holds_one_tick_at_the_moment_the_timer_expires() {
+        let mut board = PcBoard::new();
+        assert!(board.events.is_empty());
+
+        // Programming the timer queues its first tick.
+        let mut board_with_timer = booted();
+        assert_eq!(board_with_timer.events.len(), 1);
+        let first = board_with_timer.next_deadline_ns().expect("the timer runs");
+        assert_eq!(board_with_timer.events.next_ns(), Some(first));
+
+        // Reading the timer, and writing to other devices, leaves the queue alone.
+        let before = board_with_timer.events.clone();
+        out(&mut board_with_timer, 0x43, 0x00);
+        inb(&mut board_with_timer, 0x40);
+        inb(&mut board_with_timer, 0x40);
+        out(&mut board_with_timer, 0x3f8, b'x');
+        assert_eq!(board_with_timer.events, before);
+
+        // Delivering the tick queues the next one, a period later.
+        board_with_timer.advance(first);
+        assert!(board_with_timer.interrupt_pending());
+        assert_eq!(board_with_timer.events.len(), 1);
+        let second = board_with_timer.events.next_ns().expect("periodic");
+        assert_eq!(second - first, first);
+
+        // Programming the timer again replaces the waiting tick: there is never more than one.
+        board_with_timer.advance(first + 1_000);
+        for (port, value) in [(0x43, 0x34), (0x40, 0x00), (0x40, 0x80)] {
+            out(&mut board_with_timer, port, value);
+        }
+        assert_eq!(board_with_timer.events.len(), 1);
+        assert!(board_with_timer.events.next_ns().expect("periodic") > second);
+
+        // A board whose timer was never programmed has nothing coming.
+        board.advance(1_000_000_000);
+        assert!(board.events.is_empty());
+        assert_eq!(board.next_deadline_ns(), None);
+    }
+
+    #[test]
+    fn ticks_missed_while_the_guest_ran_without_an_exit_are_one_request() {
+        let mut board = booted();
+        let period = board.next_deadline_ns().expect("the timer runs");
+        // Ten periods pass in one step: the line holds one request, and the next tick is
+        // queued for the first moment after now.
+        board.advance(10 * period + 5);
+        assert_eq!(board.acknowledge_interrupt(), Some(0x30));
+        assert!(!board.interrupt_pending());
+        out(&mut board, 0x20, 0x60);
+        let next = board.next_deadline_ns().expect("periodic");
+        assert!(next > 10 * period + 5 && next <= 11 * period + 5);
+        assert_eq!(board.events.len(), 1);
     }
 }

@@ -1,0 +1,297 @@
+SPDX-License-Identifier: GPL-2.0
+
+KVM: x86: let user space supply the time-stamp counter (the detvm patch)
+
+Adds KVM_CAP_X86_RDTSC_EXIT. With it, a guest's RDTSC and RDTSCP instructions exit to
+user space as KVM_EXIT_X86_RDTSC, and user space supplies the value. Intel (VMX) and
+AMD (SVM). The text added to Documentation/virt/kvm/api.rst describes the interface.
+
+Against Linux 6.18.66. Apply in the top directory of the kernel source with: patch -p1
+
+diff --color -urN a/arch/x86/include/asm/kvm_host.h b/arch/x86/include/asm/kvm_host.h
+--- a/arch/x86/include/asm/kvm_host.h
++++ b/arch/x86/include/asm/kvm_host.h
+@@ -1511,6 +1511,9 @@
+ 
+ 	/* Deflect RDMSR and WRMSR to user space when they trigger a #GP */
+ 	u32 user_space_msr_mask;
++
++	/* Hand RDTSC and RDTSCP to user space: KVM_CAP_X86_RDTSC_EXIT. */
++	bool rdtsc_exit;
+ 	struct kvm_x86_msr_filter __rcu *msr_filter;
+ 
+ 	u32 hypercall_exit_enabled;
+@@ -2260,6 +2263,7 @@
+ unsigned long kvm_get_rflags(struct kvm_vcpu *vcpu);
+ void kvm_set_rflags(struct kvm_vcpu *vcpu, unsigned long rflags);
+ int kvm_emulate_rdpmc(struct kvm_vcpu *vcpu);
++int kvm_rdtsc_exit_to_user(struct kvm_vcpu *vcpu, bool rdtscp);
+ 
+ void kvm_queue_exception(struct kvm_vcpu *vcpu, unsigned nr);
+ void kvm_queue_exception_e(struct kvm_vcpu *vcpu, unsigned nr, u32 error_code);
+diff --color -urN a/arch/x86/kvm/svm/svm.c b/arch/x86/kvm/svm/svm.c
+--- a/arch/x86/kvm/svm/svm.c
++++ b/arch/x86/kvm/svm/svm.c
+@@ -975,12 +975,19 @@
+ 	}
+ 
+ 	if (kvm_cpu_cap_has(X86_FEATURE_RDTSCP)) {
+-		if (guest_cpu_cap_has(vcpu, X86_FEATURE_RDTSCP))
++		if (guest_cpu_cap_has(vcpu, X86_FEATURE_RDTSCP) &&
++		    !vcpu->kvm->arch.rdtsc_exit)
+ 			svm_clr_intercept(svm, INTERCEPT_RDTSCP);
+ 		else
+ 			svm_set_intercept(svm, INTERCEPT_RDTSCP);
+ 	}
+ 
++	/* KVM_CAP_X86_RDTSC_EXIT: user space supplies the time-stamp counter. */
++	if (vcpu->kvm->arch.rdtsc_exit)
++		svm_set_intercept(svm, INTERCEPT_RDTSC);
++	else
++		svm_clr_intercept(svm, INTERCEPT_RDTSC);
++
+ 	/*
+ 	 * No need to toggle VIRTUAL_VMLOAD_VMSAVE_ENABLE_MASK here, it is
+ 	 * always set if vls is enabled. If the intercepts are set, the bit is
+@@ -3190,6 +3197,21 @@
+ 	return kvm_emulate_hypercall(vcpu);
+ }
+ 
++static int rdtsc_interception(struct kvm_vcpu *vcpu)
++{
++	return kvm_rdtsc_exit_to_user(vcpu, false);
++}
++
++/* RDTSCP is also intercepted to give a guest without it the fault it must get. */
++static int rdtscp_interception(struct kvm_vcpu *vcpu)
++{
++	if (!vcpu->kvm->arch.rdtsc_exit ||
++	    !guest_cpu_cap_has(vcpu, X86_FEATURE_RDTSCP))
++		return kvm_handle_invalid_op(vcpu);
++
++	return kvm_rdtsc_exit_to_user(vcpu, true);
++}
++
+ static int (*const svm_exit_handlers[])(struct kvm_vcpu *vcpu) = {
+ 	[SVM_EXIT_READ_CR0]			= cr_interception,
+ 	[SVM_EXIT_READ_CR3]			= cr_interception,
+@@ -3228,6 +3250,7 @@
+ 	[SVM_EXIT_SMI]				= smi_interception,
+ 	[SVM_EXIT_VINTR]			= interrupt_window_interception,
+ 	[SVM_EXIT_RDPMC]			= kvm_emulate_rdpmc,
++	[SVM_EXIT_RDTSC]			= rdtsc_interception,
+ 	[SVM_EXIT_CPUID]			= kvm_emulate_cpuid,
+ 	[SVM_EXIT_IRET]                         = iret_interception,
+ 	[SVM_EXIT_INVD]                         = kvm_emulate_invd,
+@@ -3246,7 +3269,7 @@
+ 	[SVM_EXIT_STGI]				= stgi_interception,
+ 	[SVM_EXIT_CLGI]				= clgi_interception,
+ 	[SVM_EXIT_SKINIT]			= skinit_interception,
+-	[SVM_EXIT_RDTSCP]			= kvm_handle_invalid_op,
++	[SVM_EXIT_RDTSCP]			= rdtscp_interception,
+ 	[SVM_EXIT_WBINVD]                       = kvm_emulate_wbinvd,
+ 	[SVM_EXIT_MONITOR]			= kvm_emulate_monitor,
+ 	[SVM_EXIT_MWAIT]			= kvm_emulate_mwait,
+diff --color -urN a/arch/x86/kvm/vmx/vmx.c b/arch/x86/kvm/vmx/vmx.c
+--- a/arch/x86/kvm/vmx/vmx.c
++++ b/arch/x86/kvm/vmx/vmx.c
+@@ -4463,6 +4463,14 @@
+ 			  CPU_BASED_MONITOR_TRAP_FLAG |
+ 			  CPU_BASED_PAUSE_EXITING);
+ 
++	/*
++	 * KVM_CAP_X86_RDTSC_EXIT: RDTSC, and RDTSCP when the guest has it, exit, and user
++	 * space supplies the value. Every CPU with VMX can do this.
++	 */
++	if (vmx->vcpu.kvm->arch.rdtsc_exit &&
++	    !WARN_ON_ONCE(!(vmcs_config.cpu_based_exec_ctrl & CPU_BASED_RDTSC_EXITING)))
++		exec_control |= CPU_BASED_RDTSC_EXITING;
++
+ 	/* INTR_WINDOW_EXITING and NMI_WINDOW_EXITING are toggled dynamically */
+ 	exec_control &= ~(CPU_BASED_INTR_WINDOW_EXITING |
+ 			  CPU_BASED_NMI_WINDOW_EXITING);
+@@ -6085,6 +6093,20 @@
+ }
+ 
+ /*
++ * These two exits happen only with KVM_CAP_X86_RDTSC_EXIT, which sets "RDTSC exiting". A
++ * guest without RDTSCP in its CPUID never gets here for RDTSCP: the CPU raises #UD first.
++ */
++static int handle_rdtsc(struct kvm_vcpu *vcpu)
++{
++	return kvm_rdtsc_exit_to_user(vcpu, false);
++}
++
++static int handle_rdtscp(struct kvm_vcpu *vcpu)
++{
++	return kvm_rdtsc_exit_to_user(vcpu, true);
++}
++
++/*
+  * The exit handlers return 1 if the exit was handled fully and guest execution
+  * may resume.  Otherwise they set the kvm_run parameter to indicate what needs
+  * to be done to userspace and return 0.
+@@ -6105,6 +6127,8 @@
+ 	[EXIT_REASON_INVD]		      = kvm_emulate_invd,
+ 	[EXIT_REASON_INVLPG]		      = handle_invlpg,
+ 	[EXIT_REASON_RDPMC]                   = kvm_emulate_rdpmc,
++	[EXIT_REASON_RDTSC]                   = handle_rdtsc,
++	[EXIT_REASON_RDTSCP]                  = handle_rdtscp,
+ 	[EXIT_REASON_VMCALL]                  = kvm_emulate_hypercall,
+ 	[EXIT_REASON_VMCLEAR]		      = handle_vmx_instruction,
+ 	[EXIT_REASON_VMLAUNCH]		      = handle_vmx_instruction,
+diff --color -urN a/arch/x86/kvm/x86.c b/arch/x86/kvm/x86.c
+--- a/arch/x86/kvm/x86.c
++++ b/arch/x86/kvm/x86.c
+@@ -1267,6 +1267,46 @@
+ }
+ EXPORT_SYMBOL_FOR_KVM_INTERNAL(kvm_emulate_rdpmc);
+ 
++static int complete_userspace_rdtsc(struct kvm_vcpu *vcpu)
++{
++	struct kvm_run *run = vcpu->run;
++
++	/* User space moved the guest somewhere else: there is nothing to finish. */
++	if (unlikely(!kvm_is_linear_rip(vcpu, vcpu->arch.cui_linear_rip)))
++		return 1;
++
++	kvm_rax_write(vcpu, (u32)run->rdtsc.tsc);
++	kvm_rdx_write(vcpu, run->rdtsc.tsc >> 32);
++	if (run->rdtsc.rdtscp)
++		kvm_rcx_write(vcpu, run->rdtsc.aux);
++	return kvm_skip_emulated_instruction(vcpu);
++}
++
++/*
++ * The guest executed RDTSC or RDTSCP, and the VM has KVM_CAP_X86_RDTSC_EXIT. The CPU has
++ * already checked that the guest may execute the instruction (CR4.TSD and the privilege
++ * level come before the intercept), so what is left is the value. User space supplies it.
++ */
++int kvm_rdtsc_exit_to_user(struct kvm_vcpu *vcpu, bool rdtscp)
++{
++	struct kvm_run *run = vcpu->run;
++	u64 aux = 0;
++
++	if (rdtscp && kvm_msr_read(vcpu, MSR_TSC_AUX, &aux))
++		aux = 0;
++
++	run->exit_reason = KVM_EXIT_X86_RDTSC;
++	run->rdtsc.tsc = 0;
++	run->rdtsc.aux = (u32)aux;
++	run->rdtsc.rdtscp = rdtscp;
++	memset(run->rdtsc.pad, 0, sizeof(run->rdtsc.pad));
++
++	vcpu->arch.cui_linear_rip = kvm_get_linear_rip(vcpu);
++	vcpu->arch.complete_userspace_io = complete_userspace_rdtsc;
++	return 0;
++}
++EXPORT_SYMBOL_FOR_KVM_INTERNAL(kvm_rdtsc_exit_to_user);
++
+ /*
+  * Some IA32_ARCH_CAPABILITIES bits have dependencies on MSRs that KVM
+  * does not yet virtualize. These include:
+@@ -4531,6 +4571,7 @@
+ 	case KVM_CAP_LAST_CPU:
+ 	case KVM_CAP_X86_USER_SPACE_MSR:
+ 	case KVM_CAP_X86_MSR_FILTER:
++	case KVM_CAP_X86_RDTSC_EXIT:
+ 	case KVM_CAP_ENFORCE_PV_FEATURE_CPUID:
+ #ifdef CONFIG_X86_SGX_KVM
+ 	case KVM_CAP_SGX_ATTRIBUTE:
+@@ -6475,6 +6516,18 @@
+ 		kvm->arch.user_space_msr_mask = cap->args[0];
+ 		r = 0;
+ 		break;
++	case KVM_CAP_X86_RDTSC_EXIT:
++		r = -EINVAL;
++		if (cap->args[0] > 1)
++			break;
++		/* The intercepts are set when a vCPU is created. */
++		mutex_lock(&kvm->lock);
++		if (!kvm->created_vcpus) {
++			kvm->arch.rdtsc_exit = cap->args[0];
++			r = 0;
++		}
++		mutex_unlock(&kvm->lock);
++		break;
+ 	case KVM_CAP_X86_BUS_LOCK_EXIT:
+ 		r = -EINVAL;
+ 		if (cap->args[0] & ~KVM_BUS_LOCK_DETECTION_VALID_MODE)
+diff --color -urN a/Documentation/virt/kvm/api.rst b/Documentation/virt/kvm/api.rst
+--- a/Documentation/virt/kvm/api.rst
++++ b/Documentation/virt/kvm/api.rst
+@@ -9267,6 +9267,36 @@
+ depending on which executed at the time of an exit. Userspace must
+ take care to differentiate between these cases.
+ 
++8.90 KVM_CAP_X86_RDTSC_EXIT
++---------------------------
++
++:Architectures: x86
++:Target: VM
++:Parameters: args[0] is 1 to turn the exits on, 0 to turn them off
++:Returns: 0 on success, -EINVAL if args[0] is another value or if the VM has a vCPU
++
++Not in mainline Linux: this is the detvm patch.
++
++With this capability a guest's RDTSC and RDTSCP instructions exit to user space with
++exit reason KVM_EXIT_X86_RDTSC::
++
++		/* KVM_EXIT_X86_RDTSC */
++		struct {
++			__u64 tsc; /* user -> kernel: what the guest reads in EDX:EAX */
++			__u32 aux; /* kernel <-> user: what RDTSCP puts in ECX */
++			__u8 rdtscp; /* kernel -> user: 1 for RDTSCP, 0 for RDTSC */
++			__u8 pad[3];
++		} rdtsc;
++
++User space writes the value of the counter to ``tsc``. For RDTSCP, KVM has put the
++guest's IA32_TSC_AUX in ``aux``, and user space may leave it. The next KVM_RUN completes
++the instruction with these values. A guest without RDTSCP in its CPUID gets #UD for
++RDTSCP, as without the capability.
++
++A guest can also read the counter as a register, MSR_IA32_TSC, and KVM answers that
++read itself. User space that wants to supply every reading of the counter has to deny
++the register with KVM_X86_SET_MSR_FILTER and answer the KVM_EXIT_X86_RDMSR exits.
++
+ 9. Known KVM API problems
+ =========================
+ 
+diff --color -urN a/include/uapi/linux/kvm.h b/include/uapi/linux/kvm.h
+--- a/include/uapi/linux/kvm.h
++++ b/include/uapi/linux/kvm.h
+@@ -184,6 +184,11 @@
+ #define KVM_EXIT_LOONGARCH_IOCSR  38
+ #define KVM_EXIT_MEMORY_FAULT     39
+ #define KVM_EXIT_TDX              40
++/*
++ * Not in mainline Linux: the detvm patch. The number is far from the ones mainline hands out,
++ * so that no later exit reason can take it.
++ */
++#define KVM_EXIT_X86_RDTSC        0x64760001
+ 
+ /* For KVM_EXIT_INTERNAL_ERROR */
+ /* Emulate instruction failed. */
+@@ -425,6 +430,13 @@
+ 			__u32 index; /* kernel -> user */
+ 			__u64 data; /* kernel <-> user */
+ 		} msr;
++		/* KVM_EXIT_X86_RDTSC */
++		struct {
++			__u64 tsc; /* user -> kernel: what the guest reads in EDX:EAX */
++			__u32 aux; /* kernel <-> user: what RDTSCP puts in ECX */
++			__u8 rdtscp; /* kernel -> user: 1 for RDTSCP, 0 for RDTSC */
++			__u8 pad[3];
++		} rdtsc;
+ 		/* KVM_EXIT_XEN */
+ 		struct kvm_xen_exit xen;
+ 		/* KVM_EXIT_RISCV_SBI */
+@@ -968,6 +980,8 @@
+ #define KVM_CAP_RISCV_MP_STATE_RESET 242
+ #define KVM_CAP_ARM_CACHEABLE_PFNMAP_SUPPORTED 243
+ #define KVM_CAP_GUEST_MEMFD_FLAGS 244
++/* Not in mainline Linux: the detvm patch. See KVM_EXIT_X86_RDTSC. */
++#define KVM_CAP_X86_RDTSC_EXIT 0x64760001
+ 
+ struct kvm_irq_routing_irqchip {
+ 	__u32 irqchip;

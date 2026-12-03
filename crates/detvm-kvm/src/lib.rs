@@ -20,21 +20,24 @@
 
 pub mod sys;
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-mod host_clock;
+mod leaky_clock;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod linux;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod machines;
-
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-pub use host_clock::HostClock;
+mod stall;
+
+pub use leaky_clock::LeakyClock;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub use linux::{
     Error, GuestRam, Kvm, KvmVcpu, Pmu, Vm, cores_for_guests, is_small_core, pin_to_cpu,
 };
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub use machines::{
-    CHECKPOINT_EVERY, FLAT_RAM_LEN, FLAT64_RAM_LEN, HostReport, LinuxBoot, Machine, flat_machine,
-    linux_machine, on_cpu, record_flat, run_flat, run_flat64, with_memory,
+    CHECKPOINT_EVERY, Counter, FLAT_RAM_LEN, FLAT64_RAM_LEN, HostReport, LinuxBoot, Machine, Setup,
+    flat_machine, linux_machine, on_cpu, record_flat, record_flat_on, run_flat, run_flat64,
+    with_memory,
 };
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub use stall::StallGuard;

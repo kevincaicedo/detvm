@@ -53,6 +53,13 @@ pub struct ScriptedVcpu {
     msr_answers: Vec<Option<u64>>,
     /// Whether the last exit was a register access whose answer has not been noted yet.
     msr_answer_due: bool,
+    /// Plays the part of the field a real CPU shares with the monitor for the time-stamp
+    /// counter's value.
+    tsc_value: u64,
+    /// What the monitor answered to each read of the time-stamp counter, in order.
+    tsc_answers: Vec<u64>,
+    /// Whether the last exit was such a read, and its answer has not been noted yet.
+    tsc_answer_due: bool,
     interrupts_on: bool,
     /// An injected interrupt the guest has not taken yet. It takes it when it next runs.
     holding_interrupt: bool,
@@ -75,6 +82,9 @@ impl ScriptedVcpu {
             msr_fault: 0,
             msr_answers: Vec::new(),
             msr_answer_due: false,
+            tsc_value: 0,
+            tsc_answers: Vec::new(),
+            tsc_answer_due: false,
             interrupts_on: false,
             holding_interrupt: false,
             injected: Vec::new(),
@@ -142,6 +152,23 @@ impl ScriptedVcpu {
             self.msr_answers.push((self.msr_fault == 0).then_some(self.msr_value));
         }
     }
+
+    /// What the monitor answered to each read of the time-stamp counter, in order.
+    ///
+    /// The answer to the last read is included once the CPU has been asked to run again, or
+    /// to show its state.
+    #[must_use]
+    pub fn tsc_answers(&mut self) -> &[u64] {
+        self.note_tsc_answer();
+        &self.tsc_answers
+    }
+
+    fn note_tsc_answer(&mut self) {
+        if self.tsc_answer_due {
+            self.tsc_answer_due = false;
+            self.tsc_answers.push(self.tsc_value);
+        }
+    }
 }
 
 impl Vcpu for ScriptedVcpu {
@@ -149,6 +176,7 @@ impl Vcpu for ScriptedVcpu {
 
     fn run(&mut self) -> Result<Exit<'_>, ScriptEnded> {
         self.note_msr_answer();
+        self.note_tsc_answer();
         let event = loop {
             match self.steps.pop_front().ok_or(ScriptEnded)? {
                 Step::Interrupted => return Ok(Exit::Interrupted),
@@ -185,6 +213,10 @@ impl Vcpu for ScriptedVcpu {
                 (self.msr_value, self.msr_fault, self.msr_answer_due) = (0, 0, true);
                 let reply = MsrReply::new(&mut self.msr_value, &mut self.msr_fault);
                 Exit::MsrWrite { index, value, reply }
+            }
+            ExitKind::Tsc { rdtscp, .. } => {
+                (self.tsc_value, self.tsc_answer_due) = (0, true);
+                Exit::Tsc { rdtscp, value: &mut self.tsc_value }
             }
             ExitKind::Hlt => Exit::Hlt,
             ExitKind::InterruptWindow => Exit::InterruptWindow,

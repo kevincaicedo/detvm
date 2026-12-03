@@ -6,6 +6,9 @@ use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::ptr::{self, NonNull};
 use std::slice;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 use detvm_boot::cpuid::CpuidEntry;
 use detvm_boot::linux::BootError;
@@ -13,6 +16,7 @@ use detvm_boot::long_mode::{LongMode, Segment};
 use detvm_boot::{GuestMemory, OutOfRange};
 use detvm_core::{Exit, MsrReply, Regs, StateBytes, StatePart, Vcpu, msr};
 
+use crate::stall::{Progress, StallGuard};
 use crate::sys;
 
 /// The bit of the APIC base register that switches the local interrupt controller on.
@@ -78,8 +82,19 @@ pub enum Error {
     BadRunPage(&'static str),
     /// This kernel's KVM lacks something detvm cannot do without.
     Missing(&'static str),
+    /// This kernel's KVM cannot hand the guest's time-stamp counter to detvm: it is the stock
+    /// KVM, without the patch in `host/patches`.
+    NoCounterExit,
     /// The kernel to boot could not be loaded into guest memory.
     Boot(BootError),
+    /// The guest ran for a long time without causing one exit, and its guard stopped it.
+    /// See [`KvmVcpu::guard_against_stall`].
+    Stalled {
+        /// How long the guard waited, in seconds of real time.
+        seconds: u64,
+        /// Where the guest was when it was stopped.
+        rip: u64,
+    },
 }
 
 impl fmt::Display for Error {
@@ -100,7 +115,19 @@ impl fmt::Display for Error {
             }
             Self::BadRunPage(what) => write!(f, "the shared run page is not as expected: {what}"),
             Self::Missing(what) => write!(f, "this kernel's KVM cannot {what}"),
+            Self::NoCounterExit => f.write_str(
+                "this host's KVM cannot hand the guest's time-stamp counter to detvm: the \
+                 patch is missing. A guest would read the host's counter, and no run could \
+                 be repeated. Load the patched KVM modules (host/README.md)",
+            ),
             Self::Boot(error) => write!(f, "{error}"),
+            Self::Stalled { seconds, rip } => write!(
+                f,
+                "the guest ran for {seconds} s of real time without one exit, and was stopped \
+                 at rip={rip:#x}. The guest's clock moves when the guest exits or halts, so a \
+                 guest that spins while it waits for an interrupt waits for ever. \
+                 --stall-seconds sets how long detvm watches, and 0 means for ever"
+            ),
         }
     }
 }
@@ -168,6 +195,17 @@ impl Kvm {
             return Err(Error::ApiVersion(version));
         }
         Ok(kvm)
+    }
+
+    /// Whether this host's KVM can hand the guest's time-stamp counter to the monitor: the
+    /// `rdtsc` and `rdtscp` instructions exit, and the monitor supplies the value. Stock KVM
+    /// cannot. The patch in `host/patches` adds it.
+    ///
+    /// # Errors
+    ///
+    /// Fails when KVM refuses the question.
+    pub fn has_counter_exit(&self) -> Result<bool, Error> {
+        Ok(check_extension(&self.fd, sys::KVM_CAP_X86_RDTSC_EXIT)? > 0)
     }
 
     /// The `CPUID` answers this host can give a guest: the real CPU's, minus what KVM cannot
@@ -443,6 +481,24 @@ impl Vm {
         ioctl_with(&self.fd, call, sys::KVM_ENABLE_CAP, &mut request)
     }
 
+    /// Takes the guest's time-stamp counter away from the host: from here on `rdtsc` and
+    /// `rdtscp` in the guest exit as [`Exit::Tsc`], and the run loop answers them from its
+    /// clock. Call this before the CPU is created.
+    ///
+    /// The counter can also be read as a register. That way is closed by
+    /// [`Vm::deny_msrs_except`], which every detvm machine calls.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NoCounterExit`] on a host whose KVM lacks the patch. Otherwise fails when KVM
+    /// refuses the call.
+    pub fn take_over_counter(&self) -> Result<(), Error> {
+        if check_extension(&self.fd, sys::KVM_CAP_X86_RDTSC_EXIT)? <= 0 {
+            return Err(Error::NoCounterExit);
+        }
+        self.enable_cap("KVM_ENABLE_CAP(X86_RDTSC_EXIT)", sys::KVM_CAP_X86_RDTSC_EXIT, 1)
+    }
+
     /// Makes sure the guest gets no performance counters.
     ///
     /// A counter counts real events on the real CPU: cache misses, branches, cycles. What it
@@ -549,7 +605,7 @@ impl Vm {
         let run = NonNull::new(run.cast::<sys::kvm_run>())
             .ok_or(Error::BadRunPage("mmap returned a null address for the run page"))?;
 
-        Ok(KvmVcpu { fd, run, vm: self })
+        Ok(KvmVcpu { fd, run, vm: self, progress: Arc::default() })
     }
 }
 
@@ -564,6 +620,8 @@ pub struct KvmVcpu {
     /// The page shared with the kernel, `vm.run_len` bytes long.
     run: NonNull<sys::kvm_run>,
     vm: Vm,
+    /// What this CPU tells a guard against a guest that never exits.
+    progress: Arc<Progress>,
 }
 
 impl KvmVcpu {
@@ -571,6 +629,30 @@ impl KvmVcpu {
     #[must_use]
     pub fn vm(&self) -> &Vm {
         &self.vm
+    }
+
+    /// Starts a guard that ends the run when the guest executes for `limit` of real time
+    /// without one exit. The CPU's next [`Vcpu::run`] then fails with [`Error::Stalled`].
+    /// Call it on the thread that runs the CPU, and keep what it returns for as long as the
+    /// guard should watch.
+    ///
+    /// The guard never changes what a guest sees. It exists because, until a guest can be
+    /// stopped at a chosen instruction (milestone M5), a guest that spins without exits
+    /// cannot be given the interrupt it may be waiting for.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the host refuses the signal handler or the thread.
+    pub fn guard_against_stall(&self, limit: Duration) -> Result<StallGuard, Error> {
+        StallGuard::start(Arc::clone(&self.progress), limit)
+    }
+
+    /// The error for a guest its guard gave up on.
+    fn stalled(&self) -> Error {
+        Error::Stalled {
+            seconds: self.progress.limit_seconds.load(Ordering::Relaxed),
+            rip: self.regs().map_or(0, |regs| regs.rip),
+        }
     }
 
     /// Reads the special registers.
@@ -779,12 +861,23 @@ impl Vcpu for KvmVcpu {
     type Error = Error;
 
     fn run(&mut self) -> Result<Exit<'_>, Error> {
+        // A guard gave up on this guest. It stays stopped.
+        if self.progress.stalled.load(Ordering::Relaxed) {
+            return Err(self.stalled());
+        }
+        self.progress.in_guest.store(true, Ordering::Relaxed);
         // SAFETY: KVM_RUN takes no argument. The kernel writes its answer into the run page,
         // which we mapped for exactly that.
         let ret = unsafe { libc::ioctl(self.fd.as_raw_fd(), sys::KVM_RUN as libc::Ioctl, 0) };
+        // Read before anything else can change it.
+        let source = io::Error::last_os_error();
+        self.progress.in_guest.store(false, Ordering::Relaxed);
+        self.progress.runs.fetch_add(1, Ordering::Relaxed);
         if ret < 0 {
-            let source = io::Error::last_os_error();
             if source.raw_os_error() == Some(libc::EINTR) {
+                if self.progress.stalled.load(Ordering::Relaxed) {
+                    return Err(self.stalled());
+                }
                 return Ok(Exit::Interrupted);
             }
             return Err(Error::Os { call: "KVM_RUN", source });
@@ -841,6 +934,13 @@ impl Vcpu for KvmVcpu {
                 } else {
                     Exit::MsrWrite { index, value, reply }
                 }
+            }
+            sys::KVM_EXIT_X86_RDTSC => {
+                // SAFETY: as above, with `rdtsc` the member the kernel filled in. `&mut self`
+                // makes this the only reference into the page.
+                let read = unsafe { &mut (*run).exit.rdtsc };
+                // The kernel reads `tsc` back when the CPU runs again.
+                Exit::Tsc { rdtscp: read.rdtscp != 0, value: &mut read.tsc }
             }
             sys::KVM_EXIT_HLT => Exit::Hlt,
             sys::KVM_EXIT_IRQ_WINDOW_OPEN => Exit::InterruptWindow,

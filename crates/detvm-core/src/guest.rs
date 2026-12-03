@@ -79,7 +79,7 @@ pub const HELLO: FlatImage = FlatImage {
 /// red proves nothing. Milestone M3 makes this guest print the same bytes on every run.
 pub const TSC: FlatImage = FlatImage {
     name: "tsc",
-    about: "prints the low 4 bytes of the time-stamp counter; differs between runs until M3",
+    about: "prints the low 4 bytes of the time-stamp counter, which is the monitor's clock",
     mode: Mode::Real,
     #[rustfmt::skip]
     code: &[

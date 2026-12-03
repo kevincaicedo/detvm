@@ -1,0 +1,35 @@
+# What the rig's kernel has beyond the stock configuration for a PC (x86_64_defconfig).
+
+# KVM, for both makers of CPUs, inside the kernel: the rig loads no modules.
+CONFIG_VIRTUALIZATION=y
+CONFIG_KVM=y
+CONFIG_KVM_INTEL=y
+CONFIG_KVM_AMD=y
+
+# The rig's whole file system is an initramfs, and its console is the serial port.
+CONFIG_BLK_DEV_INITRD=y
+CONFIG_RD_GZIP=y
+CONFIG_DEVTMPFS=y
+CONFIG_SERIAL_8250=y
+CONFIG_SERIAL_8250_CONSOLE=y
+
+# Left out, because the rig has no such hardware and they take long to build.
+# CONFIG_SOUND is not set
+# CONFIG_DRM is not set
+# CONFIG_USB_SUPPORT is not set
+# CONFIG_WLAN is not set
+# CONFIG_WIRELESS is not set
+# CONFIG_NETFILTER is not set
+# CONFIG_ETHERNET is not set
+# CONFIG_INPUT_JOYSTICK is not set
+# CONFIG_INPUT_TABLET is not set
+# CONFIG_INPUT_TOUCHSCREEN is not set
+# CONFIG_AGP is not set
+# CONFIG_HID is not set
+# CONFIG_ATA is not set
+# CONFIG_SCSI is not set
+# CONFIG_MD is not set
+# CONFIG_MACINTOSH_DRIVERS is not set
+# CONFIG_NFS_FS is not set
+# CONFIG_EXT4_FS is not set
+# CONFIG_DEBUG_KERNEL is not set

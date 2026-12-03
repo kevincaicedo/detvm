@@ -12,12 +12,13 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use detvm_boot::cpuid::{self, Leak};
+use detvm_core::clock::NS_PER_EXIT;
 use detvm_core::guest::{self, Mode};
 use detvm_core::twin::short;
 use detvm_core::{RunRecord, Seed, Stop, first_difference, msr};
 
 const USAGE: &str = "\
-detvm, a deterministic virtual machine monitor (milestone M2)
+detvm, a deterministic virtual machine monitor (milestone M3)
 
 Usage:
   detvm run <guest> [--trace] [--max-exits N] [--long]
@@ -41,6 +42,11 @@ Usage:
   detvm cores
       List the CPUs detvm runs guests on when --cpu is not given.
 
+  detvm host
+      Say what this machine can do for a guest: whether its KVM has the detvm patch,
+      which lets the monitor supply the guest's time-stamp counter, and whether its
+      CPU can make RDRAND fault.
+
   detvm guests
       List the built-in flat guests.
 
@@ -62,13 +68,22 @@ Options for run, boot and twin:
   --context N           For twin: show N events before and after the first difference
                         (default 3).
 
-Options that break determinism on purpose, to show that the checks catch it:
+  --ns-per-exit N       How far one exit moves the guest's clock, in nanoseconds
+                        (default 1000). Runs with different values are different runs.
+  --stall-seconds N     Give up on a guest that executes for N seconds of real time
+                        without one exit (default 60). 0 waits for ever.
+
+Options that break determinism on purpose, to show that the checks catch it. --leak
+can be given more than once:
   --leak rdrand         Put the RDRAND instruction back in the CPU's description.
   --leak host-cpuid     Describe the host's CPU to the guest, not the fixed one.
+  --leak host-tsc       Let the guest read the host's time-stamp counter, as stock KVM
+                        does. The only way to run on a host without the detvm patch.
+  --leak host-time      Add the host's clock to the guest's clock.
   --no-rng-seed         Boot the kernel without a seed for its random numbers.
 
 Exit status: 0 the guest ran and halted, 1 twin runs differ, 2 detvm could not run
-the guest, 3 the guest ended in another way (reset, fault, exit limit).
+the guest or gave up on it, 3 the guest ended in another way (reset, fault, exit limit).
 ";
 
 /// The command line a kernel gets when none is given.
@@ -76,13 +91,13 @@ the guest, 3 the guest ended in another way (reset, fault, exit limit).
 /// - `console=ttyS0`: messages go to the serial port.
 /// - `earlyprintk=serial,ttyS0`: so do the ones from before the console driver is up.
 /// - `noapic`: use the old interrupt controller. The CPU reports no local one either.
-/// - `tsc=unstable`: do not keep time by the CPU's time-stamp counter. Until M3 that counter
-///   is the host's, and its speed is not something to build the guest's clock on. Time then
-///   advances with the timer tick alone.
+/// - `tsc=reliable`: keep time by the CPU's time-stamp counter, and do not check it against
+///   another clock. Since M3 that counter is the monitor's clock, and the fixed CPU states its
+///   speed, so the kernel has nothing to measure and nothing to doubt.
 /// - `random.trust_cpu=off`: do not credit the CPU's random-number instruction.
 /// - `panic=-1`: after a panic, reset at once, which ends the run.
 const DEFAULT_CMDLINE: &str =
-    "console=ttyS0 earlyprintk=serial,ttyS0 noapic tsc=unstable random.trust_cpu=off panic=-1";
+    "console=ttyS0 earlyprintk=serial,ttyS0 noapic tsc=reliable random.trust_cpu=off panic=-1";
 
 /// Exits a flat guest may cause before a run is cut short.
 const FLAT_MAX_EXITS: u64 = 1_000_000;
@@ -90,6 +105,10 @@ const FLAT_MAX_EXITS: u64 = 1_000_000;
 const LINUX_MAX_EXITS: u64 = 100_000_000;
 /// Guest memory for a kernel, in MiB.
 const DEFAULT_MEM_MIB: u64 = 128;
+/// How long a guest may execute without one exit before detvm gives up on it, in seconds of
+/// real time. A kernel's longest stretch of that kind, unpacking its initramfs, is a fraction
+/// of a second on the reference machine and a few seconds under emulation.
+const DEFAULT_STALL_SECONDS: u64 = 60;
 /// How many exits pass between two state hashes of a twin check.
 const DEFAULT_CHECKPOINT_EVERY: u64 = 100;
 /// How many exits pass between two looks at the console of a booting kernel. Output appears
@@ -134,6 +153,10 @@ fn command(args: &[String]) -> Result<ExitCode, String> {
             println!("{}", cores.join(" "));
             Ok(ExitCode::SUCCESS)
         }
+        "host" => {
+            print!("{}", host_text()?);
+            Ok(ExitCode::SUCCESS)
+        }
         "guests" => {
             for guest in guest::ALL {
                 println!("{:<8} {}", guest.name, guest.about);
@@ -161,7 +184,9 @@ struct Options {
     seed: u64,
     rng_seed: bool,
     cpus: Option<Vec<usize>>,
-    leak: Option<Leak>,
+    leaks: Leaks,
+    ns_per_exit: u64,
+    stall_seconds: u64,
     out: Option<String>,
     checkpoint_every: u64,
     context: usize,
@@ -183,7 +208,9 @@ impl Options {
             seed: 0,
             rng_seed: true,
             cpus: None,
-            leak: None,
+            leaks: Leaks::default(),
+            ns_per_exit: NS_PER_EXIT,
+            stall_seconds: DEFAULT_STALL_SECONDS,
             out: None,
             checkpoint_every: DEFAULT_CHECKPOINT_EVERY,
             context: 3,
@@ -210,12 +237,9 @@ impl Options {
                 "--cmdline" => options.cmdline = text(arg, args.next())?,
                 "--out" => options.out = Some(text(arg, args.next())?),
                 "--cpu" => options.cpus = Some(cpu_list(&text(arg, args.next())?)?),
-                "--leak" => {
-                    let name = text(arg, args.next())?;
-                    options.leak = Some(Leak::by_name(&name).ok_or_else(|| {
-                        format!("--leak takes `rdrand` or `host-cpuid`, got `{name}`")
-                    })?);
-                }
+                "--ns-per-exit" => options.ns_per_exit = number(arg, args.next())?,
+                "--stall-seconds" => options.stall_seconds = number(arg, args.next())?,
+                "--leak" => options.leaks.plant(&text(arg, args.next())?)?,
                 flag if flag.starts_with("--") => return Err(format!("unknown option `{flag}`")),
                 name if options.guest.is_none() => options.guest = Some(name.to_owned()),
                 extra => return Err(format!("unexpected argument `{extra}`")),
@@ -277,10 +301,48 @@ impl Options {
             keep_memory: kind != Kind::Boot,
             burst: if kind == Kind::Boot { LIVE_BURST } else { self.checkpoint_every },
             checkpoints: kind != Kind::Boot,
-            leak: self.leak,
+            leaks: self.leaks,
+            ns_per_exit: self.ns_per_exit,
+            stall_seconds: self.stall_seconds,
             cpu: self.cpus.as_ref().map(|cpus| cpus[index % cpus.len()]),
             index,
         }
+    }
+}
+
+/// What a run breaks on purpose.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Leaks {
+    /// A leak in the CPU's description.
+    cpu: Option<Leak>,
+    /// The guest reads the host's time-stamp counter.
+    host_tsc: bool,
+    /// The host's clock is added to the guest's.
+    host_time: bool,
+}
+
+impl Leaks {
+    /// Adds the leak called `name`.
+    fn plant(&mut self, name: &str) -> Result<(), String> {
+        match name {
+            "host-tsc" => self.host_tsc = true,
+            "host-time" => self.host_time = true,
+            _ => {
+                let leak = Leak::by_name(name).ok_or_else(|| {
+                    format!(
+                        "--leak takes `rdrand`, `host-cpuid`, `host-tsc` or `host-time`, got \
+                         `{name}`"
+                    )
+                })?;
+                if self.cpu.is_some_and(|planted| planted != leak) {
+                    return Err("the CPU's description can carry one leak: `rdrand` or \
+                                `host-cpuid`, not both"
+                        .to_owned());
+                }
+                self.cpu = Some(leak);
+            }
+        }
+        Ok(())
     }
 }
 
@@ -360,8 +422,13 @@ struct RunMode {
     burst: u64,
     /// Hash the machine's state at every stop.
     checkpoints: bool,
-    /// A leak to plant.
-    leak: Option<Leak>,
+    /// Leaks to plant.
+    leaks: Leaks,
+    /// How far one exit moves the guest's clock.
+    ns_per_exit: u64,
+    /// How long a guest may execute without an exit before detvm gives up, in seconds of
+    /// real time. Zero waits for ever.
+    stall_seconds: u64,
     /// The CPU to run on, when the user chose.
     cpu: Option<usize>,
     /// Which run of the command this is, counting from zero. Without a chosen CPU, run k
@@ -374,6 +441,16 @@ struct Ran {
     record: RunRecord,
     /// The CPU the run was pinned to.
     cpu: usize,
+    /// What the guest's clock read when the run ended, in nanoseconds.
+    clock_ns: u64,
+    /// How long the run took on the host. For people only: it reaches no guest and decides
+    /// nothing.
+    real: std::time::Duration,
+}
+
+/// A time in nanoseconds, written in seconds.
+fn seconds(ns: u64) -> String {
+    format!("{}.{:09} s", ns / 1_000_000_000, ns % 1_000_000_000)
 }
 
 fn image(options: &Options) -> Result<ExitCode, String> {
@@ -392,6 +469,10 @@ fn cpu(options: &Options) -> Result<ExitCode, String> {
     let table = cpuid::fixed();
     println!("The CPU every guest gets: {}", cpuid::BRAND);
     println!("Its clock runs at {} MHz, by its own description.", cpuid::CLOCK_HZ / 1_000_000);
+    println!(
+        "Its time-stamp counter is the monitor's clock: one tick is one nanosecond of the \
+         guest's time, and one exit moves it {NS_PER_EXIT} ticks."
+    );
     println!();
     println!("Features ({}):", cpuid::FEATURES.len());
     let names: Vec<&str> = cpuid::FEATURES.iter().map(|feature| feature.name).collect();
@@ -417,6 +498,7 @@ fn cpu(options: &Options) -> Result<ExitCode, String> {
     for rule in msr::RULES {
         let read = match rule.read {
             msr::OnRead::Value(value) => format!("reads {value:#x}"),
+            msr::OnRead::Clock => "reads the monitor's clock".to_owned(),
             msr::OnRead::Fault => "a read faults".to_owned(),
         };
         let write = match rule.write {
@@ -464,6 +546,7 @@ fn run(options: &Options) -> Result<ExitCode, String> {
     save(options, 1, record)?;
     write_stdout(&record.console)?;
     eprintln!("detvm: on CPU {}: {}", ran.cpu, summary(record));
+    eprintln!("detvm: the guest's clock reads {}", seconds(ran.clock_ns));
     Ok(match record.stop {
         // A flat guest that pokes at missing memory did what it was written to do.
         Stop::Halted | Stop::UnmappedMmio { .. } => ExitCode::SUCCESS,
@@ -485,6 +568,14 @@ fn boot(options: &Options) -> Result<ExitCode, String> {
     eprintln!(
         "detvm: the guest ended: {} (on CPU {}, after {} exits)",
         record.stop, ran.cpu, record.exits
+    );
+    let kinds: Vec<String> =
+        record.trace.counts().iter().map(|(kind, count)| format!("{kind} {count}")).collect();
+    eprintln!("detvm: exits and injected interrupts by kind: {}", kinds.join(", "));
+    eprintln!(
+        "detvm: the guest's clock reads {}. The run took {:.2} s of real time.",
+        seconds(ran.clock_ns),
+        ran.real.as_secs_f64()
     );
     Ok(match record.stop {
         Stop::Halted => ExitCode::SUCCESS,
@@ -594,6 +685,32 @@ fn guest_cores() -> Result<Vec<usize>, String> {
     detvm_kvm::cores_for_guests().map_err(|error| kvm_error(&error))
 }
 
+/// What `detvm host` prints. The first word of each line is fixed, for scripts.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn host_text() -> Result<String, String> {
+    let kvm = detvm_kvm::Kvm::open().map_err(|error| kvm_error(&error))?;
+    let patched = kvm.has_counter_exit().map_err(|error| kvm_error(&error))?;
+    let intel = kvm
+        .supported_cpuid()
+        .map(|table| cpuid::is_intel(&table))
+        .map_err(|error| kvm_error(&error))?;
+    let cores: Vec<String> = guest_cores()?.iter().map(usize::to_string).collect();
+    let counter = if patched {
+        "counter: virtual. This KVM has the detvm patch: a guest's time-stamp counter is the \
+         monitor's clock."
+    } else {
+        "counter: host. This KVM is stock, without the detvm patch: a guest would read the \
+         host's time-stamp counter, so detvm runs one only with --leak host-tsc."
+    };
+    let random = if intel {
+        "rdrand: faults. This CPU is an Intel one, and can make RDRAND and RDSEED fault."
+    } else {
+        "rdrand: hidden. This CPU is not an Intel one: RDRAND and RDSEED are hidden from the \
+         guest, and a guest that executes them anyway gets hardware randomness."
+    };
+    Ok(format!("{counter}\n{random}\ncores: {}\n", cores.join(" ")))
+}
+
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn host_cpuid_text() -> Result<String, String> {
     let table = detvm_kvm::Kvm::open()
@@ -607,11 +724,44 @@ mod on_kvm {
     use std::sync::OnceLock;
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    use detvm_core::{Board, Recording, msr};
+    use std::time::{Duration, Instant};
+
+    use detvm_core::{Board, Clock, Recording, VirtualClock, msr};
     use detvm_devices::PcBoard;
-    use detvm_kvm::{Error, HostClock, HostReport, LinuxBoot, Machine};
+    use detvm_kvm::{
+        Counter, Error, HostReport, LeakyClock, LinuxBoot, Machine, Setup, StallGuard,
+    };
 
     use super::{Guest, Ran, RunMode, write_stdout};
+
+    /// The clock a run is on: the virtual one, or the one with the planted leak.
+    enum RunClock {
+        Virtual(VirtualClock),
+        Leaky(LeakyClock),
+    }
+
+    impl Clock for RunClock {
+        fn now_ns(&mut self) -> u64 {
+            match self {
+                Self::Virtual(clock) => clock.now_ns(),
+                Self::Leaky(clock) => clock.now_ns(),
+            }
+        }
+
+        fn exit_taken(&mut self) {
+            match self {
+                Self::Virtual(clock) => clock.exit_taken(),
+                Self::Leaky(clock) => clock.exit_taken(),
+            }
+        }
+
+        fn wait_until(&mut self, deadline_ns: u64) {
+            match self {
+                Self::Virtual(clock) => clock.wait_until(deadline_ns),
+                Self::Leaky(clock) => clock.wait_until(deadline_ns),
+            }
+        }
+    }
 
     /// Whether the note about this host's CPU has been printed. Once is enough, however
     /// many runs a command makes.
@@ -629,11 +779,26 @@ mod on_kvm {
             trace: mode.trace,
             checkpoints: mode.checkpoints,
         };
+        let setup = Setup {
+            leak: mode.leaks.cpu,
+            counter: if mode.leaks.host_tsc { Counter::Host } else { Counter::Virtual },
+        };
+        let virtual_clock = VirtualClock::with_step(mode.ns_per_exit);
+        let mut clock = if mode.leaks.host_time {
+            RunClock::Leaky(LeakyClock::around(virtual_clock))
+        } else {
+            RunClock::Virtual(virtual_clock)
+        };
+        // How long the run takes is measured for the person at the terminal. It reaches no
+        // guest and decides nothing.
+        #[allow(clippy::disallowed_methods)]
+        let started = Instant::now();
         let record = match guest {
             Guest::Flat { image, mode: cpu_mode } => {
-                let mut machine = detvm_kvm::flat_machine(image, *cpu_mode, mode.leak)?;
+                let mut machine = detvm_kvm::flat_machine(image, *cpu_mode, setup)?;
                 note_host(&machine.host, cpu);
-                detvm_kvm::record_flat(&mut machine, how)?
+                let _guard = guard(&machine, mode)?;
+                detvm_kvm::record_flat_on(&mut machine, how, &mut clock)?
             }
             Guest::Linux { kernel, initrd, cmdline, ram_len, rng_seed } => {
                 let boot = LinuxBoot {
@@ -642,14 +807,23 @@ mod on_kvm {
                     cmdline,
                     ram_len: *ram_len,
                     rng_seed: rng_seed.as_ref(),
-                    leak: mode.leak,
+                    setup,
                 };
                 let machine = detvm_kvm::linux_machine(&boot)?;
                 note_host(&machine.host, cpu);
-                boot_linux(machine, how, mode)?
+                let _guard = guard(&machine, mode)?;
+                boot_linux(machine, how, mode, &mut clock)?
             }
         };
-        Ok(Ran { record, cpu })
+        Ok(Ran { record, cpu, clock_ns: clock.now_ns(), real: started.elapsed() })
+    }
+
+    /// The guard against a guest that stops causing exits, unless the user switched it off.
+    fn guard(machine: &Machine, mode: RunMode) -> Result<Option<StallGuard>, Error> {
+        if mode.stall_seconds == 0 {
+            return Ok(None);
+        }
+        machine.vcpu.guard_against_stall(Duration::from_secs(mode.stall_seconds)).map(Some)
     }
 
     /// The cores this process may run guests on, as they were before the first run pinned the
@@ -675,10 +849,17 @@ mod on_kvm {
     /// Says, once, when this host cannot give the guest the fixed CPU.
     fn note_host(host: &HostReport, cpu: usize) {
         let small = detvm_kvm::is_small_core(cpu);
-        if (host.shortfalls.is_empty() && host.intel && !small)
+        let own_counter = host.counter == Counter::Virtual;
+        if (host.shortfalls.is_empty() && host.intel && !small && own_counter)
             || HOST_NOTED.swap(true, Ordering::Relaxed)
         {
             return;
+        }
+        if !own_counter {
+            eprintln!(
+                "detvm: note: the guest reads the host's time-stamp counter (--leak host-tsc). \
+                 A guest that looks at it does not run the same way twice."
+            );
         }
         if !host.shortfalls.is_empty() {
             let names: Vec<&str> = host.shortfalls.iter().map(|s| s.feature.name).collect();
@@ -707,26 +888,21 @@ mod on_kvm {
         mut machine: Machine,
         how: Recording,
         mode: RunMode,
+        clock: &mut RunClock,
     ) -> Result<detvm_core::RunRecord, Error> {
         let mut board = PcBoard::new();
-        let mut clock = HostClock::start()?;
 
         // The guest runs in bursts. Between two bursts it is stopped, which is where the
         // console is copied out, and later where snapshots and commands will go.
         let mut printed = 0;
-        let record = detvm_core::record(
-            &mut machine.vcpu,
-            &mut board,
-            &mut clock,
-            how,
-            |board: &PcBoard| {
+        let record =
+            detvm_core::record(&mut machine.vcpu, &mut board, clock, how, |board: &PcBoard| {
                 if mode.live {
                     // A console that cannot be written to is no reason to stop the guest.
                     let _ = write_stdout(&board.console()[printed..]);
                     printed = board.console().len();
                 }
-            },
-        )?;
+            })?;
 
         if mode.live {
             note_what_the_guest_looked_for(&board);
@@ -777,6 +953,11 @@ fn guest_cores() -> Result<Vec<usize>, String> {
 }
 
 #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+fn host_text() -> Result<String, String> {
+    Err(NO_KVM.to_owned())
+}
+
+#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
 fn host_cpuid_text() -> Result<String, String> {
     Err(format!("{NO_KVM}\n  `detvm cpu` without --host describes the fixed CPU on any machine."))
 }
@@ -814,7 +995,9 @@ fn run_guest(guest: &Guest, mode: RunMode) -> Result<Ran, String> {
         mode.keep_memory,
         mode.burst,
         mode.checkpoints,
-        mode.leak,
+        mode.leaks,
+        mode.ns_per_exit,
+        mode.stall_seconds,
         mode.cpu,
         mode.index,
     );

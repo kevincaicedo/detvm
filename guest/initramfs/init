@@ -24,9 +24,19 @@ echo "DETVM-GUEST: cpuid"
 /cpuid
 echo "DETVM-GUEST: cpu end"
 echo "DETVM-GUEST: date $(date -u '+%Y-%m-%d')"
-echo "DETVM-GUEST: sleeping one second"
-sleep 1
-echo "DETVM-GUEST: awake"
+
+# What the kernel's random-number generator gives. Both lines must be the same on every boot
+# with the same seed, and other with another seed.
+echo "DETVM-GUEST: boot_id $(cat /proc/sys/kernel/random/boot_id)"
+echo "DETVM-GUEST: urandom $(head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+
+# Sleep, and say what time the kernel thinks it is before and after. A word on the kernel
+# command line, detvm.sleep=N, asks for N seconds in place of one.
+seconds="$(sed -n 's/.*detvm\.sleep=\([0-9]*\).*/\1/p' /proc/cmdline)"
+seconds="${seconds:-1}"
+echo "DETVM-GUEST: sleeping $seconds second(s) at $(cut -d' ' -f1 /proc/uptime)"
+sleep "$seconds"
+echo "DETVM-GUEST: awake at $(cut -d' ' -f1 /proc/uptime)"
 echo "DETVM-GUEST: interrupts"
 cat /proc/interrupts
 echo "DETVM-GUEST: done"

@@ -71,12 +71,13 @@ pub trait Board: PortIo {
     }
 
     /// The guest reads model-specific register `index`, one the host leaves to the monitor.
-    /// `None` means the register does not exist, and the guest gets a fault.
+    /// `None` means the register does not exist, and the guest gets a fault. `tsc` is what
+    /// the time-stamp counter shows now, because that counter is also a register.
     ///
     /// The answers are the same on every board: they come from the table in [`msr`]. A board
     /// overrides this only to take note of what the guest asked for.
-    fn msr_read(&mut self, index: u32) -> Option<u64> {
-        msr::read(index)
+    fn msr_read(&mut self, index: u32, tsc: u64) -> Option<u64> {
+        msr::read(index, tsc)
     }
 
     /// The guest writes `value` to model-specific register `index`. `false` means a fault.

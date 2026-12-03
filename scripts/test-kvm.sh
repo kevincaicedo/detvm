@@ -33,9 +33,19 @@ if [ ! -f guest/out/vmlinux ]; then
     exit 2
 fi
 sh guest/initramfs/build.sh
+# Whether KVM here has the detvm patch (host/README.md). Without it the tests above and the
+# checks below still run, and leave out everything that needs the monitor's clock in a guest.
+patched=0
+target/release/detvm host | grep -q '^counter: virtual' && patched=1
 sh scripts/cli-checks.sh target/release/detvm guest/out
 
 echo "=== the hostile twin: other cores, and the host under load"
 sh scripts/hostile-twin.sh target/release/detvm guest/out
 
-echo "=== all checks passed"
+if [ "$patched" -eq 1 ]; then
+    echo "=== all checks passed"
+else
+    echo "=== all checks passed that a host without the detvm patch can run."
+    echo "    The checks of time were left out, so this run does not count for a milestone."
+    echo "    Load the patched KVM modules first: host/README.md"
+fi

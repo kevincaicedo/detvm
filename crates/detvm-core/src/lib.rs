@@ -12,6 +12,7 @@
 
 pub mod clock;
 pub mod devices;
+pub mod events;
 pub mod exit;
 pub mod guest;
 pub mod machine;
@@ -22,8 +23,9 @@ pub mod state;
 pub mod trace;
 pub mod twin;
 
-pub use clock::{Clock, ManualClock};
+pub use clock::{Clock, ManualClock, VirtualClock};
 pub use devices::{Board, FirstBoard, PortIo};
+pub use events::{EventId, EventQueue};
 pub use exit::{Exit, MsrReply, Regs, StatePart, Vcpu};
 pub use machine::{Stop, run, run_counted};
 pub use seed::Seed;

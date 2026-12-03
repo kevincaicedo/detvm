@@ -258,6 +258,10 @@ pub const MAX_EXTENDED_LEAF: u32 = 0x8000_0008;
 /// How fast the guest's clock runs, in hertz: the 1 GHz of virtual time.
 pub const CLOCK_HZ: u32 = 1_000_000_000;
 
+// The run loop answers a read of the counter with the virtual time in nanoseconds. That is
+// only right while the speed stated here is the one the core crate counts at.
+const _: () = assert!(CLOCK_HZ as u64 == detvm_core::clock::TSC_HZ);
+
 /// The size of the area `XSAVE` writes for the x87 and SSE registers alone: the old 512-byte
 /// layout and a 64-byte header.
 const XSAVE_LEGACY_LEN: u32 = 512 + 64;
@@ -522,18 +526,37 @@ const AMD_LEAF1: u32 = 0x8000_0001;
 /// The range of leaves a hypervisor uses to introduce itself and offer shortcuts.
 const HYPERVISOR_LEAVES: std::ops::RangeInclusive<u32> = 0x4000_0000..=0x4fff_ffff;
 
+/// The feature that says the time-stamp counter runs at one speed and never stops.
+const INVARIANT_TSC: &str = "invariant tsc";
+
 /// The table the guest gets: the fixed one fitted to `host`, or a leaking one.
+///
+/// `virtual_counter` says that the monitor supplies the guest's time-stamp counter. Whether
+/// that counter is steady is then the monitor's doing and not the host CPU's, so a host
+/// without a steady counter of its own is no reason to take the feature away.
 ///
 /// Returns the table and the features of the fixed CPU that this host lacks.
 #[must_use]
-pub fn for_guest(host: &[CpuidEntry], leak: Option<Leak>) -> (Vec<CpuidEntry>, Vec<Shortfall>) {
+pub fn for_guest(
+    host: &[CpuidEntry],
+    leak: Option<Leak>,
+    virtual_counter: bool,
+) -> (Vec<CpuidEntry>, Vec<Shortfall>) {
     if leak == Some(Leak::HostCpuid) {
         let mut table = host.to_vec();
         host_passed_through(&mut table);
         return (table, Vec::new());
     }
     let mut table = fixed();
-    let shortfalls = fit_to_host(&mut table, host);
+    let mut shortfalls = fit_to_host(&mut table, host);
+    if virtual_counter
+        && let Some(at) = shortfalls.iter().position(|s| s.feature.name == INVARIANT_TSC)
+    {
+        let feature = shortfalls.remove(at).feature;
+        if let Some(entry) = table.iter_mut().find(|entry| entry.function == feature.function) {
+            *entry.register_mut(feature.register) |= 1 << feature.bit;
+        }
+    }
     if leak == Some(Leak::Rdrand)
         && let Some(entry) = table.iter_mut().find(|entry| entry.function == 1)
     {
@@ -803,11 +826,11 @@ mod tests {
     #[test]
     fn the_rdrand_leak_changes_one_bit() {
         let fast = host(FAST_CORE);
-        let (clean, shortfalls) = for_guest(&fast, None);
+        let (clean, shortfalls) = for_guest(&fast, None, true);
         assert_eq!(clean, fixed());
         assert!(shortfalls.is_empty());
 
-        let (leaking, _) = for_guest(&fast, Some(Leak::Rdrand));
+        let (leaking, _) = for_guest(&fast, Some(Leak::Rdrand), true);
         let changed: Vec<_> = clean.iter().zip(&leaking).filter(|(a, b)| a != b).collect();
         assert_eq!(changed.len(), 1);
         assert_eq!(changed[0].1.ecx ^ changed[0].0.ecx, 1 << 30);
@@ -815,13 +838,35 @@ mod tests {
 
     #[test]
     fn the_host_cpuid_leak_shows_which_core_the_guest_is_on() {
-        let (fast, _) = for_guest(&host(FAST_CORE), Some(Leak::HostCpuid));
-        let (small, _) = for_guest(&host(SMALL_CORE), Some(Leak::HostCpuid));
+        let (fast, _) = for_guest(&host(FAST_CORE), Some(Leak::HostCpuid), true);
+        let (small, _) = for_guest(&host(SMALL_CORE), Some(Leak::HostCpuid), true);
         assert_ne!(answer(&fast, 1, 0)[1], answer(&small, 1, 0)[1]);
         // The fixed table gives the same answer on both.
-        let (a, _) = for_guest(&host(FAST_CORE), None);
-        let (b, _) = for_guest(&host(SMALL_CORE), None);
+        let (a, _) = for_guest(&host(FAST_CORE), None, true);
+        let (b, _) = for_guest(&host(SMALL_CORE), None, true);
         assert_eq!(a, b);
+    }
+
+    #[test]
+    fn a_steady_counter_is_the_monitors_to_give_when_the_monitor_supplies_the_counter() {
+        // A host whose own counter is not steady, such as an emulated one.
+        let mut poor = host(FAST_CORE);
+        for entry in poor.iter_mut().filter(|entry| entry.function == 0x8000_0007) {
+            entry.edx &= !(1 << 8);
+        }
+        let steady = |table: &[CpuidEntry]| answer(table, 0x8000_0007, 0)[3] >> 8 & 1 == 1;
+
+        // With the host's counter, the guest is told the truth about it.
+        let (table, shortfalls) = for_guest(&poor, None, false);
+        assert!(!steady(&table));
+        let names: Vec<&str> = shortfalls.iter().map(|shortfall| shortfall.feature.name).collect();
+        assert_eq!(names, [INVARIANT_TSC]);
+
+        // With the monitor's counter, the guest gets the fixed CPU, and nothing is missing.
+        let (table, shortfalls) = for_guest(&poor, None, true);
+        assert!(steady(&table));
+        assert!(shortfalls.is_empty());
+        assert_eq!(table, fixed());
     }
 
     #[test]
