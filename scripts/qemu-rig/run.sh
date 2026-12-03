@@ -20,6 +20,13 @@
 # What it cannot prove: anything about Intel VT-x, hardware counters, timing or speed. For
 # those, run scripts/test-kvm.sh on the Linux reference box.
 #
+# RIG_ACCEL=kvm is for a Linux machine that has KVM itself. The test machine then runs on
+# that machine's own CPU and not on an emulated one, with its virtualization passed
+# through ("nested"), so on an Intel machine the test machine's KVM is Intel's side of
+# KVM. That is the one place where the second part of the patch, which is for Intel only,
+# can be tried without loading it into a running kernel. The test machine still has no
+# hardware counters.
+#
 # Needs: qemu-system-x86_64, curl, perl, and the Rust toolchain of this repository. busybox,
 # and the stock kernel, come from Alpine Linux and are cached in .cache.
 #
@@ -36,6 +43,8 @@
 #                          rig.only=tests or rig.only=cli
 #   RIG_CPU=<model>        the CPU that QEMU emulates (default max). EPYC,+svm is an AMD Zen,
 #                          which a Linux guest treats differently from the default
+#   RIG_ACCEL=kvm          run the test machine on this machine's CPU, through its KVM, and
+#                          not on an emulated one (default tcg: emulated)
 #   RIG_TIMEOUT=<seconds>  give up after this long (default 2400)
 set -euo pipefail
 
@@ -47,7 +56,24 @@ timeout_seconds="${RIG_TIMEOUT:-2400}"
 flat_only="${RIG_FLAT_ONLY:-0}"
 rig_kernel="${RIG_KERNEL:-patched}"
 cmdline="${RIG_CMDLINE:-}"
-cpu="${RIG_CPU:-max}"
+accel="${RIG_ACCEL:-tcg}"
+case "$accel" in
+    tcg)
+        cpu="${RIG_CPU:-max}"
+        # The emulated CPU is AMD's.
+        kvm_module=kvm_amd
+        ;;
+    kvm)
+        [ -r /dev/kvm ] && [ -w /dev/kvm ] \
+            || { echo "qemu-rig: RIG_ACCEL=kvm needs /dev/kvm on this machine" >&2; exit 2; }
+        cpu="${RIG_CPU:-host}"
+        if grep -q -w vmx /proc/cpuinfo; then kvm_module=kvm_intel; else kvm_module=kvm_amd; fi
+        ;;
+    *)
+        echo "qemu-rig: RIG_ACCEL is tcg or kvm, not $accel" >&2
+        exit 2
+        ;;
+esac
 
 for tool in qemu-system-x86_64 curl perl cargo; do
     command -v "$tool" >/dev/null || { echo "qemu-rig: missing tool: $tool" >&2; exit 2; }
@@ -136,8 +162,10 @@ fi
 echo "qemu-rig: building for $target" >&2
 cd "$repo"
 cargo build --release --locked --target "$target" -p detvm
+# Without colour: the names are read from cargo's own lines, and a host that asks cargo for
+# colour (CARGO_TERM_COLOR=always, as the CI workflow does) would put codes in front of them.
 test_binaries="$(
-    cargo test --release --locked --target "$target" -p detvm-kvm --no-run 2>&1 \
+    cargo test --color never --release --locked --target "$target" -p detvm-kvm --no-run 2>&1 \
         | sed -n 's|^ *Executable tests/\(.*\)\.rs (\(.*\))$|\1 \2|p'
 )"
 [ -n "$test_binaries" ] || { echo "qemu-rig: could not find the test binaries" >&2; exit 2; }
@@ -152,9 +180,9 @@ if [ -n "$kernel_dir" ]; then
     cp "$kernel_dir"/*.ko "$root/lib/modules/"
 fi
 if [ "$rig_kernel" = host ]; then
-    # The emulated CPU is AMD's, so the modules are the ones kvm_amd needs. modprobe lists
-    # them in loading order. `order` tells the test machine's init what to load.
-    modprobe --show-depends -S "$release" kvm_amd | sed -n 's/^insmod \([^ ]*\).*/\1/p' \
+    # The modules that KVM needs for the test machine's CPU. modprobe lists them in loading
+    # order. `order` tells the test machine's init what to load.
+    modprobe --show-depends -S "$release" "$kvm_module" | sed -n 's/^insmod \([^ ]*\).*/\1/p' \
         | while read -r module; do
             name="$(basename "$module" .zst)"
             if [ -f "$patched_modules/$name" ]; then
@@ -164,8 +192,8 @@ if [ "$rig_kernel" = host ]; then
             fi
             echo "$name" >> "$root/lib/modules/order"
         done
-    grep -q -x 'kvm-amd.ko' "$root/lib/modules/order" \
-        || { echo "qemu-rig: could not work out which modules kvm_amd needs" >&2; exit 2; }
+    grep -q -x "$(echo "$kvm_module" | tr _ -).ko" "$root/lib/modules/order" \
+        || { echo "qemu-rig: could not work out which modules $kvm_module needs" >&2; exit 2; }
 fi
 cp "target/$target/release/detvm" "$root/rig/detvm"
 cp "$repo/scripts/cli-checks.sh" "$root/rig/cli-checks.sh"
@@ -188,12 +216,12 @@ rm -rf "$root"
 # Boot it. The default CPU, `max`, is every feature the emulator has, SVM included. The serial
 # port is the console, and comes out on this terminal. perl's alarm stands in for `timeout`, which a Mac
 # does not have.
-echo "qemu-rig: booting the test machine (cpu: $cpu, kernel: $rig_kernel)" >&2
+echo "qemu-rig: booting the test machine (cpu: $cpu, accel: $accel, kernel: $rig_kernel)" >&2
 log="$cache/last-run.log"
 set +e
 perl -e 'alarm shift; exec @ARGV' "$timeout_seconds" \
     qemu-system-x86_64 \
-        -machine q35 -accel tcg -cpu "$cpu" -smp 1 -m 2048 \
+        -machine q35 -accel "$accel" -cpu "$cpu" -smp 1 -m 2048 \
         -nodefaults -display none -monitor none -serial stdio -no-reboot \
         -kernel "$kernel_image" \
         -initrd "$cache/initramfs.gz" \

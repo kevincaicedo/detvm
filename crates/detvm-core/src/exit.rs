@@ -240,6 +240,11 @@ pub enum Exit<'a> {
     /// The guest has just become able to take an interrupt. The monitor asked for this exit
     /// because an interrupt was waiting while the guest had interrupts off.
     InterruptWindow,
+    /// The guest's work reached the count [`Vcpu::run`] was asked to stop at. This is no
+    /// exit of the guest's: it did nothing to cause it, it stands between two of its own
+    /// instructions, and it cannot tell that it was stopped. The work that comes with this
+    /// is exactly the count that was asked for.
+    WorkReached,
     /// A signal interrupted the host thread. The guest did nothing wrong, and the moment
     /// depends on the host, so this exit must never change what the guest sees.
     Interrupted,
@@ -255,25 +260,39 @@ pub trait Vcpu {
     /// What can go wrong on the host side while running the guest.
     type Error;
 
-    /// Runs guest code until the next exit. Returns W, the work the guest has done since
-    /// the CPU was created, and the exit.
+    /// Runs guest code until the next exit, or until the guest's work reaches `stop_at`,
+    /// whichever comes first. Returns W, the work the guest has done since the CPU was
+    /// created, and the exit.
     ///
     /// W is what a hardware counter counted while the CPU was in guest mode: instructions
     /// or conditional branches, whichever the CPU was set up to count. A CPU that counts
     /// nothing answers zero every time.
     ///
+    /// **Stopping at a count.** With `stop_at` the run ends with [`Exit::WorkReached`] the
+    /// moment W is that count: right after the instruction that brought it there, before
+    /// the next one starts, whatever that next one is. That is one point of the guest's
+    /// execution, the same in every run. Only a CPU for which [`Vcpu::stops_at_work`] is
+    /// true does this. Any other ignores `stop_at`. Give a count greater than
+    /// [`Vcpu::work`]: a CPU that already stands at the count reports it reached at once.
+    ///
     /// **With [`Exit::Interrupted`] the number is the one of the exit before.** How far the
     /// guest had got when the host interrupted it is the host's timing, and must not reach
-    /// the monitor: a CPU does not read its counter there.
+    /// the monitor.
     ///
     /// # Errors
     ///
-    /// Fails when the host cannot run the CPU, or cannot count. A fault inside the guest is
-    /// not an error: it arrives as an [`Exit`].
-    fn run(&mut self) -> Result<(u64, Exit<'_>), Self::Error>;
+    /// Fails when the host cannot run the CPU, or cannot count, or let the guest get past
+    /// `stop_at`. A fault inside the guest is not an error: it arrives as an [`Exit`].
+    fn run(&mut self, stop_at: Option<u64>) -> Result<(u64, Exit<'_>), Self::Error>;
 
     /// W as the last [`Vcpu::run`] reported it. Zero before the first run.
     fn work(&self) -> u64;
+
+    /// Whether [`Vcpu::run`] can stop the guest at a chosen W. A CPU that cannot runs the
+    /// guest from exit to exit, and whatever is due in between waits for the next exit.
+    fn stops_at_work(&self) -> bool {
+        false
+    }
 
     /// Reads the general registers.
     ///

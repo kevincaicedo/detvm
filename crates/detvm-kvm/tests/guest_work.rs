@@ -38,11 +38,17 @@ fn counting(test: &str) -> bool {
 /// Counts in `unit`, in the guest only, with the time-stamp counter this host can give.
 fn counted_in(unit: WorkUnit) -> Setup {
     let counter = Counter::best_here().expect("KVM answers");
-    Setup { leak: None, counter, work: Some(Work { unit, scope: Scope::Guest }) }
+    Setup { counter, work: Some(Work { unit, scope: Scope::Guest }), ..Setup::default() }
 }
 
-const HOW: Recording =
-    Recording { max_exits: 1_000_000, burst: 100, trace: true, checkpoints: true };
+const HOW: Recording = Recording {
+    max_exits: 1_000_000,
+    burst: 100,
+    trace: true,
+    checkpoints: true,
+    max_work: None,
+    preempt: None,
+};
 
 /// Runs a flat guest on CPU `cpu` with `setup`, on the machine's own clock.
 fn run_on(cpu: usize, image: &[u8], mode: Mode, setup: Setup) -> RunRecord {
@@ -337,7 +343,7 @@ fn a_counter_of_one_kind_of_core_counts_nothing_on_the_other() {
     })
     .expect("a counter");
     assert!(
-        matches!(strayed, Err(detvm_progress::Error::Lost)),
+        matches!(strayed, Err(detvm_progress::Error::Lost { .. })),
         "expected the counter to say that it lost count, got {strayed:?}"
     );
 
@@ -350,7 +356,7 @@ fn a_counter_of_one_kind_of_core_counts_nothing_on_the_other() {
         record_flat(&mut machine, HOW)
     });
     match stray {
-        Err(detvm_kvm::Error::Counter(detvm_progress::Error::Lost)) => {}
+        Err(detvm_kvm::Error::Counter(detvm_progress::Error::Lost { .. })) => {}
         other => panic!("expected the run to end because the count was lost, got {other:?}"),
     }
 
@@ -444,13 +450,20 @@ fn what_a_read_of_the_work_counter_costs() {
     // mov ecx, EXITS ; out 0x80, al ; dec ecx ; jnz ; hlt
     let code = repeat(EXITS, &[0xE6, 0x80], &[HLT]);
     let counter = Counter::best_here().expect("KVM answers");
-    let how =
-        Recording { max_exits: 1_000_000, burst: 1_000_000, trace: false, checkpoints: false };
+    let how = Recording {
+        max_exits: 1_000_000,
+        burst: 1_000_000,
+        trace: false,
+        checkpoints: false,
+        max_work: None,
+        preempt: None,
+    };
 
     let time = |work: Option<Work>| {
         let code = code.clone();
         on_cpu(cores()[0], move || {
-            let mut machine = flat_machine(&code, Mode::Real, Setup { leak: None, counter, work })?;
+            let mut machine =
+                flat_machine(&code, Mode::Real, Setup { counter, work, ..Setup::default() })?;
             // A measurement for people. It reaches no guest.
             #[allow(clippy::disallowed_methods)]
             let started = std::time::Instant::now();

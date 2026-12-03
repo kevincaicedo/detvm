@@ -60,10 +60,16 @@ fn cores() -> Vec<usize> {
 
 /// Runs 16-bit `code` on CPU `cpu` with the given counter and clock, keeping every exit.
 fn run_on(cpu: usize, code: &[u8], counter: Counter, clock: &mut (impl Clock + Send)) -> RunRecord {
-    let how = Recording { max_exits: 2_000_000, burst: 1_000, trace: true, checkpoints: true };
+    let how = Recording {
+        max_exits: 2_000_000,
+        burst: 1_000,
+        trace: true,
+        checkpoints: true,
+        max_work: None,
+        preempt: None,
+    };
     on_cpu(cpu, || {
-        let mut machine =
-            flat_machine(code, Mode::Real, Setup { leak: None, counter, work: None })?;
+        let mut machine = flat_machine(code, Mode::Real, Setup { counter, ..Setup::default() })?;
         record_flat_on(&mut machine, how, clock)
     })
     .expect("the guest ran under KVM")
@@ -223,7 +229,7 @@ fn the_hosts_counter_makes_twin_runs_differ_and_cannot_be_had_by_accident() {
         return;
     }
     let refused = on_cpu(cpu, || {
-        flat_machine(&code, Mode::Real, Setup { leak: None, counter: Counter::Virtual, work: None })
+        flat_machine(&code, Mode::Real, Setup { counter: Counter::Virtual, ..Setup::default() })
             .map(|_| ())
     });
     let error = refused.expect_err("stock KVM cannot give the monitor the counter");
@@ -240,7 +246,14 @@ fn a_guest_that_never_exits_is_given_up_on() {
     let result = on_cpu(cores()[0], || {
         let mut machine = flat_machine(&code, Mode::Real, Setup::best_here()?)?;
         let _guard = machine.vcpu.guard_against_stall(Duration::from_secs(1))?;
-        let how = Recording { max_exits: 10, burst: 10, trace: false, checkpoints: false };
+        let how = Recording {
+            max_exits: 10,
+            burst: 10,
+            trace: false,
+            checkpoints: false,
+            max_work: None,
+            preempt: None,
+        };
         record_flat_on(&mut machine, how, &mut VirtualClock::new())
     });
     let waited = started.elapsed();
@@ -258,7 +271,14 @@ fn the_guard_leaves_a_guest_that_exits_alone() {
     // the run must be the run it is without a guard.
     let code = repeat(200_000, OUT_80);
     let cpu = cores()[0];
-    let how = Recording { max_exits: 1_000_000, burst: 50_000, trace: false, checkpoints: true };
+    let how = Recording {
+        max_exits: 1_000_000,
+        burst: 50_000,
+        trace: false,
+        checkpoints: true,
+        max_work: None,
+        preempt: None,
+    };
     let run = |guarded: bool| {
         on_cpu(cpu, || {
             let mut machine = flat_machine(&code, Mode::Real, Setup::best_here()?)?;
@@ -283,11 +303,18 @@ fn the_guard_leaves_a_guest_that_exits_alone() {
 fn e4_what_a_read_of_the_counter_costs() {
     const READS: u32 = 200_000;
     let cpu = cores()[0];
-    let how = Recording { max_exits: u64::MAX, burst: u64::MAX, trace: false, checkpoints: false };
+    let how = Recording {
+        max_exits: u64::MAX,
+        burst: u64::MAX,
+        trace: false,
+        checkpoints: false,
+        max_work: None,
+        preempt: None,
+    };
     let time = |code: &[u8], counter: Counter| {
         on_cpu(cpu, || {
             let mut machine =
-                flat_machine(code, Mode::Real, Setup { leak: None, counter, work: None })?;
+                flat_machine(code, Mode::Real, Setup { counter, ..Setup::default() })?;
             #[allow(clippy::disallowed_methods)] // A measurement, printed and never used.
             let started = Instant::now();
             let record = record_flat_on(&mut machine, how, &mut VirtualClock::new())?;

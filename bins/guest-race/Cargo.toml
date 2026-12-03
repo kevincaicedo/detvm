@@ -1,0 +1,11 @@
+[package]
+name = "detvm-guest-race"
+description = "Runs inside a detvm guest: two threads that add to one number with no lock"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true

@@ -54,6 +54,20 @@ fi
 # The clock of milestone M3, asked for by name where a check is about its arithmetic.
 exits="--clock exits"
 
+# Whether this host can stop a guest at an exact count of its work (milestone M5): it counts
+# that work, and its KVM has the second part of the patch. A host that counts and cannot
+# stop runs every guest with what is due to it delivered at its next exit, as in M4.
+exact=0
+grep -q '^stops: exact' "$work/host" && exact=1
+# Left unquoted where it is used: no words on a host that stops exactly or does not count.
+events=""
+if [ "$counted" -eq 1 ] && [ "$exact" -eq 0 ]; then
+    events="--events exits"
+    clock="$events"
+    echo "note: this host cannot stop a guest at an exact count of its work. Every guest here"
+    echo "      runs with --events exits, and the checks of milestone M5 are left out."
+fi
+
 # check <name> <expected exit status> <command...>
 # Runs the command with its output on the terminal, and also kept in $output.
 check() {
@@ -135,9 +149,10 @@ check "hello64 runs in long mode" 0 "$detvm" run hello64 --trace $tsc $clock $cp
 said  "hello64 printed its line" '^hello from long mode$'
 check "hello64 is identical over 10 runs" 0 "$detvm" twin hello64 --runs 10 $tsc $clock $cpus
 
-# A guest that never exits cannot be given an interrupt, and until milestone M5 it cannot be
-# stopped at a chosen instruction either. detvm gives up on it after a while of real time
-# and says why (status 2). The guest here is two bytes: a jump to itself.
+# A guest that never exits and has no timer has nothing to wait for and nothing to be
+# stopped for. detvm gives up on it after a while of real time and says why (status 2). The
+# guest here is two bytes: a jump to itself. Milestone M5 can end it by a budget of work,
+# and can interrupt a guest that has a timer: see below.
 printf '\353\376' > "$work/spin"
 check "a guest that spins without an exit is given up on" 2 \
     "$detvm" run "$work/spin" --stall-seconds 2 $tsc $clock $cpus
@@ -149,29 +164,29 @@ if [ "$counted" -eq 1 ]; then
     # W stands in front of every event of a trace. For hello it can be checked by hand against
     # the listing: five instructions before the first `out`, four from each exit to the next.
     # The instruction that causes an exit is finished by the host, and is not in the count.
-    check "hello's trace says how much work came before each exit" 0 "$detvm" run hello --trace $tsc $cpus
+    check "hello's trace says how much work came before each exit" 0 "$detvm" run hello --trace $tsc $events $cpus
     said  "five instructions before the first exit" '^ +0 w=5 rip=0x100b out port=0x3f8 size=1 data=68$'
     said  "four more before the second" '^ +1 w=9 rip=0x100b out '
     said  "eighty-nine in all" '^ +21 w=89 rip=0x100f hlt$'
     # 89 instructions at eight to the nanosecond, and 22 exits at 1000 ns each.
     said  "the clock is the work at its pace and the exits at theirs" \
         "^detvm: the guest's clock reads 0\.000022011 s"
-    check "hello counted in conditional branches" 0 "$detvm" run hello --trace --work branches $tsc $cpus
+    check "hello counted in conditional branches" 0 "$detvm" run hello --trace --work branches $tsc $events $cpus
     said  "one branch before each exit" '^ +21 w=22 rip=0x100f hlt$'
     check "on the clock of M3 nothing is counted" 0 "$detvm" run hello --trace $exits $tsc $cpus
     said  "W reads zero" '^ +21 w=0 rip=0x100f hlt$'
     said  "the clock is the exits alone" "^detvm: the guest's clock reads 0\.000022000 s"
-    check "another pace makes another clock" 0 "$detvm" run hello --pace 1/1 $tsc $cpus
+    check "another pace makes another clock" 0 "$detvm" run hello --pace 1/1 $tsc $events $cpus
     said  "a nanosecond an instruction" "^detvm: the guest's clock reads 0\.000022089 s"
 
     # The guest of experiment E1: a loop around a branch nobody can predict, two long string
     # instructions, and first writes to pages the host has not handed out yet.
-    check "the count guest is identical over 10 runs" 0 "$detvm" twin count --runs 10 $tsc $cpus
+    check "the count guest is identical over 10 runs" 0 "$detvm" twin count --runs 10 $tsc $events $cpus
 
     # The planted leak of M4: the counter also runs while the host works for the guest. It
     # must turn the twin check red (status 1), and E1 too.
     check "planted leak: with the host's work in the count, runs differ" 1 \
-        "$detvm" twin hello --leak host-work $tsc $cpus
+        "$detvm" twin hello --leak host-work $tsc $events $cpus
     said  "the report says the runs did the same after different work" \
         '^  The same exit in both runs, after different amounts of work'
     check "experiment E1 in the small: every round comes to the listing's count" 0 \
@@ -183,8 +198,103 @@ if [ "$counted" -eq 1 ]; then
 else
     # detvm does not pick another clock by itself: a run that was asked to follow the guest's
     # work and cannot is refused (status 2), and the refusal names the way out.
-    check "without a counter detvm refuses the clock that needs one" 2 "$detvm" run hello $tsc $cpus
+    check "without a counter detvm refuses the clock that needs one" 2 "$detvm" run hello $tsc $events $cpus
     said  "the refusal names the other clock" '--clock exits'
+fi
+
+# ---- Milestone M5: a stop at an exact count of work -----------------------------------------
+
+if [ "$exact" -eq 1 ]; then
+    # One instruction at a time. W rises by one for each, and the instruction that calls the
+    # monitor arrives as the exit it is, at the count before it.
+    check "hello, one instruction at a time" 0 "$detvm" step hello --max-steps 7 $tsc $cpus
+    said  "the fifth step is the fifth instruction" '^step +5: w=5 rip=0x100b .* one instruction$'
+    said  "the port write is an exit, and is not counted" '^step +6: w=5 rip=0x100b .* an exit: out port=0x3f8 data=68$'
+    said  "no step shows in the guest's flags" '^step +7: w=6 rip=0x1006 rflags=0x2 '
+
+    # Done-when 1: a guest that spins for ever with interrupts on. The tick guest counts in
+    # a loop of two instructions and never calls the monitor from it. A timer interrupts
+    # it, and the handler prints where: the address the loop was at, and the count.
+    check "a spinning guest is interrupted by its timer" 0 "$detvm" run tick --trace $tsc $cpus
+    if [ "$(grep -c -E '^0000103[68] [0-9a-f]{8}$' "$output")" -eq 8 ]; then
+        echo "ok: eight ticks, each found the loop"
+    else
+        echo "FAILED: the tick guest did not print eight ticks in its loop"
+        failed=1
+    fi
+    said  "the monitor stopped the guest where a tick was due" '^ +[0-9]+ w=[0-9]+ rip=0x103[68] stop$'
+    said  "eight stops, each at an exact count" '^detvm: 8 stops at an exact count of work'
+    check "the tick guest is identical over 8 runs on different cores" 0 \
+        "$detvm" twin tick --runs 8 --out "$work/tick" $tsc $cpus
+    # Before this milestone that guest hung, and it still does when asked to run that way.
+    check "with events at exits the tick guest never gets its tick" 2 \
+        "$detvm" run tick --events exits --stall-seconds 2 $tsc $cpus
+
+    # The exit budget of M0 is now also a budget of work, and it ends a guest that never
+    # exits, at exactly the count asked for (status 3: the guest did not halt).
+    check "a budget of work ends a guest that spins without an exit" 3 \
+        "$detvm" run "$work/spin" --max-work 1000000 $tsc $cpus
+    said  "at exactly the count" '^detvm: on CPU [0-9]+: work limit reached after 0 exits, w=1000000, rip=0x1000'
+    check "a guest ended by its budget is identical over 4 runs" 0 \
+        "$detvm" twin spin-incs --max-work 1000003 --runs 4 $tsc $cpus
+
+    # Done-when 2 and 3 in the small: experiment E2. Stops at counts a seed draws, and at
+    # each the guest's registers against the loop's listing.
+    check "experiment E2 in the small: every stop lands on its count" 0 \
+        "$detvm" stops --stops 300 --gap 50000 $tsc $cpus
+    said  "every loop was exact" '^exact: every stop landed'
+    # Done-when 7 where it is plainest: the stop is made where the counter's interrupt
+    # leaves the guest, and the registers are not the listing's.
+    check "planted leak: a stop without the single steps is not exact" 1 \
+        "$detvm" stops spin-nops --stops 100 --leak no-step --keep 1 $tsc $cpus
+    said  "the experiment says so" '^NOT EXACT'
+    # A margin that is too small is found out by the monitor itself, and never passed over.
+    check "a margin smaller than the skid is reported as a missed stop" 1 \
+        "$detvm" stops spin-nops --stops 100 --margin 8 $tsc $cpus
+    said  "the monitor says which stop it missed" 'one MISSED: asked for at w='
+
+    # Seeded preemption on the tick guest: the seed's points make the timer fire early, so
+    # the ticks find the loop at other counts. The same seed, the same run.
+    check "the tick guest preempted by seed is identical over 4 runs" 0 \
+        "$detvm" twin tick --preempt 2000000 --runs 4 --out "$work/tick-seed0" $tsc $cpus
+    check "the tick guest preempted by another seed" 0 \
+        "$detvm" run tick --preempt 2000000 --seed 1 --out "$work/tick-seed1" $tsc $cpus
+    if ! cmp -s "$work/tick/run-1.console" "$work/tick-seed0/run-1.console" \
+        && ! cmp -s "$work/tick-seed0/run-1.console" "$work/tick-seed1/run-1.console" \
+        && grep -q ' preempt$' "$work/tick-seed0/run-1.trace"; then
+        echo "ok: preemption moved the ticks, and another seed moved them elsewhere"
+    else
+        echo "FAILED: the seed does not decide where the tick guest is preempted"
+        failed=1
+    fi
+    check "a preempted run replays from its record" 0 "$detvm" replay "$work/tick-seed0" --run 3 $cpus
+    said  "the replay is the recorded run" '^identical: the replay is the recorded run'
+
+    # Done-when 7 as the milestone words it: with the steps left out, the twin check turns
+    # red. The guest is the tick guest with forty instructions added to its loop: in a loop
+    # of two the interrupt arrives the same number of instructions late nearly every time.
+    "$detvm" image tick > "$work/tick.bin"
+    {
+        head -c 8 "$work/tick.bin"
+        printf '\142\020'
+        tail -c +11 "$work/tick.bin" | head -c 44
+        printf '\146\103'
+        i=0
+        while [ "$i" -lt 40 ]; do printf '\220'; i=$((i + 1)); done
+        printf '\353\324'
+        tail -c +59 "$work/tick.bin"
+    } > "$work/tick-long"
+    check "the tick guest with a longer loop is identical over 8 runs" 0 \
+        "$detvm" twin "$work/tick-long" --pc --runs 8 $tsc $cpus
+    check "planted leak: without the single steps, runs of it differ" 1 \
+        "$detvm" twin "$work/tick-long" --pc --runs 8 --leak no-step $tsc $cpus
+    said  "the twin check says so" '^DIFFERENT: run [0-9]+ is not run 1'
+elif [ "$counted" -eq 1 ]; then
+    # detvm does not fall back by itself: a run that was asked to stop its guest at exact
+    # counts and cannot is refused (status 2), and the refusal names the way out.
+    check "without the step detvm refuses to stop a guest at exact counts" 2 \
+        "$detvm" run hello $tsc $cpus
+    said  "the refusal says what is missing" 'one instruction at a time'
 fi
 
 # A run is written down with the machine that made it, and replayed from what was written.
@@ -265,7 +375,7 @@ else
     echo "      cannot be shown here. One check is left out."
 fi
 
-# ---- Milestones M1 to M4: Linux -----------------------------------------------------------------
+# ---- Milestones M1 to M5: Linux -----------------------------------------------------------------
 
 if [ -n "$guest" ]; then
     kernel="$guest/vmlinux"
@@ -431,12 +541,63 @@ if [ -n "$guest" ]; then
             # after different work.
             check "three boots on the exit clock agree on W at every exit" 0 \
                 "$detvm" twin --kernel "$kernel" --initrd "$initrd" --runs 3 \
-                $exits --work instructions $cpus
+                $exits --work instructions $events $cpus
             check "three boots counted in conditional branches are identical" 0 \
-                "$detvm" twin --kernel "$kernel" --initrd "$initrd" --runs 3 --work branches $cpus
+                "$detvm" twin --kernel "$kernel" --initrd "$initrd" --runs 3 --work branches $events $cpus
             check "planted leak: with the host's work in the count, two boots differ" 1 \
-                "$detvm" twin --kernel "$kernel" --initrd "$initrd" --leak host-work $cpus
+                "$detvm" twin --kernel "$kernel" --initrd "$initrd" --leak host-work $events $cpus
             said "the boots part at the first exit" '^The runs agree for their first 0 events'
+        fi
+
+        if [ "$exact" -eq 1 ]; then
+            # Milestone M5 on a kernel. Done-when 1: a process that never asks the kernel
+            # for anything shares the one CPU with a sleeper. The sleep ends only if the
+            # kernel's timer interrupts the loop, and the timer fires only if the monitor
+            # stops the guest where the tick is due.
+            check "a spinning process is preempted by the kernel's timer" 0 \
+                "$detvm" boot --kernel "$kernel" --initrd "$initrd" --append detvm.spin $cpus
+            said "the sleeper woke up next to the spinner" '^DETVM-GUEST: the spinner was preempted'
+            said "the monitor stopped the guest at exact counts" '^detvm: [0-9]+ stops at an exact count of work'
+            check "two boots with a spinning process are identical" 0 \
+                "$detvm" twin --kernel "$kernel" --initrd "$initrd" --append detvm.spin $cpus
+            check "with events at exits the spinning process hangs the guest" 2 \
+                "$detvm" boot --kernel "$kernel" --initrd "$initrd" --append detvm.spin \
+                --events exits --stall-seconds 3 $cpus
+
+            # A budget of work ends a boot in the middle, at the same instruction each time.
+            check "two boots ended by a budget of work are identical" 0 \
+                "$detvm" twin --kernel "$kernel" --initrd "$initrd" --max-work 20000000 $cpus
+            said "both ended on the budget" '^detvm: run 2 on CPU [0-9]+: work limit reached after [0-9]+ exits, w=20000000,'
+
+            # Done-when 4 and 5 in the small: seeded preemption, and a program of two
+            # threads with a race. What is left of their shared number says where the
+            # kernel switched between them. `scripts/preempt-seeds.sh` runs a hundred seeds.
+            race="--append detvm.race=300000 --preempt 100000"
+            check "three boots preempted by seed are identical" 0 \
+                "$detvm" twin --kernel "$kernel" --initrd "$initrd" $race --runs 3 \
+                --out "$work/race-a" $cpus
+            check "a boot preempted at other points" 0 \
+                "$detvm" boot --kernel "$kernel" --initrd "$initrd" $race --preempt-seed 1 \
+                --out "$work/race-b" $cpus
+            for run in race-a/run-1 race-a/run-3 race-b/run-1; do
+                grep '^DETVM-GUEST: race ' "$work/$run.console" > "$work/race-$(echo "$run" | tr / -)"
+            done
+            if [ -s "$work/race-race-a-run-1" ] \
+                && cmp -s "$work/race-race-a-run-1" "$work/race-race-a-run-3" \
+                && ! cmp -s "$work/race-race-a-run-1" "$work/race-race-b-run-1"; then
+                echo "ok: the race ends the same for one seed ($(tr -d '\r' < "$work/race-race-a-run-1")) and otherwise for another ($(tr -d '\r' < "$work/race-race-b-run-1"))"
+            else
+                echo "FAILED: the race does not follow the seed of the preemption"
+                cat "$work"/race-race-*
+                failed=1
+            fi
+            check "a preempted boot replays from its record" 0 "$detvm" replay "$work/race-a" --run 2 $cpus
+            said  "the replay is the recorded boot" '^identical: the replay is the recorded run'
+
+            # Done-when 7 on the whole kernel.
+            check "planted leak: without the single steps, two preempted boots differ" 1 \
+                "$detvm" twin --kernel "$kernel" --initrd "$initrd" $race --leak no-step $cpus
+            said "the report says where the boots part" '^The runs agree for their first [0-9]+ events'
         fi
     else
         # On the host's counter two boots differ, as they did before M3.

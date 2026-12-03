@@ -37,9 +37,16 @@ fn run_image(
         let offered = Kvm::open()?.supported_cpuid()?;
         // These tests are about what the CPU is, not about how far the guest got: nothing
         // is counted, and the clock is the one that only exits move.
-        let setup = Setup { leak, counter: Counter::best_here()?, work: None };
+        let setup = Setup { leak, counter: Counter::best_here()?, ..Setup::default() };
         let mut machine = flat_machine(&image, mode, setup)?;
-        let how = Recording { max_exits: BUDGET, burst: BURST, trace: true, checkpoints: true };
+        let how = Recording {
+            max_exits: BUDGET,
+            burst: BURST,
+            trace: true,
+            checkpoints: true,
+            max_work: None,
+            preempt: None,
+        };
         let record = record_flat(&mut machine, how)?;
         Ok((record, machine.host, offered))
     })
@@ -362,7 +369,7 @@ fn ready_after_a_register_read(code: &[u8], fault: bool) -> bool {
     let code = code.to_vec();
     on_cpu(cores()[0], move || {
         let mut machine = flat_machine(&code, Mode::Real, Setup::best_here()?)?;
-        match machine.vcpu.run()? {
+        match machine.vcpu.run(None)? {
             (_, Exit::MsrRead { mut reply, .. }) if fault => reply.fault(),
             (_, Exit::MsrRead { mut reply, .. }) => reply.value(0),
             other => panic!("expected a read of a register, got {other:?}"),

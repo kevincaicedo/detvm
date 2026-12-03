@@ -17,5 +17,9 @@ detvm-boot.workspace = true
 libc.workspace = true
 detvm-progress.workspace = true
 
+[dev-dependencies]
+# The devices of a PC, for the tests of a guest that a timer interrupts.
+detvm-devices.workspace = true
+
 [lints]
 workspace = true

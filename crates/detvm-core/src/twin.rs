@@ -20,7 +20,9 @@ use std::fmt;
 use crate::clock::Clock;
 use crate::devices::Board;
 use crate::exit::{Regs, StatePart, Vcpu};
-use crate::machine::{Stop, run_counted};
+use crate::machine::{Limits, Stop, run_limited};
+use crate::preempt::Preemption;
+use crate::seed::Seed;
 use crate::trace::{Trace, TraceEvent};
 
 /// A BLAKE3 hash.
@@ -55,15 +57,18 @@ impl From<&StatePart> for PartHash {
     }
 }
 
-/// Every piece of the machine's state: the CPU's first, then the clock, then the devices'.
+/// Every piece of the machine's state: the CPU's first, then the clock, then the devices',
+/// and last the points of seeded preemption still to come, in a run that has them.
 fn machine_state<V: Vcpu, B: Board, C: Clock>(
     vcpu: &V,
     board: &B,
     clock: &C,
+    preemption: Option<&Preemption>,
 ) -> Result<Vec<StatePart>, V::Error> {
     let mut parts = vcpu.state()?;
     parts.push(clock.state());
     parts.extend(board.state());
+    parts.extend(preemption.map(Preemption::state));
     Ok(parts)
 }
 
@@ -94,7 +99,7 @@ impl Checkpoint {
         exits: u64,
         events: usize,
     ) -> Result<Self, V::Error> {
-        Ok(Self::of(&machine_state(vcpu, board, clock)?, exits, events, vcpu.work()))
+        Ok(Self::of(&machine_state(vcpu, board, clock, None)?, exits, events, vcpu.work()))
     }
 
     /// The hashes of `parts`, the pieces of a machine's state.
@@ -192,6 +197,15 @@ impl RunRecord {
     }
 }
 
+/// Seeded preemption for a run: see [`Preemption`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Preempt {
+    /// The seed the points are drawn from.
+    pub seed: Seed,
+    /// How far apart they are on average, in units of the guest's work.
+    pub mean_gap: u64,
+}
+
 /// How [`record`] should run a guest.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Recording {
@@ -204,6 +218,21 @@ pub struct Recording {
     pub trace: bool,
     /// Take a state hash at every stop.
     pub checkpoints: bool,
+    /// The most work the guest may do, counted since the machine was created. The run ends
+    /// there with [`Stop::WorkLimit`]. This is the budget that ends a guest which never
+    /// exits. See [`Limits::max_work`] for what a CPU makes of it.
+    pub max_work: Option<u64>,
+    /// Seeded preemption, when the run should have it.
+    pub preempt: Option<Preempt>,
+}
+
+impl Recording {
+    /// A run of at most `max_exits` exits that keeps its trace and takes a state hash
+    /// every `burst` exits, with no budget of work and no preemption.
+    #[must_use]
+    pub const fn every(max_exits: u64, burst: u64) -> Self {
+        Self { max_exits, burst, trace: true, checkpoints: true, max_work: None, preempt: None }
+    }
 }
 
 /// Runs a guest from where it stands to its stop, in bursts, and collects the record.
@@ -225,21 +254,27 @@ pub fn record<V: Vcpu, B: Board, C: Clock>(
     mut after_burst: impl FnMut(&B),
 ) -> Result<RunRecord, V::Error> {
     let mut trace = if how.trace { Trace::new() } else { Trace::off() };
+    let mut preemption = how.preempt.map(|plan| Preemption::new(plan.seed, plan.mean_gap));
     let mut checkpoints = Vec::new();
     let mut exits = 0u64;
     let stop = loop {
-        let budget = how.burst.max(1).min(how.max_exits - exits);
-        let (stop, ran) = run_counted(vcpu, board, clock, &mut trace, budget)?;
+        let limits = Limits {
+            max_exits: how.burst.max(1).min(how.max_exits - exits),
+            max_work: how.max_work,
+            preemption: preemption.as_mut(),
+        };
+        let (stop, ran) = run_limited(vcpu, board, clock, &mut trace, limits)?;
         exits += ran;
         after_burst(board);
         if stop != Stop::ExitLimit || exits >= how.max_exits {
             break stop;
         }
         if how.checkpoints {
-            checkpoints.push(Checkpoint::take(vcpu, board, clock, exits, trace.len())?);
+            let state = machine_state(vcpu, board, clock, preemption.as_ref())?;
+            checkpoints.push(Checkpoint::of(&state, exits, trace.len(), vcpu.work()));
         }
     };
-    let end_state = machine_state(vcpu, board, clock)?;
+    let end_state = machine_state(vcpu, board, clock, preemption.as_ref())?;
     Ok(RunRecord {
         stop,
         exits,
@@ -734,7 +769,14 @@ mod tests {
 
     #[test]
     fn recording_takes_a_checkpoint_after_every_burst() {
-        let how = Recording { max_exits: 100, burst: 2, trace: true, checkpoints: true };
+        let how = Recording {
+            max_exits: 100,
+            burst: 2,
+            trace: true,
+            checkpoints: true,
+            max_work: None,
+            preempt: None,
+        };
         let (record, stops) = record_script(b"hello", how);
 
         // Five bytes and a halt are six exits: bursts of two stop after 2, 4 and 6. The run
@@ -756,7 +798,14 @@ mod tests {
 
     #[test]
     fn recording_stops_at_the_exit_limit() {
-        let how = Recording { max_exits: 3, burst: 2, trace: false, checkpoints: true };
+        let how = Recording {
+            max_exits: 3,
+            burst: 2,
+            trace: false,
+            checkpoints: true,
+            max_work: None,
+            preempt: None,
+        };
         let (record, _) = record_script(b"hello", how);
         assert_eq!(record.stop, Stop::ExitLimit);
         assert_eq!(record.exits, 3);
@@ -767,7 +816,14 @@ mod tests {
 
     #[test]
     fn two_recordings_of_one_script_are_identical_and_another_script_is_not() {
-        let how = Recording { max_exits: 100, burst: 2, trace: true, checkpoints: true };
+        let how = Recording {
+            max_exits: 100,
+            burst: 2,
+            trace: true,
+            checkpoints: true,
+            max_work: None,
+            preempt: None,
+        };
         let (a, _) = record_script(b"hello", how);
         let (b, _) = record_script(b"hello", how);
         let (c, _) = record_script(b"hellp", how);
@@ -847,7 +903,14 @@ mod tests {
             Step::Work(4),
             Step::exit(0x100f, ExitKind::Hlt),
         ];
-        let how = Recording { max_exits: 100, burst: 1, trace: true, checkpoints: true };
+        let how = Recording {
+            max_exits: 100,
+            burst: 1,
+            trace: true,
+            checkpoints: true,
+            max_work: None,
+            preempt: None,
+        };
         let run = |steps: Vec<Step>| {
             let mut clock = VirtualClock::on_work(Pace::new(1, 4), 100);
             record(&mut ScriptedVcpu::new(steps), &mut FirstBoard::new(), &mut clock, how, |_| {})

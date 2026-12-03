@@ -5,6 +5,7 @@ use std::fmt;
 use crate::clock::{Clock, TSC_HZ};
 use crate::devices::Board;
 use crate::exit::{Exit, Vcpu};
+use crate::preempt::Preemption;
 use crate::trace::{ExitKind, Trace, TraceEvent};
 
 /// Why a run ended.
@@ -42,6 +43,10 @@ pub enum Stop {
     /// The guest used up the exit budget it was given. The run can be continued by calling
     /// [`run`] again.
     ExitLimit,
+    /// The guest did all the work it was given. On a CPU that stops at a chosen W the guest
+    /// stands at exactly that W, whether it ever exits or not. The run can be continued
+    /// with a larger budget.
+    WorkLimit,
 }
 
 impl fmt::Display for Stop {
@@ -64,6 +69,7 @@ impl fmt::Display for Stop {
             }
             Self::Unhandled { reason } => write!(f, "unhandled exit (reason {reason})"),
             Self::ExitLimit => f.write_str("exit limit reached"),
+            Self::WorkLimit => f.write_str("work limit reached"),
         }
     }
 }
@@ -78,33 +84,68 @@ enum Next {
     Stop(Stop),
 }
 
+/// What a run may use up, and what is done to its guest on the way.
+#[derive(Debug)]
+pub struct Limits<'a> {
+    /// The most exits the guest may cause in this call. The run then ends with
+    /// [`Stop::ExitLimit`].
+    pub max_exits: u64,
+    /// The W at which the run ends with [`Stop::WorkLimit`], counted like the CPU counts
+    /// it: since the machine was created. A CPU that stops at a chosen W ends the run at
+    /// exactly this count. Any other ends it at the first exit at or after the count, and
+    /// not at all when the guest never exits.
+    pub max_work: Option<u64>,
+    /// Seeded preemption, when the run has it. Only a CPU that stops at a chosen W reaches
+    /// its points.
+    pub preemption: Option<&'a mut Preemption>,
+}
+
+impl Limits<'_> {
+    /// At most `max_exits` exits, any amount of work, and no preemption.
+    #[must_use]
+    pub fn exits(max_exits: u64) -> Self {
+        Self { max_exits, max_work: None, preemption: None }
+    }
+}
+
 /// Runs the guest until it stops, or until it has caused `max_exits` exits.
 ///
-/// Each trip round the loop has four steps:
+/// Each trip round the loop has five steps:
 ///
 /// 1. **Deliver.** The board catches up with the clock. If its interrupt controller wants the
 ///    CPU and the guest can take an interrupt, the interrupt is injected. If the guest cannot,
 ///    the CPU is asked to exit as soon as it can.
-/// 2. **Run.** The guest executes until its next exit.
-/// 3. **Count.** The CPU says how much work the guest has done, and the clock is told of
-///    that and of the exit. Then the board catches up again. With a virtual clock this is
-///    the only way time moves while the guest is busy, so the time at every exit follows
-///    from the guest's own past.
-/// 4. **Handle.** Port accesses go to the board, and so do accesses to addresses that no
+/// 2. **Aim.** The loop works out the W at which the next thing is due that the guest does
+///    not cause itself: the board's next timed event, by the clock's own arithmetic read
+///    backwards, a point of seeded preemption, the end of a budget of work. The CPU is told
+///    to stop there. The answer holds until the next exit, which moves the clock, so it is
+///    worked out again on every trip.
+/// 3. **Run.** The guest executes until its next exit, or until its work reaches that W.
+/// 4. **Count.** The CPU says how much work the guest has done, and the clock is told of
+///    that, and of the exit if there was one. Then the board catches up again. With a
+///    virtual clock this is the only way time moves while the guest is busy, so the time at
+///    every exit and every stop follows from the guest's own past.
+/// 5. **Handle.** Port accesses go to the board, and so do accesses to addresses that no
 ///    memory backs and to model-specific registers the host leaves to us. A read of the
 ///    time-stamp counter is answered from the clock. A halt jumps to the next thing that can
-///    wake the guest, and ends the run when nothing can.
+///    wake the guest, and ends the run when nothing can. A stop at a chosen W needs no
+///    handling: the next trip delivers what came due.
 ///
-/// Every exit and every injection is added to `trace`.
+/// Every exit, every injection and every stop is added to `trace`.
 ///
 /// The loop reads no clock but `clock`, and decides nothing by anything else. A host signal
-/// that interrupts the CPU is not counted and changes nothing: the clock is not told, and the
-/// work the guest did up to that moment is not looked at before its next exit.
+/// that interrupts the CPU is not counted and changes nothing: the clock is not told, and
+/// how far the guest had got at that moment reaches nothing the guest can see.
+///
+/// **A CPU that cannot stop at a chosen W** skips step 2: see [`Vcpu::stops_at_work`]. The
+/// guest then runs from exit to exit, whatever came due in between is delivered at the
+/// later exit, and a guest that spins without ever exiting is never interrupted. That is
+/// still deterministic. It is what every host did before milestone M5, and what a host
+/// without hardware counters still does.
 ///
 /// The budget counts exits, which the guest's own instructions decide. Returning
-/// [`Stop::ExitLimit`] loses nothing: call `run` again to go on. A guest that spins without
-/// ever exiting cannot be stopped this way. That needs a way to interrupt the guest at a
-/// chosen instruction, which arrives with milestone M5.
+/// [`Stop::ExitLimit`] loses nothing: call `run` again to go on. [`run_limited`] can also
+/// end a run by the guest's work, which stops a guest that never exits.
 ///
 /// # Errors
 ///
@@ -133,29 +174,70 @@ pub fn run_counted<V: Vcpu, B: Board, C: Clock>(
     trace: &mut Trace,
     max_exits: u64,
 ) -> Result<(Stop, u64), V::Error> {
+    run_limited(vcpu, board, clock, trace, Limits::exits(max_exits))
+}
+
+/// [`run_counted`] with every limit a run can have: see [`Limits`].
+///
+/// # Errors
+///
+/// As for [`run`].
+pub fn run_limited<V: Vcpu, B: Board, C: Clock>(
+    vcpu: &mut V,
+    board: &mut B,
+    clock: &mut C,
+    trace: &mut Trace,
+    mut limits: Limits<'_>,
+) -> Result<(Stop, u64), V::Error> {
     let mut exits = 0u64;
     loop {
-        if exits == max_exits {
+        if exits == limits.max_exits {
             return Ok((Stop::ExitLimit, exits));
+        }
+        if limits.max_work.is_some_and(|max_work| vcpu.work() >= max_work) {
+            return Ok((Stop::WorkLimit, exits));
         }
 
         board.advance(clock.now_ns());
         deliver_interrupt(vcpu, board, trace)?;
 
-        let (work, exit) = vcpu.run()?;
+        let stop_at = where_to_stop(vcpu, board, clock, &limits);
+        let (work, exit) = vcpu.run(stop_at)?;
         // The time at which this exit is handled. A host interruption is no exit of the
-        // guest's, so it does not move the clock.
-        let now_ns = if matches!(exit, Exit::Interrupted) {
-            clock.now_ns()
-        } else {
-            clock.exit_taken(work);
-            let now_ns = clock.now_ns();
-            board.advance(now_ns);
-            now_ns
+        // guest's, and neither is a stop the monitor asked for: the first moves nothing,
+        // the second moves the clock by the guest's work alone.
+        let now_ns = match exit {
+            Exit::Interrupted | Exit::WorkReached => clock.now_ns(),
+            _ => {
+                clock.exit_taken(work);
+                let now_ns = clock.now_ns();
+                board.advance(now_ns);
+                now_ns
+            }
         };
         let (kind, next) = match exit {
             // The host interrupted us. The guest saw nothing, so neither does the trace.
             Exit::Interrupted => continue,
+            // The guest stands at the W the loop aimed for. The clock learns of the work,
+            // and the next trip round the loop finds what is due there: a timer's
+            // interrupt, the end of the budget.
+            Exit::WorkReached => {
+                clock.work_reached(work);
+                let preempted =
+                    limits.preemption.as_deref_mut().is_some_and(|points| points.reached_at(work));
+                record(
+                    vcpu,
+                    trace,
+                    if preempted { ExitKind::Preempted } else { ExitKind::Stopped },
+                )?;
+                // A point of seeded preemption: the time up to the guest's next timer
+                // deadline passes at once, as it does when the guest halts. With no
+                // deadline to jump to, the point passes and nothing happens.
+                if preempted && let Some(deadline) = board.next_deadline_ns() {
+                    clock.wait_until(deadline);
+                }
+                continue;
+            }
             Exit::InterruptWindow => (ExitKind::InterruptWindow, Next::Resume),
             Exit::PortOut { port, size, data } => {
                 for item in data.chunks(item_len(size)) {
@@ -237,6 +319,34 @@ pub fn run_counted<V: Vcpu, B: Board, C: Clock>(
     }
 }
 
+/// Step 2 of the loop: the W at which the CPU should stop if the guest does not exit first.
+/// It is the earliest of three: the W at which the board's next timed event is due, the
+/// next point of seeded preemption, and the end of the budget of work. `None` when there is
+/// nothing to stop for, or when this CPU cannot stop at a chosen W.
+///
+/// Whatever it answers is greater than the W the guest stands at, so a run always gets
+/// somewhere.
+fn where_to_stop<V: Vcpu, B: Board, C: Clock>(
+    vcpu: &V,
+    board: &B,
+    clock: &mut C,
+    limits: &Limits<'_>,
+) -> Option<u64> {
+    if !vcpu.stops_at_work() {
+        return None;
+    }
+    let now_ns = clock.now_ns();
+    // An event whose time has come was handled when the board caught up, a moment ago. A
+    // board that still names such a time is not waited for: its event goes out at the next
+    // exit, as on a CPU that cannot stop.
+    let timed = board
+        .next_deadline_ns()
+        .filter(|deadline| *deadline > now_ns)
+        .and_then(|deadline| clock.work_at(deadline));
+    let preempted = limits.preemption.as_ref().map(|points| points.next_at());
+    [timed, preempted, limits.max_work].into_iter().flatten().filter(|at| *at > vcpu.work()).min()
+}
+
 /// Step 1 of the loop: hand the guest the interrupt its controller is holding, or arrange to
 /// be told when it can take one.
 fn deliver_interrupt<V: Vcpu, B: Board>(
@@ -310,6 +420,7 @@ mod tests {
     use crate::devices::{COM1, FirstBoard, PortIo};
     use crate::msr;
     use crate::scripted::{ScriptEnded, ScriptedVcpu, Step};
+    use crate::seed::Seed;
     use crate::work::Pace;
 
     fn out(rip: u64, port: u16, data: &[u8]) -> Step {
@@ -819,7 +930,7 @@ mod tests {
         // as KVM does. Hand it one by force.
         let mut vcpu =
             ScriptedVcpu::new(vec![Step::Interrupts { on: true }, faulting_read(0x2000)]);
-        match vcpu.run() {
+        match vcpu.run(None) {
             Ok((_, Exit::MsrRead { mut reply, .. })) => reply.fault(),
             other => panic!("expected a register read, got {other:?}"),
         }
@@ -831,7 +942,7 @@ mod tests {
         // A read that is answered with a value leaves the CPU ready.
         let read = Step::exit(0x2000, ExitKind::MsrRead { index: 0x8b, value: None });
         let mut vcpu = ScriptedVcpu::new(vec![Step::Interrupts { on: true }, read]);
-        match vcpu.run() {
+        match vcpu.run(None) {
             Ok((_, Exit::MsrRead { mut reply, .. })) => reply.value(7),
             other => panic!("expected a register read, got {other:?}"),
         }
@@ -1077,9 +1188,10 @@ mod tests {
             Step::Interrupts { on: true },
             Step::Work(PERIOD / 2),
             out(0x1000, COM1, b"a"),
-            // The tick comes due somewhere in this stretch. Nobody is there to see it: the
-            // guest is delivered its tick at its next exit, late, and at the same exit in
-            // every run. Stopping the guest at the exact point is milestone M5.
+            // The tick comes due somewhere in this stretch. This CPU cannot be stopped
+            // there, so nobody sees it: the guest is delivered its tick at its next exit,
+            // late, and at the same exit in every run. A CPU that stops at a chosen W
+            // delivers it at the exact point: see the tests further down.
             Step::Work(PERIOD),
             out(0x1001, COM1, b"b"),
             Step::Work(10),
@@ -1157,5 +1269,351 @@ mod tests {
         assert_eq!(replayed, trace);
         assert_eq!(replay_ended_at, ended_at);
         assert_eq!(trace.events().iter().map(|event| event.work).collect::<Vec<_>>(), [5, 9, 13]);
+    }
+
+    // ---- Stopping at an exact W -------------------------------------------------------------
+
+    /// What a run on a CPU that stops at a chosen W left behind.
+    struct Stopped {
+        stop: Stop,
+        exits: u64,
+        trace: Trace,
+        clock: VirtualClock,
+        /// What the clock read when the run ended.
+        now_ns: u64,
+        vcpu: ScriptedVcpu,
+    }
+
+    /// Runs `steps` on a CPU that stops at a chosen W, with the timer board and `clock`.
+    fn run_stopping(steps: Vec<Step>, mut clock: VirtualClock, limits: Limits<'_>) -> Stopped {
+        let mut vcpu = ScriptedVcpu::new(steps).stopping();
+        let mut board = TimerBoard::new();
+        let mut trace = Trace::new();
+        let (stop, exits) = run_limited(&mut vcpu, &mut board, &mut clock, &mut trace, limits)
+            .expect("the script is long enough");
+        let now_ns = clock.now_ns();
+        Stopped { stop, exits, trace, clock, now_ns, vcpu }
+    }
+
+    /// A clock on which one unit of work is one nanosecond and an exit is none: `PERIOD`
+    /// units of work make one timer period.
+    fn work_clock() -> VirtualClock {
+        VirtualClock::on_work(Pace::new(1, 1), 0)
+    }
+
+    fn lines(trace: &Trace) -> Vec<String> {
+        trace.events().iter().map(ToString::to_string).collect()
+    }
+
+    #[test]
+    fn a_guest_that_computes_gets_its_tick_at_the_exact_work() {
+        // The guest of the test above, on a CPU that can be stopped. The tick comes due in
+        // the middle of the long stretch, and that is where it goes in.
+        let ran = run_stopping(
+            vec![
+                Step::Interrupts { on: true },
+                Step::Work(PERIOD / 2),
+                out(0x1000, COM1, b"a"),
+                Step::Work(PERIOD),
+                out(0x1001, COM1, b"b"),
+                Step::Work(10),
+                out(0x1002, COM1, b"c"),
+                Step::Interrupts { on: false },
+                hlt(0x3000),
+            ],
+            work_clock(),
+            Limits::exits(100),
+        );
+        assert_eq!(ran.stop, Stop::Halted);
+        assert_eq!(
+            lines(&ran.trace),
+            [
+                "w=2000000 rip=0x1000 out port=0x3f8 size=1 data=61",
+                // Not an exit: the monitor stopped the guest where the tick was due.
+                "w=4000000 rip=0x1000 stop",
+                "w=4000000 rip=0x1000 inject vector=0x30",
+                "w=6000000 rip=0x1001 out port=0x3f8 size=1 data=62",
+                "w=6000010 rip=0x1002 out port=0x3f8 size=1 data=63",
+                "w=6000010 rip=0x3000 hlt",
+            ]
+        );
+        // Four exits. The stop is none.
+        assert_eq!(ran.exits, 4);
+        assert_eq!(ran.clock.exits(), 4);
+    }
+
+    #[test]
+    fn a_guest_that_never_exits_is_interrupted_at_every_tick() {
+        // The guest that hung every monitor before this one: interrupts on, and a loop with
+        // no exit in it.
+        let ran = run_stopping(
+            vec![
+                Step::Interrupts { on: true },
+                Step::Work(3 * PERIOD + 5),
+                Step::Interrupts { on: false },
+                hlt(0x3000),
+            ],
+            work_clock(),
+            Limits::exits(100),
+        );
+        assert_eq!(ran.stop, Stop::Halted);
+        assert_eq!(ran.vcpu.injected(), [VECTOR, VECTOR, VECTOR]);
+        let ticks: Vec<u64> = ran
+            .trace
+            .events()
+            .iter()
+            .filter(|event| event.kind == ExitKind::Injected { vector: VECTOR })
+            .map(|event| event.work)
+            .collect();
+        assert_eq!(ticks, [PERIOD, 2 * PERIOD, 3 * PERIOD]);
+        assert_eq!(ran.trace.counts().get("stop"), Some(&3));
+        assert_eq!(ran.exits, 1);
+    }
+
+    #[test]
+    fn the_work_a_tick_is_due_at_moves_with_every_exit() {
+        // The default clock: a nanosecond for every eight instructions, 1,000 for an exit.
+        // Three exits are worth 3,000 ns, so the tick at 4 ms is due 24,000 instructions
+        // sooner than it would be without them.
+        let ran = run_stopping(
+            vec![
+                Step::Interrupts { on: true },
+                out(0x1000, COM1, b"a"),
+                out(0x1001, COM1, b"b"),
+                out(0x1002, COM1, b"c"),
+                Step::Work(40_000_000),
+                Step::Interrupts { on: false },
+                hlt(0x3000),
+            ],
+            VirtualClock::on_work(Pace::new(1, 8), 1_000),
+            Limits::exits(100),
+        );
+        assert_eq!(ran.stop, Stop::Halted);
+        let stop = ran
+            .trace
+            .events()
+            .iter()
+            .find(|event| event.kind == ExitKind::Stopped)
+            .expect("the guest was stopped");
+        assert_eq!(stop.work, 8 * (PERIOD - 3_000));
+    }
+
+    #[test]
+    fn a_tick_that_comes_due_with_interrupts_off_goes_in_when_they_come_on() {
+        let ran = run_stopping(
+            vec![
+                Step::Interrupts { on: false },
+                Step::Work(PERIOD + 100),
+                // The guest executes `sti`. The CPU reports the open window.
+                Step::Interrupts { on: true },
+                Step::exit(0x2003, ExitKind::InterruptWindow),
+                out(0x2004, COM1, b"a"),
+                Step::Interrupts { on: false },
+                hlt(0x2005),
+            ],
+            work_clock(),
+            Limits::exits(100),
+        );
+        assert_eq!(ran.stop, Stop::Halted);
+        assert_eq!(
+            lines(&ran.trace),
+            [
+                // The tick is due here, and the guest cannot take it.
+                "w=4000000 rip=0x0 stop",
+                // Where it can is the guest's own doing, so it is the same in every run.
+                "w=4000100 rip=0x2003 interrupt-window",
+                "w=4000100 rip=0x2003 inject vector=0x30",
+                "w=4000100 rip=0x2004 out port=0x3f8 size=1 data=61",
+                "w=4000100 rip=0x2005 hlt",
+            ]
+        );
+        assert_eq!(ran.vcpu.window_requests(), [true, false]);
+    }
+
+    #[test]
+    fn host_interruptions_do_not_move_a_stop() {
+        let quiet = run_stopping(
+            vec![
+                Step::Interrupts { on: true },
+                Step::Work(2 * PERIOD + 7),
+                out(0x1000, COM1, b"a"),
+                Step::Interrupts { on: false },
+                hlt(0x3000),
+            ],
+            work_clock(),
+            Limits::exits(100),
+        );
+        // The same work, cut up by the host: before the first tick, on it, between the two.
+        let noisy = run_stopping(
+            vec![
+                Step::Interrupts { on: true },
+                Step::Work(PERIOD - 1),
+                Step::Interrupted,
+                Step::Work(1),
+                Step::Interrupted,
+                Step::Interrupted,
+                Step::Work(5),
+                Step::Interrupted,
+                Step::Work(PERIOD + 2),
+                out(0x1000, COM1, b"a"),
+                Step::Interrupts { on: false },
+                hlt(0x3000),
+            ],
+            work_clock(),
+            Limits::exits(100),
+        );
+        assert_eq!(noisy.trace.events(), quiet.trace.events());
+        assert_eq!(noisy.vcpu.injected(), [VECTOR, VECTOR]);
+        assert_eq!(noisy.now_ns, quiet.now_ns);
+    }
+
+    #[test]
+    fn a_budget_of_work_ends_a_guest_that_never_exits() {
+        let steps = vec![Step::Work(1_000_000)];
+        let mut vcpu = ScriptedVcpu::new(steps).stopping();
+        let mut board = FirstBoard::new();
+        let mut clock = work_clock();
+        let mut trace = Trace::new();
+        let limits =
+            |max_work| Limits { max_exits: 100, max_work: Some(max_work), preemption: None };
+
+        let first = run_limited(&mut vcpu, &mut board, &mut clock, &mut trace, limits(600));
+        assert_eq!(first, Ok((Stop::WorkLimit, 0)));
+        assert_eq!(vcpu.work(), 600);
+        assert_eq!(clock.now_ns(), 600);
+        // The run can go on with a larger budget, and ends as exactly again.
+        let second = run_limited(&mut vcpu, &mut board, &mut clock, &mut trace, limits(900));
+        assert_eq!(second, Ok((Stop::WorkLimit, 0)));
+        assert_eq!(lines(&trace), ["w=600 rip=0x0 stop", "w=900 rip=0x0 stop"]);
+        // A budget that is used up already ends the run before the guest moves.
+        let third = run_limited(&mut vcpu, &mut board, &mut clock, &mut trace, limits(900));
+        assert_eq!(third, Ok((Stop::WorkLimit, 0)));
+        assert_eq!(trace.len(), 2);
+    }
+
+    #[test]
+    fn a_cpu_that_cannot_stop_ends_on_its_budget_at_the_next_exit() {
+        let steps = vec![
+            Step::Work(500),
+            out(0x1000, COM1, b"a"),
+            Step::Work(500),
+            out(0x1001, COM1, b"b"),
+            Step::Work(500),
+            hlt(0x1002),
+        ];
+        let mut vcpu = ScriptedVcpu::new(steps);
+        let mut trace = Trace::new();
+        let limits = Limits { max_exits: 100, max_work: Some(600), preemption: None };
+        let stop =
+            run_limited(&mut vcpu, &mut FirstBoard::new(), &mut work_clock(), &mut trace, limits);
+        // Past the budget, at the first exit after it. Later than asked, and the same in
+        // every run.
+        assert_eq!(stop, Ok((Stop::WorkLimit, 2)));
+        assert_eq!(vcpu.work(), 1_000);
+    }
+
+    #[test]
+    fn a_run_with_stops_replays_to_the_same_trace() {
+        let record = |vcpu: ScriptedVcpu| {
+            let mut vcpu = vcpu;
+            let mut clock = work_clock();
+            let mut trace = Trace::new();
+            let stop = run(&mut vcpu, &mut TimerBoard::new(), &mut clock, &mut trace, 100);
+            assert_eq!(stop, Ok(Stop::Halted));
+            trace
+        };
+        // The guest keeps its interrupts off: a trace does not say when a guest turns them
+        // on, so a replay could not take the ticks. The stops are there all the same, one
+        // at every tick that came due.
+        let steps = vec![
+            Step::Work(PERIOD / 2),
+            out(0x1000, COM1, b"a"),
+            Step::Work(2 * PERIOD),
+            out(0x1001, COM1, b"b"),
+            hlt(0x3000),
+        ];
+        let trace = record(ScriptedVcpu::new(steps).stopping());
+        assert_eq!(trace.counts().get("stop"), Some(&2));
+        assert_eq!(trace.len(), 5);
+        // The trace says where the guest was stopped, so its replay can be stopped there.
+        let replayed = record(ScriptedVcpu::replay(&trace));
+        assert_eq!(replayed, trace);
+    }
+
+    // ---- Seeded preemption ------------------------------------------------------------------
+
+    /// Runs a guest that spins for `work` with interrupts on, with points of preemption from
+    /// `seed`, a thousand units of work apart on average.
+    fn preempted_guest(seed: u64, work: u64) -> Stopped {
+        let mut points = Preemption::new(Seed(seed), 1_000);
+        run_stopping(
+            vec![
+                Step::Interrupts { on: true },
+                Step::Work(work),
+                Step::Interrupts { on: false },
+                hlt(0x3000),
+            ],
+            work_clock(),
+            Limits { max_exits: 100, max_work: None, preemption: Some(&mut points) },
+        )
+    }
+
+    #[test]
+    fn a_point_of_preemption_makes_the_timer_fire_there() {
+        let ran = preempted_guest(1, 10_000);
+        assert_eq!(ran.stop, Stop::Halted);
+        let events = ran.trace.events();
+        let points: Vec<usize> =
+            (0..events.len()).filter(|&at| events[at].kind == ExitKind::Preempted).collect();
+        assert!(points.len() >= 5, "ten thousand units of work hold about ten points");
+        for &at in &points {
+            // The tick goes in at the very W of the point: the time up to the timer's
+            // deadline passed at once.
+            assert_eq!(events[at + 1].kind, ExitKind::Injected { vector: VECTOR });
+            assert_eq!(events[at + 1].work, events[at].work);
+        }
+        // No tick came due by work alone: ten thousand units are far less than a period.
+        assert_eq!(ran.trace.counts().get("stop"), None);
+        // Each point skipped to the next tick, so the clock stands at as many periods.
+        assert_eq!(ran.now_ns / PERIOD, points.len() as u64);
+        assert_eq!(ran.clock.work(), 10_000);
+    }
+
+    #[test]
+    fn the_seed_decides_where_the_guest_is_preempted() {
+        let first = preempted_guest(1, 10_000);
+        let again = preempted_guest(1, 10_000);
+        let other = preempted_guest(2, 10_000);
+        assert_eq!(first.trace.events(), again.trace.events());
+        assert_ne!(first.trace.events(), other.trace.events());
+    }
+
+    #[test]
+    fn a_point_with_no_timer_to_fire_passes_and_nothing_happens() {
+        let mut points = Preemption::new(Seed(1), 1_000);
+        let mut vcpu = ScriptedVcpu::new(vec![Step::Work(5_000), hlt(0x1000)]).stopping();
+        let mut clock = work_clock();
+        let mut trace = Trace::new();
+        let limits = Limits { max_exits: 100, max_work: None, preemption: Some(&mut points) };
+        // M0's board has no timer.
+        let stop = run_limited(&mut vcpu, &mut FirstBoard::new(), &mut clock, &mut trace, limits);
+        assert_eq!(stop, Ok((Stop::Halted, 1)));
+        assert!(trace.counts().get("preempt").is_some_and(|count| *count >= 2));
+        assert_eq!(trace.counts().get("inject"), None);
+        assert_eq!(clock.warp_ns(), 0);
+        assert_eq!(clock.now_ns(), 5_000);
+    }
+
+    #[test]
+    fn a_cpu_that_cannot_stop_reaches_no_point_of_preemption() {
+        let mut points = Preemption::new(Seed(1), 1_000);
+        let mut vcpu = ScriptedVcpu::new(vec![Step::Work(5_000), hlt(0x1000)]);
+        let mut trace = Trace::new();
+        let limits = Limits { max_exits: 100, max_work: None, preemption: Some(&mut points) };
+        let stop =
+            run_limited(&mut vcpu, &mut FirstBoard::new(), &mut work_clock(), &mut trace, limits);
+        assert_eq!(stop, Ok((Stop::Halted, 1)));
+        assert_eq!(trace.len(), 1);
+        assert_eq!(points.reached(), 0);
     }
 }

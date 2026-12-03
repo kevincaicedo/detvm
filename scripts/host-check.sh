@@ -71,6 +71,10 @@ if [ -n "$detvm" ]; then
             *) problem "KVM is stock, without the detvm patch. After a reboot the patched modules are gone. Load them, as root: host/modules/load.sh" ;;
         esac
         case "$host" in
+            *"step: yes"*) ok "KVM has the second part of the detvm patch: a guest can be run one instruction at a time" ;;
+            *) problem "KVM cannot run a guest one instruction at a time: the second part of the detvm patch is missing (modules built before milestone M5, or a reboot), or the CPU is not an Intel one. Build and load, as root: host/modules/build.sh, host/modules/load.sh" ;;
+        esac
+        case "$host" in
             *"work: counted"*) ok "detvm can count a guest's work here" ;;
             *) problem "detvm cannot count a guest's work here: $(echo "$host" | sed -n 's/^work: //p')" ;;
         esac
@@ -80,6 +84,10 @@ if [ -n "$detvm" ]; then
             *"not exact"*) problem "experiment E1 found a counter of this CPU wrong: $exact" ;;
             *"not measured"*) note "nobody has measured whether this CPU with this microcode counts exactly ($exact). Measure it: scripts/e1.sh $detvm" ;;
             *) ok "experiment E1 was run on this CPU with this microcode: $exact" ;;
+        esac
+        case "$host" in
+            *"stops: exact"*) ok "detvm can stop a guest at an exact count of its work here. Experiment E2 measures the margin: scripts/e2.sh $detvm" ;;
+            *) problem "detvm cannot stop a guest at an exact count of its work here. Guests run with --events exits only, and one that computes without an exit gets no interrupt" ;;
         esac
         ok "guests go to CPUs $("$detvm" cores 2>/dev/null)"
     else
@@ -103,6 +111,9 @@ elif [ "$paranoid" -le 1 ]; then
 else
     problem "perf_event_paranoid is $paranoid: this user may count its own user code only, and a guest's kernel is not that. Change: sudo sysctl kernel.perf_event_paranoid=1"
 fi
+
+rate="$(first /proc/sys/kernel/perf_event_max_sample_rate)"
+[ -n "$rate" ] && ok "the kernel lets a counter interrupt $rate times a second before it holds it back (perf_event_max_sample_rate). A stop at an exact count takes one such interrupt, and detvm sets its counter again before each"
 
 # ---- What else uses the counters, or stops the guest ---------------------------------------------
 

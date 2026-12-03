@@ -9,7 +9,7 @@ use detvm_core::clock::NS_PER_EXIT;
 use detvm_core::devices::COM1;
 use detvm_core::guest::{FlatImage, HELLO, HELLO_TEXT, LOAD_ADDR, MMIO, MMIO_ADDR, MMIO_BYTE, TSC};
 use detvm_core::{Difference, ExitKind, RunRecord, Stop, TraceEvent, first_difference};
-use detvm_kvm::{Counter, FLAT_RAM_LEN, Work, run_flat};
+use detvm_kvm::{Counter, FLAT_RAM_LEN, Work, cores_for_guests, on_cpu, run_flat};
 
 /// Far more exits than any M0 guest causes.
 const BUDGET: u64 = 10_000;
@@ -35,7 +35,11 @@ fn hello_prints_its_text_and_halts() {
     // listing says what it must be: five instructions up to the first `out`, and four from
     // one `out` to the next exit. The `out` itself is never in it, because the host finishes
     // that instruction. On a host that cannot count, W reads zero.
-    let counting = Work::best_here().is_some();
+    // The question is asked on the core the guest ran on. On a CPU with two kinds of core
+    // the answer depends on the core: a small one does not count instructions exactly, and
+    // this thread can be on one when the machine is busy.
+    let guest_core = cores_for_guests().expect("the cores of this host")[0];
+    let counting = on_cpu(guest_core, || Ok(Work::best_here().is_some())).expect("a thread");
     if !counting {
         eprintln!("note: this host cannot count a guest's work. W is checked to read zero.");
     }

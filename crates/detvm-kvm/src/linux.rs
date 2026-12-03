@@ -15,7 +15,7 @@ use detvm_boot::linux::BootError;
 use detvm_boot::long_mode::{LongMode, Segment};
 use detvm_boot::{GuestMemory, OutOfRange};
 use detvm_core::{Exit, MsrReply, Regs, StateBytes, StatePart, Vcpu, msr};
-use detvm_progress::GuestCounter;
+use detvm_progress::{Alarm, Approach, GuestCounter, StopStats, approach};
 
 use crate::stall::{Progress, StallGuard};
 use crate::stats::VcpuStats;
@@ -99,6 +99,22 @@ pub enum Error {
         /// Where the guest was when it was stopped.
         rip: u64,
     },
+    /// This kernel's KVM cannot run a guest one instruction at a time without the guest
+    /// noticing: the second part of the patch in `host/patches` is missing, or the CPU is
+    /// not an Intel one.
+    NoStepExit,
+    /// A CPU was asked to stop its guest at exact counts of work, and does not count work.
+    StopsNeedWork,
+    /// The guest was to be stopped at a count of work, and when the monitor got it back it
+    /// had done more. The counter's interrupt came later than the margin allows for, or one
+    /// single step added more than one instruction should. The run cannot go on: whatever
+    /// was due at that count can no longer be delivered there.
+    Missed {
+        /// The count the guest was to be stopped at.
+        target: u64,
+        /// The count it had when the monitor got it back.
+        at: u64,
+    },
 }
 
 impl fmt::Display for Error {
@@ -129,9 +145,34 @@ impl fmt::Display for Error {
             Self::Stalled { seconds, rip } => write!(
                 f,
                 "the guest ran for {seconds} s of real time without one exit, and was stopped \
-                 at rip={rip:#x}. The guest's clock moves when the guest exits or halts, so a \
-                 guest that spins while it waits for an interrupt waits for ever. \
-                 --stall-seconds sets how long detvm watches, and 0 means for ever"
+                 at rip={rip:#x}. On a host that cannot stop a guest at a chosen instruction, \
+                 the guest's clock moves when the guest exits or halts, so a guest that spins \
+                 while it waits for an interrupt waits for ever. --stall-seconds sets how \
+                 long detvm watches, and 0 means for ever"
+            ),
+            Self::NoStepExit => f.write_str(
+                "this host's KVM cannot run a guest one instruction at a time without the \
+                 guest noticing: the second part of the patch is missing (host/README.md), \
+                 or the CPU is not an Intel one. Without it a guest cannot be stopped at a \
+                 chosen instruction",
+            ),
+            Self::StopsNeedWork => f.write_str(
+                "a guest can be stopped at a chosen count of its work only on a machine that \
+                 counts that work",
+            ),
+            Self::Missed { target, at } if at == target => write!(
+                f,
+                "the guest was to be stopped after {target} units of work, and the counter's \
+                 interrupt brought it back with exactly that count, at a point the host chose. \
+                 The interrupt came later than detvm allows for (experiment E2 measures by \
+                 how much it can)"
+            ),
+            Self::Missed { target, at } => write!(
+                f,
+                "the guest was to be stopped after {target} units of work and had done {at} \
+                 when the monitor got it back, {} too many. The counter's interrupt came \
+                 later than detvm allows for (experiment E2 measures by how much it can)",
+                at - target
             ),
         }
     }
@@ -218,6 +259,17 @@ impl Kvm {
     /// Fails when KVM refuses the question.
     pub fn has_counter_exit(&self) -> Result<bool, Error> {
         Ok(check_extension(&self.fd, sys::KVM_CAP_X86_RDTSC_EXIT)? > 0)
+    }
+
+    /// Whether this host's KVM can run a guest one instruction at a time without the guest
+    /// noticing: see [`KvmVcpu::step`]. Stock KVM cannot. The second part of the patch in
+    /// `host/patches` adds it, for Intel CPUs.
+    ///
+    /// # Errors
+    ///
+    /// Fails when KVM refuses the question.
+    pub fn has_step_exit(&self) -> Result<bool, Error> {
+        Ok(check_extension(&self.fd, sys::KVM_CAP_X86_STEP_EXIT)? > 0)
     }
 
     /// The `CPUID` answers this host can give a guest: the real CPU's, minus what KVM cannot
@@ -669,8 +721,76 @@ impl Vm {
         let run = NonNull::new(run.cast::<sys::kvm_run>())
             .ok_or(Error::BadRunPage("mmap returned a null address for the run page"))?;
 
-        Ok(KvmVcpu { fd, run, vm: self, progress: Arc::default(), counter: None, work: 0 })
+        Ok(KvmVcpu {
+            fd,
+            run,
+            vm: self,
+            progress: Arc::default(),
+            counter: None,
+            work: 0,
+            seen: 0,
+            mid_flight: false,
+            stepping: false,
+            stopper: None,
+        })
     }
+}
+
+/// How a CPU brings its guest to a count of work it was asked to stop at.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Stops {
+    /// It does not: the guest runs from exit to exit, and what is due in between is
+    /// delivered at the later exit. This is all a host can do that does not count the
+    /// guest's work, or cannot step a guest. It is deterministic, and late.
+    #[default]
+    AtExits,
+    /// At the exact count: the counter's interrupt a margin early, then one instruction at
+    /// a time.
+    Exact,
+    /// A margin early, wherever the counter's interrupt happened to leave the guest, and
+    /// reported as the exact count. Where that is differs from run to run. It is a leak,
+    /// planted to show that the twin check catches it.
+    AtAlarm,
+}
+
+/// What a CPU needs to stop its guest at a chosen count of work.
+#[derive(Debug)]
+struct Stopper {
+    alarm: Alarm,
+    how: Stops,
+    /// How far before the count the alarm is set.
+    margin: u64,
+    /// The count the alarm was last set to go off at, while a free run is under way.
+    alarm_at: Option<u64>,
+    /// How many single steps the stop under way has taken so far.
+    steps: u64,
+    /// By how much this CPU's W is ahead of the truth. Always zero, except with the planted
+    /// leak [`Stops::AtAlarm`], which adds to it at every stop.
+    drift: u64,
+    stats: StopStats,
+}
+
+/// How one `KVM_RUN` ended, before anything is read from the run page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Left {
+    /// A signal: the host took the thread out of the guest.
+    Interrupted,
+    /// The guest executed one instruction, and stepping was on.
+    Stepped,
+    /// The guest caused an exit, with this reason.
+    Guest(u32),
+}
+
+/// What one call of [`KvmVcpu::step`] did.
+#[derive(Debug)]
+pub enum Stepped<'a> {
+    /// The guest executed one instruction, or one round of a repeated one, or was handed a
+    /// fault or an interrupt and now stands at the first instruction of its handler.
+    Instruction,
+    /// The host interrupted the thread before the guest got anywhere.
+    Nothing,
+    /// The instruction was one that leaves the guest, and this is its exit.
+    Exit(Exit<'a>),
 }
 
 /// A virtual CPU, together with the VM it belongs to.
@@ -688,8 +808,23 @@ pub struct KvmVcpu {
     progress: Arc<Progress>,
     /// The hardware counter of the guest's work, when this CPU counts it.
     counter: Option<GuestCounter>,
-    /// W at the last exit the guest caused.
+    /// W as the monitor has been told: at the last exit the guest caused, or at the last
+    /// count the guest was stopped at.
     work: u64,
+    /// W as the counter last read it, which is after every return from the guest, whatever
+    /// the reason. Between two exits this is ahead of `work`. It never leaves this CPU
+    /// except as `work`: how far the guest had got when the host interrupted it is the
+    /// host's timing.
+    seen: u64,
+    /// Whether the host took the guest out of guest mode at a point of the host's choosing
+    /// since the guest last stood at a point of its own: after an exit, or after a single
+    /// step. A guest in that state can stand in the middle of an instruction that takes
+    /// many rounds, with a count that does not show it.
+    mid_flight: bool,
+    /// Whether KVM is set to return after one guest instruction.
+    stepping: bool,
+    /// What stops the guest at a chosen W, when this CPU can.
+    stopper: Option<Stopper>,
 }
 
 impl KvmVcpu {
@@ -714,6 +849,182 @@ impl KvmVcpu {
     #[must_use]
     pub fn counter(&self) -> Option<&GuestCounter> {
         self.counter.as_ref()
+    }
+
+    /// Makes this CPU able to stop its guest at a chosen W: from here on [`Vcpu::run`]
+    /// honours `stop_at`, in the way `how` says. `alarm` must count what the CPU's counter
+    /// of work counts, and must have been opened on the thread that runs this CPU. `margin`
+    /// is how far before the count the alarm is set: [`detvm_progress::MARGIN`] unless an
+    /// experiment wants another.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::StopsNeedWork`] when the CPU does not count its guest's work, and
+    /// [`Error::NoStepExit`] when this host's KVM cannot step a guest. Asking for
+    /// [`Stops::AtExits`] takes the ability away again, and cannot fail.
+    pub fn stop_at_work(&mut self, alarm: Alarm, how: Stops, margin: u64) -> Result<(), Error> {
+        if how == Stops::AtExits {
+            self.stopper = None;
+            return Ok(());
+        }
+        if self.counter.is_none() {
+            return Err(Error::StopsNeedWork);
+        }
+        if check_extension(&self.vm.fd, sys::KVM_CAP_X86_STEP_EXIT)? <= 0 {
+            return Err(Error::NoStepExit);
+        }
+        self.stopper = Some(Stopper {
+            alarm,
+            how,
+            margin,
+            alarm_at: None,
+            steps: 0,
+            drift: 0,
+            stats: StopStats::default(),
+        });
+        Ok(())
+    }
+
+    /// What this CPU's stops at exact counts have come to so far: how many, the skid of
+    /// the counter's interrupt, the single steps. `None` on a CPU that does not stop.
+    #[must_use]
+    pub fn stop_stats(&self) -> Option<&StopStats> {
+        self.stopper.as_ref().map(|stopper| &stopper.stats)
+    }
+
+    /// How far before a count the alarm is set, on a CPU that stops at a chosen W.
+    #[must_use]
+    pub fn stop_margin(&self) -> Option<u64> {
+        self.stopper.as_ref().map(|stopper| stopper.margin)
+    }
+
+    /// Sets how far before a count the alarm is set. For experiments: a larger margin
+    /// allows for a later interrupt and costs more single steps. Does nothing on a CPU
+    /// that does not stop.
+    pub fn set_stop_margin(&mut self, margin: u64) {
+        if let Some(stopper) = &mut self.stopper {
+            stopper.margin = margin;
+        }
+    }
+
+    /// What the alarm's own counter has counted, on a CPU that stops at a chosen W. It
+    /// counts what the counter of W counts.
+    ///
+    /// How many reads of the counter of W had to be made twice, because the kernel's two
+    /// times for it disagreed once: see [`detvm_progress::GuestCounter::rereads`]. Zero on
+    /// a CPU that counts nothing.
+    #[must_use]
+    pub fn counter_rereads(&self) -> u64 {
+        self.counter.as_ref().map_or(0, detvm_progress::GuestCounter::rereads)
+    }
+
+    /// # Errors
+    ///
+    /// Fails when the kernel took the counter away.
+    pub fn alarm_counted(&self) -> Result<Option<u64>, Error> {
+        Ok(match &self.stopper {
+            Some(stopper) => Some(stopper.alarm.counted()?),
+            None => None,
+        })
+    }
+
+    /// Switches KVM's single step on or off, when it is not already as wanted.
+    fn set_stepping(&mut self, on: bool) -> Result<(), Error> {
+        if self.stepping == on {
+            return Ok(());
+        }
+        let mut request = sys::kvm_enable_cap {
+            cap: sys::KVM_CAP_X86_STEP_EXIT,
+            flags: 0,
+            args: [u64::from(on), 0, 0, 0],
+            pad: [0; 64],
+        };
+        // A kernel without the capability answers "invalid argument" to the request.
+        ioctl_with(&self.fd, "KVM_ENABLE_CAP(X86_STEP_EXIT)", sys::KVM_ENABLE_CAP, &mut request)
+            .map_err(|error| match error {
+                Error::Os { source, .. } if source.raw_os_error() == Some(libc::EINVAL) => {
+                    Error::NoStepExit
+                }
+                other => other,
+            })?;
+        self.stepping = on;
+        Ok(())
+    }
+
+    /// Lets the guest execute one instruction, and returns W with what that came to.
+    ///
+    /// The step is the CPU's own "monitor trap": after one instruction the CPU leaves the
+    /// guest, and nothing the guest can see is changed to make it do so. (KVM's own single
+    /// step sets the trap flag in the guest's flags register, where the guest can read it.)
+    /// What counts as one instruction is the CPU's definition. A repeated string
+    /// instruction is stepped one round at a time. An instruction that faults is "done"
+    /// when the fault has been delivered. An instruction that leaves the guest for a reason
+    /// of its own arrives as that exit. And one that KVM finishes in the kernel without
+    /// telling anybody, such as `cpuid`, is followed by the next before the step ends.
+    ///
+    /// [`Vcpu::run`] steps by itself on the way to a count of work. This function is for
+    /// experiments and tests that want to see every step.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NoStepExit`] on a host whose KVM cannot do this. Otherwise as for
+    /// [`Vcpu::run`].
+    pub fn step(&mut self) -> Result<(u64, Stepped<'_>), Error> {
+        self.set_stepping(true)?;
+        let left = self.enter()?;
+        self.read_work()?;
+        self.mid_flight = left == Left::Interrupted;
+        self.work = self.seen;
+        let work = self.work;
+        Ok((
+            work,
+            match left {
+                Left::Stepped => Stepped::Instruction,
+                Left::Interrupted => Stepped::Nothing,
+                Left::Guest(reason) => Stepped::Exit(self.exit_of(reason)?),
+            },
+        ))
+    }
+
+    /// Reads the counter of the guest's work into `seen`, on a CPU that has one.
+    fn read_work(&mut self) -> Result<(), Error> {
+        if let Some(counter) = &mut self.counter {
+            let drift = self.stopper.as_ref().map_or(0, |stopper| stopper.drift);
+            self.seen = counter.read()? + drift;
+        }
+        Ok(())
+    }
+
+    /// One `KVM_RUN`.
+    fn enter(&mut self) -> Result<Left, Error> {
+        // A guard gave up on this guest. It stays stopped.
+        if self.progress.stalled.load(Ordering::Relaxed) {
+            return Err(self.stalled());
+        }
+        self.progress.in_guest.store(true, Ordering::Relaxed);
+        // SAFETY: KVM_RUN takes no argument. The kernel writes its answer into the run page,
+        // which we mapped for exactly that.
+        let ret = unsafe { libc::ioctl(self.fd.as_raw_fd(), sys::KVM_RUN as libc::Ioctl, 0) };
+        // Read before anything else can change it.
+        let source = io::Error::last_os_error();
+        self.progress.in_guest.store(false, Ordering::Relaxed);
+        self.progress.runs.fetch_add(1, Ordering::Relaxed);
+        if ret < 0 {
+            if source.raw_os_error() == Some(libc::EINTR) {
+                if self.progress.stalled.load(Ordering::Relaxed) {
+                    return Err(self.stalled());
+                }
+                return Ok(Left::Interrupted);
+            }
+            return Err(Error::Os { call: "KVM_RUN", source });
+        }
+        // SAFETY: the run page is at least as long as its header (checked in `Vm::new`),
+        // and KVM_RUN has returned, so the kernel is not writing it.
+        Ok(match unsafe { (*self.run.as_ptr()).exit_reason } {
+            sys::KVM_EXIT_INTR => Left::Interrupted,
+            sys::KVM_EXIT_X86_STEP => Left::Stepped,
+            reason => Left::Guest(reason),
+        })
     }
 
     /// Starts a guard that ends the run when the guest executes for `limit` of real time
@@ -956,47 +1267,11 @@ impl KvmVcpu {
     }
 }
 
-impl Vcpu for KvmVcpu {
-    type Error = Error;
-
-    fn run(&mut self) -> Result<(u64, Exit<'_>), Error> {
-        // A guard gave up on this guest. It stays stopped.
-        if self.progress.stalled.load(Ordering::Relaxed) {
-            return Err(self.stalled());
-        }
-        self.progress.in_guest.store(true, Ordering::Relaxed);
-        // SAFETY: KVM_RUN takes no argument. The kernel writes its answer into the run page,
-        // which we mapped for exactly that.
-        let ret = unsafe { libc::ioctl(self.fd.as_raw_fd(), sys::KVM_RUN as libc::Ioctl, 0) };
-        // Read before anything else can change it.
-        let source = io::Error::last_os_error();
-        self.progress.in_guest.store(false, Ordering::Relaxed);
-        self.progress.runs.fetch_add(1, Ordering::Relaxed);
-        if ret < 0 {
-            if source.raw_os_error() == Some(libc::EINTR) {
-                if self.progress.stalled.load(Ordering::Relaxed) {
-                    return Err(self.stalled());
-                }
-                return Ok((self.work, Exit::Interrupted));
-            }
-            return Err(Error::Os { call: "KVM_RUN", source });
-        }
-
+impl KvmVcpu {
+    /// Reads what the run page says about an exit the guest caused.
+    fn exit_of(&mut self, reason: u32) -> Result<Exit<'_>, Error> {
         let run = self.run.as_ptr();
-        // SAFETY: `run` points at the shared page, which is at least as long as the header
-        // (checked in `Vm::new`), and KVM_RUN has returned, so the kernel is not writing it.
-        let reason = unsafe { (*run).exit_reason };
-        if reason == sys::KVM_EXIT_INTR {
-            return Ok((self.work, Exit::Interrupted));
-        }
-        // The guest caused this exit, at a point its own instructions chose. This is the
-        // one place the counter is read. It is not read above, where the host interrupted
-        // the guest: how far the guest had got by then is the host's timing.
-        if let Some(counter) = &mut self.counter {
-            self.work = counter.read()?;
-        }
-        let work = self.work;
-        let exit = match reason {
+        Ok(match reason {
             sys::KVM_EXIT_IO => {
                 // SAFETY: as above. The exit reason says that `io` is the member the kernel
                 // filled in.
@@ -1065,12 +1340,128 @@ impl Vcpu for KvmVcpu {
                 Exit::InternalError { suberror: internal.suberror }
             }
             reason => Exit::Unhandled { reason },
+        })
+    }
+}
+
+impl Vcpu for KvmVcpu {
+    type Error = Error;
+
+    fn run(&mut self, stop_at: Option<u64>) -> Result<(u64, Exit<'_>), Error> {
+        let stop_at = stop_at.filter(|_| self.stopper.is_some());
+        let reason = loop {
+            // Where the guest stands decides how it runs next: freely with the alarm set,
+            // or one instruction at a time, or not at all because it is there.
+            match (stop_at, &mut self.stopper) {
+                (Some(target), Some(stopper)) => {
+                    match approach(self.seen, target, stopper.margin) {
+                        // The count alone does not say where a guest stands that the host
+                        // interrupted: an instruction of many rounds may be half done. Only
+                        // a guest that got here by its own exit or by a single step stands
+                        // at the count. Anything else came too far.
+                        Approach::There if self.mid_flight => {
+                            return Err(Error::Missed { target, at: self.seen });
+                        }
+                        Approach::There => {
+                            stopper.stats.stops += 1;
+                            stopper.stats.steps.note(stopper.steps);
+                            stopper.steps = 0;
+                            self.work = target;
+                            return Ok((target, Exit::WorkReached));
+                        }
+                        Approach::Passed { .. } => {
+                            return Err(Error::Missed { target, at: self.seen });
+                        }
+                        // The planted leak: wherever the guest stands inside the margin
+                        // is called the count. From here on this CPU's W is ahead of the
+                        // truth by what was left to go, which is a different amount in
+                        // every run.
+                        Approach::Step if stopper.how == Stops::AtAlarm => {
+                            stopper.drift += target - self.seen;
+                            self.seen = target;
+                            // The leak's claim: this is the count, and the guest stands
+                            // on an instruction.
+                            self.mid_flight = false;
+                            continue;
+                        }
+                        Approach::Step => {
+                            stopper.alarm.clear()?;
+                            stopper.alarm_at = None;
+                            self.set_stepping(true)?;
+                        }
+                        Approach::Run { alarm_after } => {
+                            stopper.alarm.set(alarm_after)?;
+                            stopper.alarm_at = Some(self.seen + alarm_after);
+                            self.set_stepping(false)?;
+                        }
+                    }
+                }
+                (_, stopper) => {
+                    if let Some(stopper) = stopper {
+                        stopper.alarm.clear()?;
+                        stopper.alarm_at = None;
+                    }
+                    self.set_stepping(false)?;
+                }
+            }
+
+            let before = self.seen;
+            let left = self.enter()?;
+            // The counter is read after every return from the guest, whatever the reason.
+            // A stop needs to know where the guest stands, and the next free run sets its
+            // alarm from this number. What the monitor is told is another matter: `work`
+            // moves only at an exit of the guest's, and at a count that was asked for.
+            self.read_work()?;
+            self.mid_flight = left == Left::Interrupted;
+            match left {
+                // An exit of the guest's own, at or past the count it was to be stopped
+                // at: the stop should have come first. The counter's interrupt was late
+                // by more than the margin, and the guest got to an instruction that
+                // leaves by itself before the interrupt landed. What was due at the count
+                // would now go in after that instruction, in this run and not in another.
+                Left::Guest(_) if stop_at.is_some_and(|target| self.seen >= target) => {
+                    let target = stop_at.unwrap_or(self.seen);
+                    return Err(Error::Missed { target, at: self.seen });
+                }
+                Left::Guest(reason) => break reason,
+                Left::Stepped => {
+                    if let Some(stopper) = &mut self.stopper {
+                        stopper.steps += 1;
+                        let added = self.seen.saturating_sub(before);
+                        stopper.stats.largest_step = stopper.stats.largest_step.max(added);
+                    }
+                }
+                Left::Interrupted => {
+                    // The alarm, if the guest has got as far as it was set for. Any other
+                    // signal otherwise.
+                    if let Some(stopper) = &mut self.stopper
+                        && let Some(alarm_at) = stopper.alarm_at.take()
+                    {
+                        match self.seen.checked_sub(alarm_at) {
+                            Some(skid) => stopper.stats.skid.note(skid),
+                            None => stopper.stats.early += 1,
+                        }
+                    }
+                    // With no count to stop at, the caller hears of the interruption, as
+                    // it always has. With one, the run goes on from where the guest is.
+                    if stop_at.is_none() {
+                        return Ok((self.work, Exit::Interrupted));
+                    }
+                }
+            }
         };
-        Ok((work, exit))
+        // The guest caused this exit, at a point its own instructions chose.
+        self.work = self.seen;
+        let work = self.work;
+        Ok((work, self.exit_of(reason)?))
     }
 
     fn work(&self) -> u64 {
         self.work
+    }
+
+    fn stops_at_work(&self) -> bool {
+        self.stopper.is_some()
     }
 
     fn regs(&self) -> Result<Regs, Error> {

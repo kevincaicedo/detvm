@@ -31,13 +31,16 @@ mod machines;
 mod stall;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod stats;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod stops;
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub use count::{CountPlan, CountReport, Tally, WrongRound, count};
 pub use leaky_clock::LeakyClock;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub use linux::{
-    Error, GuestRam, Kvm, KvmVcpu, Pmu, Vm, cores_for_guests, is_small_core, pin_to_cpu,
+    Error, GuestRam, Kvm, KvmVcpu, Pmu, Stepped, Stops, Vm, cores_for_guests, is_small_core,
+    pin_to_cpu,
 };
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub use machines::{
@@ -49,3 +52,5 @@ pub use machines::{
 pub use stall::StallGuard;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub use stats::{HostExits, VcpuStats};
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub use stops::{Gaps, StopPlan, StopReport, WrongStop, stops};

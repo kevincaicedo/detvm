@@ -8,7 +8,6 @@ AMD (SVM). The text added to Documentation/virt/kvm/api.rst describes the interf
 
 Against Linux 6.18.66. Apply in the top directory of the kernel source with: patch -p1
 
-diff --color -urN a/arch/x86/include/asm/kvm_host.h b/arch/x86/include/asm/kvm_host.h
 --- a/arch/x86/include/asm/kvm_host.h
 +++ b/arch/x86/include/asm/kvm_host.h
 @@ -1511,6 +1511,9 @@
@@ -29,7 +28,6 @@ diff --color -urN a/arch/x86/include/asm/kvm_host.h b/arch/x86/include/asm/kvm_h
  
  void kvm_queue_exception(struct kvm_vcpu *vcpu, unsigned nr);
  void kvm_queue_exception_e(struct kvm_vcpu *vcpu, unsigned nr, u32 error_code);
-diff --color -urN a/arch/x86/kvm/svm/svm.c b/arch/x86/kvm/svm/svm.c
 --- a/arch/x86/kvm/svm/svm.c
 +++ b/arch/x86/kvm/svm/svm.c
 @@ -975,12 +975,19 @@
@@ -92,7 +90,6 @@ diff --color -urN a/arch/x86/kvm/svm/svm.c b/arch/x86/kvm/svm/svm.c
  	[SVM_EXIT_WBINVD]                       = kvm_emulate_wbinvd,
  	[SVM_EXIT_MONITOR]			= kvm_emulate_monitor,
  	[SVM_EXIT_MWAIT]			= kvm_emulate_mwait,
-diff --color -urN a/arch/x86/kvm/vmx/vmx.c b/arch/x86/kvm/vmx/vmx.c
 --- a/arch/x86/kvm/vmx/vmx.c
 +++ b/arch/x86/kvm/vmx/vmx.c
 @@ -4463,6 +4463,14 @@
@@ -140,7 +137,6 @@ diff --color -urN a/arch/x86/kvm/vmx/vmx.c b/arch/x86/kvm/vmx/vmx.c
  	[EXIT_REASON_VMCALL]                  = kvm_emulate_hypercall,
  	[EXIT_REASON_VMCLEAR]		      = handle_vmx_instruction,
  	[EXIT_REASON_VMLAUNCH]		      = handle_vmx_instruction,
-diff --color -urN a/arch/x86/kvm/x86.c b/arch/x86/kvm/x86.c
 --- a/arch/x86/kvm/x86.c
 +++ b/arch/x86/kvm/x86.c
 @@ -1267,6 +1267,46 @@
@@ -217,7 +213,6 @@ diff --color -urN a/arch/x86/kvm/x86.c b/arch/x86/kvm/x86.c
  	case KVM_CAP_X86_BUS_LOCK_EXIT:
  		r = -EINVAL;
  		if (cap->args[0] & ~KVM_BUS_LOCK_DETECTION_VALID_MODE)
-diff --color -urN a/Documentation/virt/kvm/api.rst b/Documentation/virt/kvm/api.rst
 --- a/Documentation/virt/kvm/api.rst
 +++ b/Documentation/virt/kvm/api.rst
 @@ -9267,6 +9267,36 @@
@@ -257,7 +252,6 @@ diff --color -urN a/Documentation/virt/kvm/api.rst b/Documentation/virt/kvm/api.
  9. Known KVM API problems
  =========================
  
-diff --color -urN a/include/uapi/linux/kvm.h b/include/uapi/linux/kvm.h
 --- a/include/uapi/linux/kvm.h
 +++ b/include/uapi/linux/kvm.h
 @@ -184,6 +184,11 @@

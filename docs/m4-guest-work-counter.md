@@ -1,6 +1,6 @@
 # M4: counting guest work
 
-Written 2026-12-02. What milestone M4 built, how it works, and what running it showed. **Closed 2026-12-02** on the Intel reference box, with one step left for after the next reboot (section 5). Section 14 goes through the milestone's six checks one by one.
+Written 2026-12-02. What milestone M4 built, how it works, and what running it showed. **Closed 2026-12-02** on the Intel reference box, with one step left for after the next reboot (section 5), which was done the same day: see the note there. Section 14 goes through the milestone's six checks one by one.
 
 ## 1. What M4 is
 
@@ -59,6 +59,8 @@ The crate `detvm-progress` holds it. The kernel's interface is `perf_event_open`
 **Read as a change.** The hardware counter is 48 bits wide and starts wherever it starts. Each read takes the difference from the read before and adds it to a 64-bit sum, so W never wraps and starts at zero.
 
 **A hole is an error.** The kernel keeps two times for a counter: how long it was switched on while its thread ran, and how long it sat on real hardware. For a pinned counter they are equal. They differ when the thread ran on the other kind of core, where the kernel counts nothing and reports nothing. detvm compares the two at every read and ends the run when they differ. A test moves a thread from a fast core to a small one and checks that.
+
+> **Note, 2026-12-03 (M5).** "For a pinned counter they are equal" is true of the kernel's sums and not of every read of them. The kernel hands the two times to a reader one after the other, without the lock that guards them, and it can take the CPU from the reading thread in between. The second time then includes a moment the first does not. M5 reads the counter after every single step, some thousands of millions of times in one run of its experiment, and saw it: about one read in a thousand million, the time on hardware 2,480 ns *ahead* of the time switched on. The check as M4 built it ended the run on that read. Now a pair that disagrees is read once more, and only a second disagreement is the error: a real hole is in the kernel's sums and stays. See [the M5 write-up](m5-precise-stop.md), section 8.
 
 **What a read costs.** One system call at every exit.
 
@@ -131,6 +133,8 @@ In words: **no round of either counter was wrong, in any condition.** The host t
 ### What it did not cover
 
 - **After a reboot.** The milestone asks for it. A reboot puts the stock KVM modules back, and loading the patched ones needs root, which was not at hand a second time on the day M4 was closed. The command is `scripts/e1.sh target/release/detvm`, after `host/modules/load.sh`. **This step is open.**
+
+  > **Note, 2026-12-03.** Done. After a reboot of the box on 2026-12-02 the patched modules were loaded again and `E1_ROUNDS=50000 scripts/e1.sh` was run: 800,000 rounds on the fast cores (eight cores quiet, then four with the host disturbing the guest's own core, then four with every CPU busy), 12 trillion instructions and 1.6 trillion conditional branches, and no round wrong in either counter, on the same microcode 0x133. The small core was wrong in every round as before, and the planted leak was seen.
 - **System-management interrupts.** The CPU reported none during any run. The host is set to freeze counters inside them (`freeze_on_smi`), which is the CPU's own answer, and nothing here tested it.
 - **A guest that takes interrupts and faults of its own.** The counting guest has interrupts off and never faults inside the guest. The boots of Linux cover that from the other side: W agrees at every event of 710 boots, with 697 injected interrupts in each, and of two boots that sleep an hour, with 900,396 in each (section 14). That shows the count is the same every time. It does not check it against a listing.
 - **Other microcode, other kernels.** A result belongs to both.
@@ -417,7 +421,7 @@ Not run: the rig's emulated AMD Zen and the box's own kernel in the emulator, wh
 | `--clock work` fails where nothing can count. No quiet fallback to the exit clock | A run on another clock is another run, and must be asked for by name |
 | Pause-loop exits off for every guest | Section 7 |
 | A read of the counter is a system call | 0.43 µs an exit. Mapping the counter into memory can wait |
-| A counter whose two kernel times differ ends the run | The kernel counts nothing on the wrong kind of core and says nothing. Section 3 |
+| A counter whose two kernel times differ ends the run | The kernel counts nothing on the wrong kind of core and says nothing. Section 3  (Note, 2026-12-03: after a second read that still differs. See the note in section 3) |
 | A record is plain text, one `name: value` a line | A person can read it, and a test can edit it |
 | A replay is refused on another kind of core too | The small cores count differently. A record made on one kind says nothing about the other |
 | The planted leak is an option of the command | As in M2 and M3 |
@@ -426,7 +430,7 @@ Not run: the rig's emulated AMD Zen and the box's own kernel in the emulator, wh
 ## 17. What M4 does not do
 
 - **The monitor learns W only at an exit.** A tick that comes due while the guest computes is delivered at the next exit: the same exit in every run, and late. A guest that never exits is never interrupted, and the guard of M3 still ends such a run after a minute. M5.
-- **E1 after a reboot is not done.** Section 5.
+- **E1 after a reboot is not done.** Section 5. (Note, 2026-12-03: it is done, see there.)
 - **Nothing here says anything about another CPU.** Not an older or newer Intel one, not the same one with new microcode, not AMD. `detvm count` is how to find out.
 - **System-management interrupts were not seen,** so their effect was not measured.
 - **The clock still runs at about a quarter of real speed during a boot,** because a boot is mostly exits and an exit is priced at 1 µs where it costs 2.7.

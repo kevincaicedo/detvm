@@ -113,6 +113,11 @@ pub const KVM_CAP_PMU_CAPABILITY: u32 = 212;
 /// is far from the ones mainline hands out, so that no later capability can take it.
 pub const KVM_CAP_X86_RDTSC_EXIT: u32 = 0x6476_0001;
 
+/// **Not in mainline Linux: the detvm patch, part 2** (`host/patches`). A vCPU can be made
+/// to end `KVM_RUN` after one guest instruction, with [`KVM_EXIT_X86_STEP`]. Switched on and
+/// off per vCPU. Checked, the answer is 1 on an Intel CPU that can do it and 0 elsewhere.
+pub const KVM_CAP_X86_STEP_EXIT: u32 = 0x6476_0002;
+
 /// For [`KVM_CAP_PMU_CAPABILITY`]: no performance counters for this VM.
 pub const KVM_PMU_CAP_DISABLE: u64 = 1 << 0;
 
@@ -154,6 +159,9 @@ pub const KVM_EXIT_X86_RDMSR: u32 = 29;
 pub const KVM_EXIT_X86_WRMSR: u32 = 30;
 /// The guest executed `rdtsc` or `rdtscp`. Only with [`KVM_CAP_X86_RDTSC_EXIT`] switched on.
 pub const KVM_EXIT_X86_RDTSC: u32 = 0x6476_0001;
+/// The guest executed one instruction. Only with [`KVM_CAP_X86_STEP_EXIT`] switched on for
+/// the vCPU. The exit has no data.
+pub const KVM_EXIT_X86_STEP: u32 = 0x6476_0002;
 
 pub const KVM_EXIT_IO_IN: u8 = 0;
 pub const KVM_EXIT_IO_OUT: u8 = 1;

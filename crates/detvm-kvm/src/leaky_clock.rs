@@ -58,6 +58,17 @@ impl Clock for LeakyClock {
         self.inner.exit_taken(work);
     }
 
+    fn work_reached(&mut self, work: u64) {
+        self.inner.work_reached(work);
+    }
+
+    fn work_at(&self, deadline_ns: u64) -> Option<u64> {
+        // The deadline is in this clock's time, which is ahead of the virtual part by the
+        // host time at the last reading.
+        let ahead_ns = self.last_ns.saturating_sub(self.inner.ns_at(self.inner.work()));
+        self.inner.work_at(deadline_ns.saturating_sub(ahead_ns))
+    }
+
     fn wait_until(&mut self, deadline_ns: u64) {
         // The deadline is in this clock's time. Jump the virtual part by what is missing.
         let now_ns = self.now_ns();

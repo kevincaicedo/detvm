@@ -49,6 +49,22 @@ pub trait Clock {
     /// `work` is zero on a CPU that does not count it.
     fn exit_taken(&mut self, work: u64);
 
+    /// The guest has done `work` in all, and caused no exit: the monitor stopped it there,
+    /// at a count of its choosing. A clock that the guest's work moves takes the count. No
+    /// exit is counted, because the guest did nothing to cause the stop.
+    fn work_reached(&mut self, work: u64);
+
+    /// The smallest W at which this clock reads `deadline_ns` or more, as long as the guest
+    /// causes no exit on the way. It is never less than the W the clock stands at.
+    ///
+    /// This is where the run loop learns at which point of the guest's work a timed event is
+    /// due. The answer holds until the next exit: an exit moves the clock by itself, so the
+    /// loop asks again after each one.
+    ///
+    /// `None` when no amount of work brings the clock there: the guest's work does not move
+    /// this clock, or the clock has been stopped.
+    fn work_at(&self, deadline_ns: u64) -> Option<u64>;
+
     /// Called when the guest is idle and nothing can happen before `deadline_ns`. A virtual
     /// clock jumps there. It may return early, and the run loop asks again.
     fn wait_until(&mut self, deadline_ns: u64);
@@ -83,6 +99,12 @@ impl Clock for ManualClock {
 
     fn exit_taken(&mut self, _work: u64) {}
 
+    fn work_reached(&mut self, _work: u64) {}
+
+    fn work_at(&self, _deadline_ns: u64) -> Option<u64> {
+        None
+    }
+
     fn wait_until(&mut self, deadline_ns: u64) {
         self.now_ns = self.now_ns.max(deadline_ns);
     }
@@ -116,9 +138,11 @@ impl Clock for ManualClock {
 /// time stands still between two exits, however long the guest computes. A host that cannot
 /// count guest work can still run that clock.
 ///
-/// The clock reads W only when the run loop hands it over, at an exit. So an event that is
-/// due between two exits is still delivered at the later one. Stopping the guest at the
-/// exact W an event is due at is milestone M5.
+/// The clock reads W only when the run loop hands it over: at an exit, and where the
+/// monitor stopped the guest at a chosen W. [`Clock::work_at`] is the formula read
+/// backwards, from a time to the W at which the clock shows it. With it the run loop stops
+/// the guest at the exact W a timed event is due at (milestone M5). On a CPU that cannot be
+/// stopped like that, an event that is due between two exits is delivered at the later one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VirtualClock {
     pace: Pace,
@@ -216,7 +240,12 @@ impl VirtualClock {
     /// its exits at the clock's step. The clock's rate is not in this number.
     #[must_use]
     pub fn busy_ns(&self) -> u64 {
-        self.pace.ns_for(self.work).saturating_add(self.exits.saturating_mul(self.ns_per_exit))
+        self.busy_ns_at(self.work)
+    }
+
+    /// [`VirtualClock::busy_ns`] as it would be with W at `work` and the exits as they are.
+    fn busy_ns_at(&self, work: u64) -> u64 {
+        self.pace.ns_for(work).saturating_add(self.exits.saturating_mul(self.ns_per_exit))
     }
 
     /// Makes the clock run at `ns` nanoseconds for every `per` nanoseconds the guest is
@@ -241,9 +270,28 @@ impl VirtualClock {
 
     /// The clock's time without the warp: busy time, at the rates it passed at.
     fn rated_ns(&self) -> u64 {
-        let since = self.busy_ns() - self.rated_from_busy_ns;
+        self.rated_ns_at(self.work)
+    }
+
+    /// [`VirtualClock::rated_ns`] as it would be with W at `work`.
+    fn rated_ns_at(&self, work: u64) -> u64 {
+        let since = self.busy_ns_at(work).saturating_sub(self.rated_from_busy_ns);
         self.rated_from_ns.saturating_add(Pace::new(self.rate_ns, self.rate_per).ns_for(since))
     }
+
+    /// What the clock would read with W at `work`, the exits and the warp as they are.
+    #[must_use]
+    pub fn ns_at(&self, work: u64) -> u64 {
+        self.rated_ns_at(work).saturating_add(self.warp_ns)
+    }
+}
+
+/// The smallest whole number that is at least `value × times / per`. `None` when it does not
+/// fit, or when `per` is zero.
+fn scaled_up(value: u128, times: u64, per: u64) -> Option<u128> {
+    let product = value.checked_mul(u128::from(times))?;
+    let per = u128::from(per);
+    (per != 0).then(|| product.div_ceil(per))
 }
 
 impl Clock for VirtualClock {
@@ -253,9 +301,37 @@ impl Clock for VirtualClock {
 
     fn exit_taken(&mut self, work: u64) {
         self.exits += 1;
+        self.work_reached(work);
+    }
+
+    fn work_reached(&mut self, work: u64) {
         // A count never goes down. If a counter ever said so, time would run backwards:
         // better to stand still, where the twin check shows the damage.
         self.work = self.work.max(work);
+    }
+
+    fn work_at(&self, deadline_ns: u64) -> Option<u64> {
+        if self.ns_at(self.work) >= deadline_ns {
+            return Some(self.work);
+        }
+        // The formula, read backwards one step at a time. Each step of it rounds down, so
+        // each step back rounds up: "the rounded-down value is at least n" says the same as
+        // "the value is at least n" when n is a whole number.
+        //
+        //   time  = rated + warp                          rated  >= deadline - warp
+        //   rated = from + (busy - busy_from) x rate      busy   >= busy_from + needed / rate
+        //   busy  = W x pace + exits x step               W      >= (busy - exits x step) / pace
+        let rated = u128::from(deadline_ns.checked_sub(self.warp_ns)?);
+        let needed = rated.checked_sub(u128::from(self.rated_from_ns))?;
+        let busy = scaled_up(needed, self.rate_per, self.rate_ns)?
+            .checked_add(u128::from(self.rated_from_busy_ns))?;
+        let exits = u128::from(self.exits) * u128::from(self.ns_per_exit);
+        let from_work = busy.saturating_sub(exits);
+        let work = scaled_up(from_work, self.pace.units(), self.pace.ns())?;
+        let work = u64::try_from(work).ok()?.max(self.work);
+        // Past the end of what the clock can show, its arithmetic stops and does not wrap,
+        // and the way back no longer holds. Better no answer than a wrong one.
+        (self.ns_at(work) >= deadline_ns).then_some(work)
     }
 
     fn wait_until(&mut self, deadline_ns: u64) {
@@ -449,6 +525,111 @@ mod tests {
         assert_eq!(clock.now_ns(), 12_500);
         assert_eq!(clock.warp_ns(), 10_000);
         assert_eq!(clock.busy_ns(), 2_500);
+    }
+
+    // ---- From a time back to W --------------------------------------------------------------
+
+    /// Checks one answer of `work_at` against the clock itself: at the W it names the clock
+    /// reads the deadline or more, and one unit of work earlier it does not.
+    fn check_work_at(clock: &VirtualClock, deadline_ns: u64) {
+        match clock.work_at(deadline_ns) {
+            Some(work) => {
+                assert!(work >= clock.work(), "W never goes back: {clock:?} {deadline_ns}");
+                assert!(clock.ns_at(work) >= deadline_ns, "too early: {clock:?} {deadline_ns}");
+                if work > clock.work() {
+                    assert!(
+                        clock.ns_at(work - 1) < deadline_ns,
+                        "not the first such W: {clock:?} {deadline_ns}"
+                    );
+                }
+            }
+            None => assert!(
+                !clock.follows_work() || clock.rate_ns == 0,
+                "a clock that work moves gets everywhere: {clock:?} {deadline_ns}"
+            ),
+        }
+    }
+
+    #[test]
+    fn the_work_a_time_is_reached_at_is_the_formula_read_backwards() {
+        // A nanosecond for every eight instructions, and 1,000 for an exit: the default.
+        let mut clock = VirtualClock::on_work(Pace::new(1, 8), 1_000);
+        // Nothing has happened: 4 ms are 32 million instructions away.
+        assert_eq!(clock.work_at(4_000_000), Some(32_000_000));
+        // A time that has passed is reached where the clock stands.
+        assert_eq!(clock.work_at(0), Some(0));
+
+        // Three exits are worth 3,000 ns, which is 24,000 instructions fewer.
+        for _ in 0..3 {
+            clock.exit_taken(800);
+        }
+        assert_eq!(clock.now_ns(), 3_100);
+        assert_eq!(clock.work_at(4_000_000), Some(32_000_000 - 24_000));
+        // The next nanosecond starts at the next multiple of eight.
+        assert_eq!(clock.work_at(3_101), Some(808));
+        assert_eq!(clock.work_at(3_100), Some(800));
+
+        // Idle time is skipped, so it is not work either.
+        clock.wait_until(2_000_000);
+        assert_eq!(clock.work_at(4_000_000), Some(800 + 16_000_000));
+    }
+
+    #[test]
+    fn the_way_back_is_exact_for_every_pace_rate_and_deadline() {
+        let paces = [Pace::new(1, 8), Pace::new(1, 1), Pace::new(3, 7), Pace::new(5, 2)];
+        let rates = [(1, 1), (2, 1), (1, 2), (3, 7), (7, 3)];
+        for pace in paces {
+            for step in [0, 1, 1_000] {
+                for (rate_ns, rate_per) in rates {
+                    let mut clock = VirtualClock::on_work(pace, step);
+                    // A history: work, exits, a change of rate in the middle, an idle jump.
+                    clock.exit_taken(13);
+                    clock.exit_taken(40);
+                    clock.set_rate(rate_ns, rate_per);
+                    clock.exit_taken(97);
+                    clock.wait_until(clock.ns_at(97) + 55);
+                    clock.work_reached(131);
+                    let now = clock.ns_at(131);
+                    for deadline in now.saturating_sub(3)..now + 400 {
+                        check_work_at(&clock, deadline);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_clock_that_work_does_not_move_has_no_work_to_wait_for() {
+        let mut clock = VirtualClock::on_exits(1_000);
+        clock.exit_taken(5_000);
+        // The time it shows is reached where it stands. A later one never is, by work.
+        assert_eq!(clock.work_at(1_000), Some(5_000));
+        assert_eq!(clock.work_at(1_001), None);
+        assert_eq!(ManualClock::new().work_at(1), None);
+
+        // A clock that has been stopped is the same.
+        let mut stopped = VirtualClock::on_work(Pace::new(1, 8), 1_000);
+        stopped.set_rate(0, 1);
+        assert_eq!(stopped.work_at(1), None);
+    }
+
+    #[test]
+    fn a_time_past_the_end_of_the_clock_is_never_reached() {
+        let clock = VirtualClock::on_work(Pace::new(1, 8), 1_000);
+        // More work than a counter can hold would be needed.
+        assert_eq!(clock.work_at(u64::MAX), None);
+        check_work_at(&clock, u64::MAX / 9);
+    }
+
+    #[test]
+    fn a_stop_moves_the_clock_by_the_work_and_counts_no_exit() {
+        let mut clock = VirtualClock::on_work(Pace::new(1, 8), 1_000);
+        clock.exit_taken(800);
+        let target = clock.work_at(4_000_000).expect("work moves this clock");
+        clock.work_reached(target);
+        assert_eq!(clock.now_ns(), 4_000_000);
+        assert_eq!(clock.exits(), 1);
+        assert_eq!(clock.work(), target);
     }
 
     #[test]

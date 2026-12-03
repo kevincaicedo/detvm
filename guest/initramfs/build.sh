@@ -1,6 +1,7 @@
 #!/bin/sh
-# Builds the guest's initramfs as a plain cpio archive: busybox, one script, and a program of
-# our own that prints what the CPUID instruction answers inside the guest.
+# Builds the guest's initramfs as a plain cpio archive: busybox, one script, and two programs
+# of our own. One prints what the CPUID instruction answers inside the guest. The other has
+# two threads add to one number with no lock, and prints what is left of it.
 #
 #   guest/initramfs/build.sh
 #
@@ -28,23 +29,27 @@ if [ "$(sha256 "$busybox_apk")" != "$busybox_sha256" ]; then
     exit 2
 fi
 
-# The CPUID program: a static Linux binary, built with the linker inside the Rust toolchain,
-# so this works on a Mac too. The `guest` profile strips it and links it as one unit, so
+# Our own programs: static Linux binaries, built with the linker inside the Rust toolchain,
+# so this works on a Mac too. The `guest` profile strips them and links each as one unit, so
 # that its bytes follow the code it runs and not the rest of the repository.
 guest_target="x86_64-unknown-linux-musl"
-(cd "$repo" && cargo build --quiet --profile guest --locked --target "$guest_target" -p detvm-guest-cpuid)
+(cd "$repo" && cargo build --quiet --profile guest --locked --target "$guest_target" \
+    -p detvm-guest-cpuid -p detvm-guest-race)
 cpuid_program="$repo/target/$guest_target/guest/detvm-guest-cpuid"
+race_program="$repo/target/$guest_target/guest/detvm-guest-race"
 
 rm -rf "$root"
 mkdir -p "$root/bin"
 # An .apk is a gzip-compressed tar file.
 tar -xzOf "$busybox_apk" bin/busybox.static 2>/dev/null > "$root/bin/busybox"
 cp "$cpuid_program" "$root/bin/cpuid"
+cp "$race_program" "$root/bin/race"
 cp "$here/init" "$root/init"
-chmod 755 "$root/init" "$root/bin/busybox" "$root/bin/cpuid"
+chmod 755 "$root/init" "$root/bin/busybox" "$root/bin/cpuid" "$root/bin/race"
 
 # The kernel unpacks this archive into memory and runs /init.
 sh "$repo/scripts/mkcpio.sh" "$root" > "$out/initramfs.cpio"
 rm -rf "$root"
 echo "guest initramfs: the cpuid program has sha256 $(sha256 "$cpuid_program")"
+echo "guest initramfs: the race program has sha256 $(sha256 "$race_program")"
 echo "guest initramfs: $out/initramfs.cpio ($(basename "$busybox_apk" .apk), $(wc -c < "$out/initramfs.cpio" | tr -d ' ') bytes, sha256 $(sha256 "$out/initramfs.cpio"))"

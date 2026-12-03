@@ -9,8 +9,9 @@
 /bin/busybox mount -t sysfs sys /sys
 /bin/busybox mount -t devtmpfs dev /dev
 exec </dev/console >/dev/console 2>&1
-# busybox offers its tools under their own names, but must not replace our own program.
+# busybox offers its tools under their own names, but must not replace our own programs.
 /bin/busybox mv /bin/cpuid /cpuid
+/bin/busybox mv /bin/race /race
 /bin/busybox --install -s /bin
 export PATH=/bin
 
@@ -37,6 +38,28 @@ seconds="${seconds:-1}"
 echo "DETVM-GUEST: sleeping $seconds second(s) at $(cut -d' ' -f1 /proc/uptime)"
 sleep "$seconds"
 echo "DETVM-GUEST: awake at $(cut -d' ' -f1 /proc/uptime)"
+
+# A word on the kernel command line, detvm.spin, starts a process that never asks the kernel
+# for anything: a loop the shell runs by itself. This machine has one CPU, so the sleep
+# below ends only if the kernel's timer takes the CPU away from that loop. A monitor that
+# moves the guest's clock only when the guest calls it never does: the loop never calls.
+if grep -q -w 'detvm\.spin' /proc/cmdline; then
+    echo "DETVM-GUEST: spinning"
+    ( while :; do :; done ) &
+    spinner=$!
+    sleep 1
+    echo "DETVM-GUEST: the spinner was preempted, awake at $(cut -d' ' -f1 /proc/uptime)"
+    kill "$spinner"
+fi
+
+# Another word, detvm.race=N, runs two threads that each add one to the same number N
+# times, with no lock. What is left of the number says where the kernel switched between
+# the two: the same in every run with the same seed, and other with another seed when the
+# monitor preempts by its seed.
+rounds="$(sed -n 's/.*detvm\.race=\([0-9]*\).*/\1/p' /proc/cmdline)"
+if [ -n "$rounds" ]; then
+    echo "DETVM-GUEST: race $(/race "$rounds")"
+fi
 echo "DETVM-GUEST: interrupts"
 cat /proc/interrupts
 echo "DETVM-GUEST: done"

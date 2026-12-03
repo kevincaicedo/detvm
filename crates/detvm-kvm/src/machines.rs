@@ -8,6 +8,9 @@
 //!
 //! A machine can also count its guest's work, W, with a hardware counter of the host. That
 //! counter belongs to the monitor. The guest still has none.
+//!
+//! And a machine that counts can stop its guest at a chosen W, on a host whose KVM can step
+//! a guest: see [`Stops`].
 
 use detvm_boot::cpuid::{self, Leak, Shortfall};
 use detvm_boot::{layout, linux, long_mode};
@@ -15,9 +18,9 @@ use detvm_core::clock::NS_PER_EXIT;
 use detvm_core::guest::{LOAD_ADDR, Mode};
 use detvm_core::twin::PartHash;
 use detvm_core::{FirstBoard, Recording, Regs, RunRecord, VirtualClock, WorkUnit, msr};
-use detvm_progress::{GuestCounter, HostCpu, Measured, Scope, measured};
+use detvm_progress::{Alarm, GuestCounter, HostCpu, MARGIN, Measured, Scope, measured};
 
-use crate::linux::{Error, Kvm, KvmVcpu, Pmu, Vm, cores_for_guests, pin_to_cpu};
+use crate::linux::{Error, Kvm, KvmVcpu, Pmu, Stops, Vm, cores_for_guests, pin_to_cpu};
 
 // The core crate names the load address of a 64-bit flat guest without depending on the boot
 // crate. The two must agree.
@@ -103,6 +106,23 @@ impl Work {
     }
 }
 
+impl Stops {
+    /// The best this host can do for a machine that counts `work`: [`Stops::Exact`] where
+    /// the work is counted and KVM can step a guest, and [`Stops::AtExits`] elsewhere. For
+    /// tests, which have to run on both kinds of host and say which they found.
+    ///
+    /// # Errors
+    ///
+    /// Fails when KVM cannot be opened or refuses the question.
+    pub fn best_here(work: Option<Work>) -> Result<Self, Error> {
+        Ok(if work.is_some() && Kvm::open()?.has_step_exit()? {
+            Self::Exact
+        } else {
+            Self::AtExits
+        })
+    }
+}
+
 /// What a machine is built with, beyond its guest.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Setup {
@@ -113,18 +133,28 @@ pub struct Setup {
     /// What to count of the guest's work. `None` counts nothing: W then reads zero, and
     /// only a clock that needs no W can run the guest.
     pub work: Option<Work>,
+    /// How the machine brings its guest to a W it is asked to stop at. Anything but
+    /// [`Stops::AtExits`] needs `work`.
+    pub stops: Stops,
 }
 
 impl Setup {
     /// No planted leak, and the best this host can give: its time-stamp counter from the
-    /// monitor where KVM has the patch, and a count of guest work where the host has
-    /// hardware counters. See [`Counter::best_here`] and [`Work::best_here`].
+    /// monitor where KVM has the first part of the patch, a count of guest work where the
+    /// host has hardware counters, and stops at an exact W where KVM has the second part.
+    /// See [`Counter::best_here`], [`Work::best_here`] and [`Stops::best_here`].
     ///
     /// # Errors
     ///
     /// As for [`Counter::best_here`].
     pub fn best_here() -> Result<Self, Error> {
-        Ok(Self { leak: None, counter: Counter::best_here()?, work: Work::best_here() })
+        let work = Work::best_here();
+        Ok(Self {
+            leak: None,
+            counter: Counter::best_here()?,
+            work,
+            stops: Stops::best_here(work)?,
+        })
     }
 }
 
@@ -165,12 +195,19 @@ impl Machine {
         }
     }
 
-    /// Puts the CPU and its report together, and starts the count of guest work if the
-    /// set-up asks for one. The counter belongs to the calling thread, which is why a
-    /// machine must run on the thread that made it.
+    /// Puts the CPU and its report together, starts the count of guest work if the set-up
+    /// asks for one, and makes the CPU able to stop at a chosen W if it asks for that. The
+    /// counters belong to the calling thread, which is why a machine must run on the thread
+    /// that made it.
     fn assemble(mut vcpu: KvmVcpu, host: HostReport, setup: Setup) -> Result<Self, Error> {
         if let Some(work) = setup.work {
             vcpu.count_work(work.counter()?);
+        }
+        if setup.stops != Stops::AtExits {
+            // The alarm counts what the counter of W counts, in the guest only, whatever a
+            // planted leak does to the scope of W.
+            let work = setup.work.ok_or(Error::StopsNeedWork)?;
+            vcpu.stop_at_work(Alarm::open(work.unit)?, setup.stops, MARGIN)?;
         }
         Ok(Self { vcpu, host })
     }
@@ -310,7 +347,7 @@ pub fn with_memory(mut record: RunRecord, vcpu: &KvmVcpu) -> RunRecord {
 /// How the convenience functions below record: every exit, and a state hash every
 /// [`CHECKPOINT_EVERY`] exits.
 fn recording(max_exits: u64) -> Recording {
-    Recording { max_exits, burst: CHECKPOINT_EVERY, trace: true, checkpoints: true }
+    Recording::every(max_exits, CHECKPOINT_EVERY)
 }
 
 /// Runs `work` on a thread of its own that stays on CPU `cpu`, and returns what it gives.

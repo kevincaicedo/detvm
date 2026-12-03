@@ -41,6 +41,10 @@ target/release/detvm host | grep -q '^counter: virtual' && patched=1
 # them every guest runs on the clock that exits move, and the checks of W are left out.
 counted=0
 target/release/detvm host | grep -q '^work: counted' && counted=1
+# Whether it can stop a guest at an exact count of that work: the second part of the patch,
+# on a machine that counts. Without it the checks of milestone M5 are left out.
+exact=0
+target/release/detvm host | grep -q '^stops: exact' && exact=1
 
 echo "=== the host's settings"
 # For the record of the run. What the host is set to does not decide whether the checks pass.
@@ -52,8 +56,19 @@ sh scripts/cli-checks.sh target/release/detvm guest/out
 echo "=== the hostile twin: other cores, and the host under load"
 sh scripts/hostile-twin.sh target/release/detvm guest/out
 
-if [ "$patched" -eq 1 ] && [ "$counted" -eq 1 ]; then
+if [ "$exact" -eq 1 ]; then
+    echo "=== seeded preemption: twenty seeds, two boots each, the host under load"
+    # The milestone's hundred seeds are this script with its default, SEEDS=100.
+    SEEDS=20 sh scripts/preempt-seeds.sh target/release/detvm guest/out
+fi
+
+if [ "$patched" -eq 1 ] && [ "$exact" -eq 1 ]; then
     echo "=== all checks passed"
+elif [ "$patched" -eq 1 ] && [ "$counted" -eq 1 ]; then
+    echo "=== all checks passed that a host can run which cannot stop a guest at an exact count"
+    echo "    of its work. Guests got what was due to them at their next exit, and the checks of"
+    echo "    the precise stop were left out, so this run does not count for a milestone from M5"
+    echo "    on. Build and load the patched KVM modules again: host/README.md"
 elif [ "$patched" -eq 1 ]; then
     echo "=== all checks passed that a host without hardware counters can run."
     echo "    Guests ran on the clock that exits move, and the checks of the guest's work were"

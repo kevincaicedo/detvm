@@ -1,0 +1,170 @@
+SPDX-License-Identifier: GPL-2.0
+
+KVM: x86: let user space run a guest one instruction at a time (the detvm patch, part 2)
+
+Adds KVM_CAP_X86_STEP_EXIT, switched on and off per vCPU. While it is on, KVM_RUN returns
+with KVM_EXIT_X86_STEP after one guest instruction. It uses Intel's "monitor trap flag"
+VM-execution control, which changes nothing the guest can see: unlike
+KVM_GUESTDBG_SINGLESTEP it does not set RFLAGS.TF in the guest and does not drop the
+interrupt shadow of STI and MOV SS. Intel (VMX) only: AMD has no such control, and the
+capability reads 0 there. The text added to Documentation/virt/kvm/api.rst describes the
+interface.
+
+Against Linux 6.18.66, on top of kvm-rdtsc-exit-6.18.patch. Apply in the top directory of
+the kernel source with: patch -p1
+
+--- a/arch/x86/include/asm/kvm_host.h
++++ b/arch/x86/include/asm/kvm_host.h
+@@ -1092,6 +1092,9 @@
+ 	 */
+ 	bool pdptrs_from_userspace;
+ 
++	/* End KVM_RUN after one guest instruction: KVM_CAP_X86_STEP_EXIT. */
++	bool step_exit;
++
+ #if IS_ENABLED(CONFIG_HYPERV)
+ 	hpa_t hv_root_tdp;
+ #endif
+--- a/arch/x86/kvm/vmx/vmx.c
++++ b/arch/x86/kvm/vmx/vmx.c
+@@ -5929,6 +5929,11 @@
+ 
+ static int handle_monitor_trap(struct kvm_vcpu *vcpu)
+ {
++	/* KVM_CAP_X86_STEP_EXIT: the guest has executed its one instruction. */
++	if (vcpu->arch.step_exit) {
++		vcpu->run->exit_reason = KVM_EXIT_X86_STEP;
++		return 0;
++	}
+ 	return 1;
+ }
+ 
+@@ -7453,6 +7458,19 @@
+ 	if (vcpu->guest_debug & KVM_GUESTDBG_SINGLESTEP)
+ 		vmx_set_interrupt_shadow(vcpu, 0);
+ 
++	/*
++	 * KVM_CAP_X86_STEP_EXIT: with the "monitor trap flag" control the CPU leaves the
++	 * guest after one instruction, and changes nothing the guest can see. For a guest
++	 * that is not a nested hypervisor's, this is the only place that sets the control,
++	 * so it is also the place that clears it.
++	 */
++	if (!is_guest_mode(vcpu)) {
++		if (unlikely(vcpu->arch.step_exit))
++			exec_controls_setbit(vmx, CPU_BASED_MONITOR_TRAP_FLAG);
++		else
++			exec_controls_clearbit(vmx, CPU_BASED_MONITOR_TRAP_FLAG);
++	}
++
+ 	kvm_load_guest_xsave_state(vcpu);
+ 
+ 	pt_guest_enter(vmx);
+@@ -8567,6 +8585,8 @@
+ 	kvm_caps.tsc_scaling_ratio_frac_bits = 48;
+ 	kvm_caps.has_bus_lock_exit = cpu_has_vmx_bus_lock_detection();
+ 	kvm_caps.has_notify_vmexit = cpu_has_notify_vmexit();
++	kvm_caps.has_step_exit =
++		!!(vmcs_config.cpu_based_exec_ctrl & CPU_BASED_MONITOR_TRAP_FLAG);
+ 
+ 	set_bit(0, vmx_vpid_bitmap); /* 0 is reserved for host */
+ 
+--- a/arch/x86/kvm/x86.c
++++ b/arch/x86/kvm/x86.c
+@@ -4709,6 +4709,9 @@
+ 	case KVM_CAP_X86_NOTIFY_VMEXIT:
+ 		r = kvm_caps.has_notify_vmexit;
+ 		break;
++	case KVM_CAP_X86_STEP_EXIT:
++		r = kvm_caps.has_step_exit;
++		break;
+ 	case KVM_CAP_VM_TYPES:
+ 		r = kvm_caps.supported_vm_types;
+ 		break;
+@@ -5741,6 +5744,11 @@
+ 	case KVM_CAP_ENFORCE_PV_FEATURE_CPUID:
+ 		vcpu->arch.pv_cpuid.enforce = cap->args[0];
+ 		return 0;
++	case KVM_CAP_X86_STEP_EXIT:
++		if (!kvm_caps.has_step_exit || cap->args[0] > 1)
++			return -EINVAL;
++		vcpu->arch.step_exit = cap->args[0];
++		return 0;
+ 	default:
+ 		return -EINVAL;
+ 	}
+--- a/arch/x86/kvm/x86.h
++++ b/arch/x86/kvm/x86.h
+@@ -27,6 +27,8 @@
+ 	bool has_bus_lock_exit;
+ 	/* notify VM exit supported? */
+ 	bool has_notify_vmexit;
++	/* can a vCPU be stopped after one instruction? KVM_CAP_X86_STEP_EXIT */
++	bool has_step_exit;
+ 	/* bit mask of VM types */
+ 	u32 supported_vm_types;
+ 
+--- a/Documentation/virt/kvm/api.rst
++++ b/Documentation/virt/kvm/api.rst
+@@ -9297,6 +9297,43 @@
+ read itself. User space that wants to supply every reading of the counter has to deny
+ the register with KVM_X86_SET_MSR_FILTER and answer the KVM_EXIT_X86_RDMSR exits.
+ 
++8.91 KVM_CAP_X86_STEP_EXIT
++--------------------------
++
++:Architectures: x86, on Intel CPUs with the "monitor trap flag" VM-execution control
++:Target: vCPU
++:Parameters: args[0] is 1 to turn stepping on, 0 to turn it off
++:Returns: 0 on success, -EINVAL if args[0] is another value or the CPU cannot do it
++
++Not in mainline Linux: this is the detvm patch.
++
++KVM_CHECK_EXTENSION returns 1 where a vCPU can be stepped, and 0 elsewhere. AMD CPUs
++have no such control, so it is 0 there.
++
++While stepping is on for a vCPU, KVM_RUN returns with exit reason KVM_EXIT_X86_STEP as
++soon as the guest has executed one instruction in guest mode. The exit has no data. It
++is the CPU's own "monitor trap", and what counts as one instruction is the CPU's
++definition:
++
++ - an instruction that completes: the exit comes after it. For a REP string
++   instruction it comes after one iteration, with RIP still on the instruction;
++ - an instruction that faults, when the fault goes to the guest: the exit comes after
++   the fault has been delivered, before the first instruction of the guest's handler;
++ - an interrupt or exception that KVM_RUN injects: the exit comes after the delivery,
++   before the first instruction of the handler;
++ - an instruction that leaves the guest for a reason of its own (port I/O, CPUID, HLT,
++   an access KVM emulates): that exit is handled as always, and there is no
++   KVM_EXIT_X86_STEP for it. If KVM finishes the instruction in the kernel and enters
++   the guest again within the same KVM_RUN, the guest goes on to its next instruction
++   and KVM_EXIT_X86_STEP follows that one. If the exit goes to user space, KVM_RUN
++   returns with its usual exit reason.
++
++Unlike KVM_GUESTDBG_SINGLESTEP, stepping this way changes nothing the guest can see.
++That one sets RFLAGS.TF in the guest, where PUSHF reads it and where it is saved in
++the frame of every interrupt and exception taken while stepping, and it drops the
++one-instruction interrupt shadow of STI and MOV SS. This one leaves RFLAGS, the
++shadow and the debug registers alone.
++
+ 9. Known KVM API problems
+ =========================
+ 
+--- a/include/uapi/linux/kvm.h
++++ b/include/uapi/linux/kvm.h
+@@ -189,6 +189,7 @@
+  * so that no later exit reason can take it.
+  */
+ #define KVM_EXIT_X86_RDTSC        0x64760001
++#define KVM_EXIT_X86_STEP         0x64760002
+ 
+ /* For KVM_EXIT_INTERNAL_ERROR */
+ /* Emulate instruction failed. */
+@@ -982,6 +983,8 @@
+ #define KVM_CAP_GUEST_MEMFD_FLAGS 244
+ /* Not in mainline Linux: the detvm patch. See KVM_EXIT_X86_RDTSC. */
+ #define KVM_CAP_X86_RDTSC_EXIT 0x64760001
++/* Not in mainline Linux: the detvm patch. See KVM_EXIT_X86_STEP. */
++#define KVM_CAP_X86_STEP_EXIT 0x64760002
+ 
+ struct kvm_irq_routing_irqchip {
+ 	__u32 irqchip;

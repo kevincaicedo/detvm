@@ -30,8 +30,9 @@ WORKDIR /build/linux
 RUN apt-get update && apt-get install -y --no-install-recommends patch \
     && rm -rf /var/lib/apt/lists/*
 
-COPY kvm-rdtsc-exit.patch config.fragment check-config.sh /build/
-RUN patch -p1 --no-backup-if-mismatch < /build/kvm-rdtsc-exit.patch
+COPY kvm-rdtsc-exit.patch kvm-step-exit.patch config.fragment check-config.sh /build/
+RUN patch -p1 --no-backup-if-mismatch < /build/kvm-rdtsc-exit.patch \
+    && patch -p1 --no-backup-if-mismatch < /build/kvm-step-exit.patch
 
 # The stock configuration for a PC, which has the console, the initramfs and the power-off
 # that the rig needs, with what the fragment adds (KVM) and takes away (to build faster).

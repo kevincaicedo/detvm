@@ -172,7 +172,7 @@ pub fn count(plan: &CountPlan) -> Result<CountReport, Error> {
     let ram_len = usize::try_from(work.memory_end())
         .map_err(|_| Error::RamLen(usize::MAX))?
         .next_multiple_of(1 << 20);
-    let setup = Setup { leak: None, counter: plan.counter, work: None };
+    let setup = Setup { counter: plan.counter, ..Setup::default() };
     let mut machine = flat_machine_with_ram(&work.image(), Mode::Long, setup, ram_len)?;
     let stats = machine.vcpu.stats()?;
 
@@ -218,7 +218,7 @@ pub fn count(plan: &CountPlan) -> Result<CountReport, Error> {
             machine.vcpu.vm().ram().forget(COUNT_BUFFER, forget_len)?;
         }
         loop {
-            match machine.vcpu.run()? {
+            match machine.vcpu.run(None)? {
                 (_, Exit::Interrupted) => {}
                 (_, Exit::PortOut { port: COUNT_PORT, .. }) => break,
                 (_, other) => {

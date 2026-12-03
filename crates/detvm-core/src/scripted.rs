@@ -16,7 +16,8 @@ pub enum Step {
     Exit(TraceEvent),
     /// The host interrupts the run. Nothing happens in the guest.
     Interrupted,
-    /// The guest does this much work before its next exit. This is not an exit.
+    /// The guest does this much work before its next exit. This is not an exit. A CPU that
+    /// stops at a chosen W can be stopped anywhere inside it.
     Work(u64),
     /// The guest turns its interrupts on or off before its next exit. This is not an exit:
     /// the CPU goes straight on to the next step.
@@ -42,9 +43,16 @@ pub struct ScriptEnded;
 /// A [`Vcpu`] that replays a script.
 ///
 /// Its guest starts with interrupts off, as a real CPU does.
+///
+/// It comes in two kinds, like real hosts. The plain one runs from exit to exit and ignores
+/// a request to stop at a count of work, as a host does that cannot count or cannot step.
+/// The one made with [`ScriptedVcpu::stopping`] stops at the exact count, inside a
+/// [`Step::Work`] or in the work a replayed trace shows between two of its lines.
 #[derive(Debug)]
 pub struct ScriptedVcpu {
     steps: VecDeque<Step>,
+    /// Whether this CPU stops at a chosen W.
+    stops: bool,
     rip: u64,
     /// W at the last exit.
     work: u64,
@@ -84,6 +92,7 @@ impl ScriptedVcpu {
     pub fn new(steps: impl IntoIterator<Item = Step>) -> Self {
         Self {
             steps: steps.into_iter().collect(),
+            stops: false,
             rip: 0,
             work: 0,
             work_since: 0,
@@ -103,12 +112,24 @@ impl ScriptedVcpu {
         }
     }
 
+    /// The same CPU, made able to stop at a chosen W: see [`Vcpu::run`].
+    #[must_use]
+    pub fn stopping(mut self) -> Self {
+        self.stops = true;
+        self
+    }
+
     /// A CPU that causes the exits of a recorded trace again.
     ///
     /// Injections are left out, because they are the monitor's doing and it does them again.
     /// The answers the devices gave to port reads are not replayed either: the devices
     /// answer again, and a deterministic device gives the same answer. Each exit comes after
     /// the work the trace records for it.
+    ///
+    /// The lines of a trace that say where the monitor stopped the guest are no exits
+    /// either. They are kept as marks of where the guest stood at that W: when the monitor
+    /// stops the replayed guest at the same W, it finds the same instruction pointer. A
+    /// trace with such lines came from a CPU that stops at a chosen W, and so does this one.
     #[must_use]
     pub fn replay(trace: &Trace) -> Self {
         let exits = trace
@@ -117,7 +138,31 @@ impl ScriptedVcpu {
             .filter(|event| !matches!(event.kind, ExitKind::Injected { .. }))
             .cloned()
             .map(Step::Exit);
-        Self::new(exits)
+        let mut vcpu = Self::new(exits);
+        vcpu.stops = trace.events().iter().any(|event| is_mark(&event.kind));
+        vcpu
+    }
+
+    /// Where the guest really stands: the work the monitor has been told of, and what the
+    /// guest has done since.
+    fn position(&self) -> u64 {
+        self.work + self.work_since
+    }
+
+    /// The guest reached `target`, and is stopped there. A mark for that W, when the
+    /// script has one next, says where the guest stands.
+    fn stop_at(&mut self, target: u64) {
+        self.work = target;
+        self.work_since = 0;
+        // The guest ran to get here, so it took whatever interrupt it was holding.
+        self.holding_interrupt = false;
+        if let Some(Step::Exit(event)) = self.steps.front()
+            && is_mark(&event.kind)
+            && event.work == target
+        {
+            self.rip = event.rip;
+            self.steps.pop_front();
+        }
     }
 
     /// Every vector injected so far that the guest took or will take, in order.
@@ -182,19 +227,60 @@ impl ScriptedVcpu {
     }
 }
 
+/// Whether a line of a trace says where the monitor stopped the guest.
+fn is_mark(kind: &ExitKind) -> bool {
+    matches!(kind, ExitKind::Stopped | ExitKind::Preempted)
+}
+
 impl Vcpu for ScriptedVcpu {
     type Error = ScriptEnded;
 
-    fn run(&mut self) -> Result<(u64, Exit<'_>), ScriptEnded> {
+    fn run(&mut self, stop_at: Option<u64>) -> Result<(u64, Exit<'_>), ScriptEnded> {
         self.note_msr_answer();
         self.note_tsc_answer();
+        let stop_at = stop_at.filter(|_| self.stops);
+        // A guest that already stands at the count, or past it, is reported where it is.
+        if let Some(target) = stop_at
+            && self.position() >= target
+        {
+            let here = self.position();
+            self.stop_at(here);
+            return Ok((self.work, Exit::WorkReached));
+        }
         let event = loop {
-            match self.steps.pop_front().ok_or(ScriptEnded)? {
+            let step = self.steps.pop_front().ok_or(ScriptEnded)?;
+            // How far the guest gets in this step before anything else happens.
+            let ahead = match &step {
+                Step::Work(amount) => self.position() + amount,
+                Step::Exit(event) => self.position().max(event.work),
+                Step::Interrupted | Step::Interrupts { .. } => self.position(),
+            };
+            // The count lies inside this step: the guest is stopped there, and what is left
+            // of the step waits for the next run.
+            if let Some(target) = stop_at
+                && ahead >= target
+                && self.position() < target
+            {
+                match step {
+                    Step::Work(_) if ahead > target => {
+                        self.steps.push_front(Step::Work(ahead - target));
+                    }
+                    Step::Work(_) => {}
+                    other => self.steps.push_front(other),
+                }
+                self.stop_at(target);
+                return Ok((self.work, Exit::WorkReached));
+            }
+            match step {
                 // The guest may have worked since its last exit. The monitor is not told
                 // how much: that would be the host's timing.
                 Step::Interrupted => return Ok((self.work, Exit::Interrupted)),
                 Step::Interrupts { on } => self.interrupts_on = on,
                 Step::Work(amount) => self.work_since += amount,
+                // A mark the monitor did not stop at. The guest goes on past it.
+                Step::Exit(event) if is_mark(&event.kind) => {
+                    self.work_since = self.work_since.max(event.work.saturating_sub(self.work));
+                }
                 Step::Exit(event) => break event,
             }
         };
@@ -242,14 +328,21 @@ impl Vcpu for ScriptedVcpu {
             ExitKind::FailEntry { hardware_reason } => Exit::FailEntry { hardware_reason },
             ExitKind::InternalError { suberror } => Exit::InternalError { suberror },
             ExitKind::Unhandled { reason } => Exit::Unhandled { reason },
-            // Not an exit, so it cannot be scripted as one. A script that tries is wrong.
-            ExitKind::Injected { .. } => return Err(ScriptEnded),
+            // Not exits, so they cannot be scripted as one. A script that tries is wrong.
+            // (The two kinds of stop are marks, and were dealt with above.)
+            ExitKind::Injected { .. } | ExitKind::Stopped | ExitKind::Preempted => {
+                return Err(ScriptEnded);
+            }
         };
         Ok((self.work, exit))
     }
 
     fn work(&self) -> u64 {
         self.work
+    }
+
+    fn stops_at_work(&self) -> bool {
+        self.stops
     }
 
     fn regs(&self) -> Result<Regs, ScriptEnded> {

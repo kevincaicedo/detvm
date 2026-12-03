@@ -15,15 +15,15 @@ use std::process::ExitCode;
 use detvm_boot::cpuid::{self, Leak};
 use detvm_core::clock::NS_PER_EXIT;
 use detvm_core::guest::CountWork;
-use detvm_core::guest::{self, Mode};
+use detvm_core::guest::{self, Devices, Mode};
 use detvm_core::twin::short;
-use detvm_core::{Pace, RunRecord, Seed, Stop, WorkUnit, first_difference, msr};
+use detvm_core::{Pace, Preempt, RunRecord, Seed, Stop, WorkUnit, first_difference, msr};
 
 const USAGE: &str = "\
-detvm, a deterministic virtual machine monitor (milestone M4)
+detvm, a deterministic virtual machine monitor (milestone M5)
 
 Usage:
-  detvm run <guest> [--trace] [--max-exits N] [--long]
+  detvm run <guest> [--trace] [--max-exits N] [--long] [--pc]
       Run a flat guest once. Its serial output goes to standard output.
 
   detvm boot --kernel <vmlinux> [--initrd <cpio>] [--cmdline <text>] [--mem-mib N]
@@ -49,6 +49,21 @@ Usage:
       many rounds. Exit status 0 when every round was exact, 1 when one was not.
       `scripts/e1.sh` runs the whole experiment.
 
+  detvm stops [<loop>] [--stops N] [--gap N] [--margin N] [--cpu LIST] [--keep N]
+      Experiment E2: does a stop land at the count of work it was asked for, and how
+      late does the counter's interrupt arrive? Stop a guest that goes round <loop> for
+      ever N times (default 100000), at counts a seed draws, --gap units of work apart
+      on average (default 100000). At every stop compare the guest's registers with
+      the ones the loop's listing gives for that count. <loop> is one of the spin-*
+      guests of `detvm guests`. Without it, every one of them in turn. --margin is how
+      far before a count the counter's interrupt is asked for (default 512). Exit
+      status 0 when every stop was exact, 1 when one was not. `scripts/e2.sh` runs the
+      whole experiment.
+
+  detvm step <guest> [--max-steps N] [--long]
+      Run a flat guest one instruction at a time, and print the count of work and the
+      registers after each (at most N steps, default 64).
+
   detvm replay <dir> [--run N] [--cpu LIST] [--out DIR]
       Run a recorded run again and compare. <dir> is a directory that --out wrote, and
       N the number of the run in it (default 1). The record says what was run and how,
@@ -63,10 +78,11 @@ Usage:
       List the CPUs detvm runs guests on when --cpu is not given.
 
   detvm host
-      Say what this machine can do for a guest: whether its KVM has the detvm patch,
-      which lets the monitor supply the guest's time-stamp counter, whether it can
-      count a guest's work and what experiment E1 found about that count on this
-      CPU, and whether its CPU can make RDRAND fault.
+      Say what this machine can do for a guest: whether its KVM has the two parts of
+      the detvm patch, which let the monitor supply the guest's time-stamp counter and
+      run a guest one instruction at a time, whether it can count a guest's work and
+      what experiment E1 found about that count on this CPU, whether it can therefore
+      stop a guest at an exact count, and whether its CPU can make RDRAND fault.
 
   detvm guests
       List the built-in flat guests.
@@ -76,6 +92,7 @@ Usage:
 
 <guest> is the name of a built-in guest, or the path of a file holding raw machine
 code: 16-bit code loaded at 0x1000, or with --long 64-bit code loaded at 0x100000.
+With --pc the code finds the devices of a PC around it, a timer among them.
 
 Options for run, boot and twin:
   --seed N              The seed all of the run's randomness comes from (default 0).
@@ -103,8 +120,27 @@ Options for run, boot and twin:
                         for instructions, 1/1 for branches).
   --ns-per-exit N       How far one exit moves the guest's clock, in nanoseconds
                         (default 1000). Runs with different values are different runs.
+  --events exact|exits  Where the guest gets what it does not cause itself: a timer's
+                        interrupt, a point of --preempt, the end of --max-work.
+                        `exact` (the default whenever W is counted): at the count of
+                        work it is due at. The monitor stops the guest there, at the
+                        same instruction in every run. `exits`: at the guest's first
+                        exit after that, as in milestone M4. A guest that never exits
+                        then never gets it.
+  --preempt N           Seeded preemption: at points of the guest's work that the seed
+                        draws, N units apart on average, the guest's timer fires at
+                        once. A kernel then switches threads at places no run without
+                        this seed reaches.
+  --preempt-seed N      The seed the points of --preempt are drawn from, when it is not
+                        to be the run's seed.
+  --max-work N          End the run when the guest has done N units of work: with
+                        --events exact at exactly that count, otherwise at its first
+                        exit after it. Default where W is counted: 100,000,000,000 for
+                        a flat guest, a hundred times that for a kernel.
+  --append WORDS        For a kernel: more words for the end of its command line.
   --stall-seconds N     Give up on a guest that executes for N seconds of real time
-                        without one exit (default 60). 0 waits for ever.
+                        without one return to the monitor (default 60). 0 waits for
+                        ever.
 
 Options that break determinism on purpose, to show that the checks catch it. --leak
 can be given more than once:
@@ -114,11 +150,14 @@ can be given more than once:
                         does. The only way to run on a host without the detvm patch.
   --leak host-time      Add the host's clock to the guest's clock.
   --leak host-work      Let the counter of guest work run in the host too.
+  --leak no-step        Stop the guest where the counter's interrupt leaves it, short
+                        of the count it was asked to stop at, and call that the count.
   --no-rng-seed         Boot the kernel without a seed for its random numbers.
 
 Exit status: 0 the guest ran and halted, 1 twin runs differ (or a replay is not its
-record, or a round of `count` was not exact), 2 detvm could not run the guest, refused
-to, or gave up on it, 3 the guest ended in another way (reset, fault, exit limit).
+record, or a round of `count` or a stop of `stops` was not exact), 2 detvm could not
+run the guest, refused to, or gave up on it, 3 the guest ended in another way (reset,
+fault, exit limit, work limit).
 ";
 
 /// The command line a kernel gets when none is given.
@@ -138,6 +177,12 @@ const DEFAULT_CMDLINE: &str =
 const FLAT_MAX_EXITS: u64 = 1_000_000;
 /// The same for a kernel, which causes an exit for every byte it prints and more.
 const LINUX_MAX_EXITS: u64 = 100_000_000;
+/// Work a flat guest may do before a run is cut short, in the units W counts: a hundred
+/// thousand million, which a spinning guest gets through in well under a minute.
+const FLAT_MAX_WORK: u64 = 100_000_000_000;
+/// The same for a kernel: a hundred times that, twenty minutes and more of computing with
+/// no pause.
+const LINUX_MAX_WORK: u64 = 10_000_000_000_000;
 /// Guest memory for a kernel, in MiB.
 const DEFAULT_MEM_MIB: u64 = 128;
 /// How long a guest may execute without one exit before detvm gives up on it, in seconds of
@@ -182,6 +227,8 @@ fn command(args: &[String]) -> Result<ExitCode, String> {
         "boot" => boot(&Options::parse(rest)?),
         "twin" => twin(&Options::parse(rest)?),
         "count" => count(&Options::parse(rest)?),
+        "stops" => stops(&Options::parse(rest)?),
+        "step" => step(&Options::parse(rest)?),
         "replay" => replay(&Options::parse(rest)?),
         "image" => image(&Options::parse(rest)?),
         "cpu" => cpu(&Options::parse(rest)?),
@@ -196,7 +243,10 @@ fn command(args: &[String]) -> Result<ExitCode, String> {
         }
         "guests" => {
             for guest in guest::ALL {
-                println!("{:<8} {}", guest.name, guest.about);
+                println!("{:<11} {}", guest.name, guest.about);
+            }
+            for spin in detvm_core::spins::ALL {
+                println!("{:<11} {} (a loop of experiment E2)", spin.name, spin.about);
             }
             Ok(ExitCode::SUCCESS)
         }
@@ -229,6 +279,20 @@ struct Options {
     work: Option<WorkUnit>,
     /// What a unit of work is worth, when the user said.
     pace: Option<Pace>,
+    /// Where the guest gets what it does not cause itself, when the user said.
+    events: Option<Events>,
+    /// Seeded preemption: the mean gap between two points, in units of work.
+    preempt: Option<u64>,
+    /// The seed of the points, when it is not the run's.
+    preempt_seed: Option<u64>,
+    /// More words for the kernel's command line.
+    append: Option<String>,
+    /// Give a flat guest from a file the devices of a PC.
+    pc: bool,
+    /// For `stops` and `step`: the experiment's own numbers.
+    stops: StopOptions,
+    /// The most work the guest may do.
+    max_work: Option<u64>,
     stall_seconds: u64,
     out: Option<String>,
     checkpoint_every: u64,
@@ -247,6 +311,39 @@ enum ClockKind {
     Work,
     /// Its exits alone.
     Exits,
+}
+
+/// Where the guest gets what it does not cause itself: a timer's interrupt, a point of
+/// seeded preemption, the end of its budget of work.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Events {
+    /// At the exact W it is due at. The monitor stops the guest there.
+    Exact,
+    /// At the guest's first exit after it is due, as in milestone M4.
+    Exits,
+}
+
+impl Events {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Exact => "exact",
+            Self::Exits => "exits",
+        }
+    }
+
+    fn by_name(name: &str) -> Option<Self> {
+        [Self::Exact, Self::Exits].into_iter().find(|events| events.name() == name)
+    }
+}
+
+/// What `detvm stops` and `detvm step` were asked for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct StopOptions {
+    stops: u64,
+    gap: u64,
+    /// How far before a count the counter's interrupt is asked for. `None`: detvm's own.
+    margin: Option<u64>,
+    max_steps: u64,
 }
 
 /// What `detvm count` was asked for.
@@ -281,6 +378,13 @@ impl Options {
             clock: ClockKind::Work,
             work: None,
             pace: None,
+            events: None,
+            preempt: None,
+            preempt_seed: None,
+            append: None,
+            pc: false,
+            stops: StopOptions { stops: 100_000, gap: 100_000, margin: None, max_steps: 64 },
+            max_work: None,
             stall_seconds: DEFAULT_STALL_SECONDS,
             out: None,
             checkpoint_every: DEFAULT_CHECKPOINT_EVERY,
@@ -339,6 +443,21 @@ impl Options {
                     })?);
                 }
                 "--pace" => options.pace = Some(text(arg, args.next())?.parse()?),
+                "--events" => {
+                    let name = text(arg, args.next())?;
+                    options.events = Some(Events::by_name(&name).ok_or_else(|| {
+                        format!("--events takes `exact` or `exits`, got `{name}`")
+                    })?);
+                }
+                "--preempt" => options.preempt = Some(number(arg, args.next())?),
+                "--preempt-seed" => options.preempt_seed = Some(number(arg, args.next())?),
+                "--append" => options.append = Some(text(arg, args.next())?),
+                "--pc" => options.pc = true,
+                "--stops" => options.stops.stops = number(arg, args.next())?,
+                "--gap" => options.stops.gap = number(arg, args.next())?,
+                "--margin" => options.stops.margin = Some(number(arg, args.next())?),
+                "--max-steps" => options.stops.max_steps = number(arg, args.next())?,
+                "--max-work" => options.max_work = Some(number(arg, args.next())?),
                 "--rounds" => options.count.rounds = number(arg, args.next())?,
                 "--spins" => options.count.work.spins = number(arg, args.next())?,
                 "--length" => options.count.work.length = number(arg, args.next())?,
@@ -373,7 +492,58 @@ impl Options {
                         --clock exits"
                 .to_owned());
         }
+        options.check_events()?;
         Ok(options)
+    }
+
+    /// Refuses the combinations of options about stops that cannot mean anything.
+    fn check_events(&self) -> Result<(), String> {
+        let needs_work = |what: &str| {
+            format!(
+                "{what} needs a count of guest work: the guest is stopped at a count. Give \
+                 --work with --clock exits"
+            )
+        };
+        if self.unit().is_none() {
+            if self.events == Some(Events::Exact) {
+                return Err(needs_work("--events exact"));
+            }
+            if self.preempt.is_some() {
+                return Err(needs_work("--preempt"));
+            }
+            if self.leaks.no_step {
+                return Err(needs_work("--leak no-step"));
+            }
+        }
+        if self.events() == Events::Exits {
+            if self.preempt.is_some() {
+                return Err("--preempt stops the guest between two of its exits, and --events \
+                            exits never does"
+                    .to_owned());
+            }
+            if self.leaks.no_step {
+                return Err("--leak no-step breaks the stop at an exact count, and --events \
+                            exits makes none"
+                    .to_owned());
+            }
+        }
+        if self.leaks.host_work && self.events() == Events::Exact {
+            return Err("--leak host-work puts the host's work into the count, and a stop at \
+                        an exact count needs a count the host cannot move. Leave --events \
+                        out: with this leak a guest gets what is due to it at its exits"
+                .to_owned());
+        }
+        if self.preempt == Some(0) {
+            return Err("--preempt needs at least 1: the mean gap between two points, in \
+                        units of work"
+                .to_owned());
+        }
+        if self.preempt_seed.is_some() && self.preempt.is_none() {
+            return Err("--preempt-seed is the seed of --preempt's points, and --preempt \
+                        was not given"
+                .to_owned());
+        }
+        Ok(())
     }
 
     /// The options a recorded run was made with, and the command that made it.
@@ -403,6 +573,21 @@ impl Options {
             options.pace = Some(record.need("pace")?.parse()?);
         }
         options.ns_per_exit = record.number("ns per exit")?;
+        // Records from before milestone M5 have none of the three: every run was made with
+        // events at exits, no preemption and no budget of work.
+        options.events = Some(match record.get("events") {
+            None => Events::Exits,
+            Some(name) => {
+                Events::by_name(name).ok_or_else(|| format!("the record's events are `{name}`"))?
+            }
+        });
+        let optional = |name: &str| match record.get(name) {
+            None | Some("none") => Ok(None),
+            Some(_) => record.number(name).map(Some),
+        };
+        options.preempt = optional("preempt")?;
+        options.preempt_seed = optional("preempt seed")?;
+        options.max_work = optional("max work")?;
 
         if let Some(kernel) = record.get("kernel") {
             options.kernel = Some(kernel.to_owned());
@@ -414,6 +599,7 @@ impl Options {
         } else {
             options.guest = Some(record.need("guest")?.to_owned());
             options.long = record.flag("long mode")?;
+            options.pc = record.get("devices") == Some("pc");
         }
         options.seed = record.number("seed")?;
         for leak in record.need("leaks")?.split(' ').filter(|name| *name != "none") {
@@ -421,7 +607,23 @@ impl Options {
         }
         options.max_exits = Some(record.number("max exits")?);
         options.checkpoint_every = record.number("checkpoint every")?;
+        options.check_events()?;
         Ok((options, kind))
+    }
+
+    /// Where the guest of a run with these options gets what it does not cause itself: as
+    /// the user said, or at the exact W whenever W is counted. With the planted leak that
+    /// puts the host's work in the count, at exits: a stop at a count that the host
+    /// changes would land nowhere in particular, and the leak is about the count.
+    fn events(&self) -> Events {
+        let exact = self.unit().is_some() && !self.leaks.host_work;
+        self.events.unwrap_or(if exact { Events::Exact } else { Events::Exits })
+    }
+
+    /// The most work the guest of a run with these options may do: as the user said, or
+    /// the guest's own budget whenever W is counted. A run that counts nothing has none.
+    fn work_budget(&self, guest: &Guest) -> Option<u64> {
+        self.max_work.or_else(|| self.unit().map(|_| guest.default_max_work()))
     }
 
     /// What W counts in a run with these options, or `None` when nothing is counted.
@@ -452,12 +654,25 @@ impl Options {
 
     fn flat(&self, name: &str) -> Result<Guest, String> {
         if let Some(guest) = guest::by_name(name) {
-            return Ok(Guest::Flat { image: guest.image(), mode: guest.mode });
+            let devices = if self.pc { Devices::Pc } else { guest.devices };
+            return Ok(Guest::Flat { image: guest.image(), mode: guest.mode, devices });
         }
         let image = std::fs::read(name).map_err(|error| {
             format!("`{name}` is not a built-in guest, and reading it as a file failed: {error}")
         })?;
-        Ok(Guest::Flat { image, mode: if self.long { Mode::Long } else { Mode::Real } })
+        Ok(Guest::Flat {
+            image,
+            mode: if self.long { Mode::Long } else { Mode::Real },
+            devices: if self.pc { Devices::Pc } else { Devices::First },
+        })
+    }
+
+    /// The kernel's command line: the one given or the default, and the words to append.
+    fn kernel_cmdline(&self) -> String {
+        match &self.append {
+            Some(words) => format!("{} {words}", self.cmdline),
+            None => self.cmdline.clone(),
+        }
     }
 
     fn linux(&self, kernel: &str) -> Result<Guest, String> {
@@ -472,7 +687,7 @@ impl Options {
         Ok(Guest::Linux {
             kernel: read(kernel)?,
             initrd: self.initrd.as_deref().map(read).transpose()?,
-            cmdline: self.cmdline.clone(),
+            cmdline: self.kernel_cmdline(),
             ram_len,
             rng_seed: self.rng_seed.then(|| Seed(self.seed).bytes_for(RNG_SEED_PURPOSE)),
         })
@@ -491,6 +706,12 @@ impl Options {
             ns_per_exit: self.ns_per_exit,
             unit: self.unit(),
             pace: self.clock_pace(),
+            events: self.events(),
+            preempt: self.preempt.map(|mean_gap| Preempt {
+                seed: Seed(self.preempt_seed.unwrap_or(self.seed)),
+                mean_gap,
+            }),
+            max_work: self.work_budget(guest),
             stall_seconds: self.stall_seconds,
             cpu: self.cpus.as_ref().map(|cpus| cpus[index % cpus.len()]),
             index,
@@ -509,6 +730,9 @@ struct Leaks {
     host_time: bool,
     /// The counter of guest work also runs while the host works for the guest.
     host_work: bool,
+    /// A stop at a count of work is made where the counter's interrupt leaves the guest,
+    /// without stepping to the count.
+    no_step: bool,
 }
 
 impl Leaks {
@@ -519,6 +743,7 @@ impl Leaks {
         names.extend(self.host_tsc.then_some("host-tsc"));
         names.extend(self.host_time.then_some("host-time"));
         names.extend(self.host_work.then_some("host-work"));
+        names.extend(self.no_step.then_some("no-step"));
         if names.is_empty() { "none".to_owned() } else { names.join(" ") }
     }
 
@@ -528,11 +753,12 @@ impl Leaks {
             "host-tsc" => self.host_tsc = true,
             "host-time" => self.host_time = true,
             "host-work" => self.host_work = true,
+            "no-step" => self.no_step = true,
             _ => {
                 let leak = Leak::by_name(name).ok_or_else(|| {
                     format!(
-                        "--leak takes `rdrand`, `host-cpuid`, `host-tsc`, `host-time` or \
-                         `host-work`, got `{name}`"
+                        "--leak takes `rdrand`, `host-cpuid`, `host-tsc`, `host-time`, \
+                         `host-work` or `no-step`, got `{name}`"
                     )
                 })?;
                 if self.cpu.is_some_and(|planted| planted != leak) {
@@ -603,8 +829,8 @@ fn cpu_list(text: &str) -> Result<Vec<usize>, String> {
 
 /// Something detvm can run.
 enum Guest {
-    /// Raw machine code.
-    Flat { image: Vec<u8>, mode: Mode },
+    /// Raw machine code, and the devices it finds around it.
+    Flat { image: Vec<u8>, mode: Mode, devices: Devices },
     /// A Linux kernel, given as the contents of its `vmlinux` file.
     Linux {
         kernel: Vec<u8>,
@@ -620,6 +846,13 @@ impl Guest {
         match self {
             Self::Flat { .. } => FLAT_MAX_EXITS,
             Self::Linux { .. } => LINUX_MAX_EXITS,
+        }
+    }
+
+    fn default_max_work(&self) -> u64 {
+        match self {
+            Self::Flat { .. } => FLAT_MAX_WORK,
+            Self::Linux { .. } => LINUX_MAX_WORK,
         }
     }
 }
@@ -647,6 +880,12 @@ struct RunMode {
     unit: Option<WorkUnit>,
     /// What a unit of work is worth on the clock. [`Pace::STILL`] when work does not move it.
     pace: Pace,
+    /// Where the guest gets what it does not cause itself.
+    events: Events,
+    /// Seeded preemption, when the run has it.
+    preempt: Option<Preempt>,
+    /// The most work the guest may do.
+    max_work: Option<u64>,
     /// How long a guest may execute without an exit before detvm gives up, in seconds of
     /// real time. Zero waits for ever.
     stall_seconds: u64,
@@ -671,6 +910,44 @@ struct Ran {
     host: saved::Host,
     /// The counter of guest work, in words, or `none`.
     work_counter: String,
+    /// What the run's stops at exact counts of work came to, on a machine that makes them.
+    stops: Option<StopNumbers>,
+}
+
+/// What a run's stops at exact counts of work came to. For people: it reaches no guest and
+/// is in no record's fingerprint.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct StopNumbers {
+    stops: u64,
+    /// Single steps in all, and the most one stop took.
+    steps: u64,
+    most_steps: u64,
+    /// The largest skid of the counter's interrupt, and how many interrupts there were.
+    largest_skid: u64,
+    alarms: u64,
+    /// How far before a count the counter's interrupt was asked for.
+    margin: u64,
+    /// How often each skid occurred, sixteen values to a group.
+    skids: String,
+}
+
+impl std::fmt::Display for StopNumbers {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let count = |number: u64, one: &str, many: &str| {
+            if number == 1 { format!("1 {one}") } else { format!("{number} {many}") }
+        };
+        write!(
+            f,
+            "{} at an exact count of work, {} in all (at most {} for one stop). The counter's \
+             interrupt came {}, at most {} units of work late, with {} allowed for",
+            count(self.stops, "stop", "stops"),
+            count(self.steps, "single step", "single steps"),
+            self.most_steps,
+            if self.alarms == 1 { "once".to_owned() } else { format!("{} times", self.alarms) },
+            self.largest_skid,
+            self.margin
+        )
+    }
 }
 
 /// A time in nanoseconds, written in seconds.
@@ -772,6 +1049,7 @@ fn run(options: &Options) -> Result<ExitCode, String> {
     write_stdout(&record.console)?;
     eprintln!("detvm: on CPU {}: {}", ran.cpu, summary(record));
     eprintln!("detvm: the guest's clock reads {}", seconds(ran.clock_ns));
+    note_stops(&ran);
     Ok(match record.stop {
         // A flat guest that pokes at missing memory did what it was written to do.
         Stop::Halted | Stop::UnmappedMmio { .. } => ExitCode::SUCCESS,
@@ -802,6 +1080,7 @@ fn boot(options: &Options) -> Result<ExitCode, String> {
         seconds(ran.clock_ns),
         ran.real.as_secs_f64()
     );
+    note_stops(&ran);
     Ok(match record.stop {
         Stop::Halted => ExitCode::SUCCESS,
         _ => ExitCode::from(GUEST_ENDED_BADLY),
@@ -845,6 +1124,16 @@ fn twin(options: &Options) -> Result<ExitCode, String> {
     Ok(ExitCode::SUCCESS)
 }
 
+/// Says what a run's stops at exact counts of work came to, if it made any.
+fn note_stops(ran: &Ran) {
+    if let Some(stops) = ran.stops.as_ref().filter(|stops| stops.stops > 0) {
+        // A second of the guest's time, in nanoseconds.
+        let per_second = u128::from(stops.stops) * 1_000_000_000 / u128::from(ran.clock_ns.max(1));
+        eprintln!("detvm: {stops}. That is {per_second} stops for a second of the guest's time.");
+        eprintln!("detvm: skid by sixteens: {}", stops.skids);
+    }
+}
+
 /// What a run was, as its record says it: the machine that made it, what was run and how,
 /// and how it ended.
 fn record_of(options: &Options, guest: &Guest, kind: Kind, ran: &Ran) -> saved::Header {
@@ -864,11 +1153,17 @@ fn record_of(options: &Options, guest: &Guest, kind: Kind, ran: &Ran) -> saved::
     record.set("work counter", ran.work_counter.as_str());
     record.set("pace", options.clock_pace().to_string());
     record.set("ns per exit", options.ns_per_exit.to_string());
+    let or_none = |number: Option<u64>| number.map_or_else(|| "none".to_owned(), |n| n.to_string());
+    record.set("events", options.events().name());
+    record.set("preempt", or_none(options.preempt));
+    record.set("preempt seed", or_none(options.preempt_seed));
+    record.set("max work", or_none(options.work_budget(guest)));
 
     match guest {
-        Guest::Flat { image, mode } => {
+        Guest::Flat { image, mode, devices } => {
             record.set("guest", options.guest.as_deref().unwrap_or_default());
             record.set("long mode", yes_no(*mode == Mode::Long));
+            record.set("devices", if *devices == Devices::Pc { "pc" } else { "first" });
             record.set("image hash", saved::hash_hex(image));
         }
         Guest::Linux { kernel, initrd, cmdline, rng_seed, .. } => {
@@ -1041,7 +1336,7 @@ fn kvm_error(error: &detvm_kvm::Error) -> String {
             "{error}\n  A guest's clock must not follow a count the host can change. Run the \
              guest on a fast core (`detvm cores` lists them), or count with `--work branches`."
         ),
-        detvm_kvm::Error::Counter(detvm_progress::Error::Lost) => format!(
+        detvm_kvm::Error::Counter(detvm_progress::Error::Lost { .. }) => format!(
             "{error}\n  The run was ended: a clock that followed this count would have followed \
              the host. `scripts/host-check.sh` says what else on this machine uses the counters."
         ),
@@ -1060,6 +1355,11 @@ fn kvm_error(error: &detvm_kvm::Error) -> String {
             "{error}\n  The guest's clock follows the guest's work, and this host cannot count \
              it. `--clock exits` runs the guest on the clock of milestone M3, which needs no \
              counter. `detvm host` says what this machine can do."
+        ),
+        detvm_kvm::Error::NoStepExit => format!(
+            "{error}\n  `--events exits` runs the guest without such stops, as before milestone \
+             M5: what the guest does not cause itself then reaches it at its next exit. `detvm \
+             host` says what this machine can do."
         ),
         _ => error.to_string(),
     }
@@ -1210,6 +1510,174 @@ fn count(options: &Options) -> Result<ExitCode, String> {
     }
 }
 
+/// `detvm stops`: experiment E2.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn stops(options: &Options) -> Result<ExitCode, String> {
+    use detvm_core::spins;
+
+    let asked = options.stops;
+    let loops: Vec<spins::Spin> = match options.guest.as_deref() {
+        None | Some("all") => spins::ALL.to_vec(),
+        Some(name) => vec![spins::by_name(name).ok_or_else(|| {
+            let names: Vec<&str> = spins::ALL.iter().map(|spin| spin.name).collect();
+            format!("`{name}` is not a loop of experiment E2. They are: {}", names.join(", "))
+        })?],
+    };
+    let margin = asked.margin.unwrap_or(detvm_progress::MARGIN);
+    println!(
+        "stops: {} stops in each loop, at counts of work {} apart on average (seed {}). The \
+         counter's interrupt is asked for {} before each count{}",
+        grouped(asked.stops),
+        grouped(asked.gap),
+        options.seed,
+        grouped(margin),
+        if options.leaks.no_step {
+            ", and the guest is left where the interrupt found it (--leak no-step)"
+        } else {
+            ""
+        },
+    );
+
+    let mut exact = true;
+    let mut all = detvm_progress::StopStats::default();
+    for spin in loops {
+        let reports = on_kvm::stops(options, spin, margin).map_err(|error| kvm_error(&error))?;
+        for run in &reports {
+            let report = &run.report;
+            let stats = &report.stats;
+            let name = format!("CPU {}: {}", report.cpu.number, spin.name);
+            all.add(stats);
+            exact &= report.wrong == 0 && report.missed.is_none() && report.stops == asked.stops;
+            // The alarm counts what W counts. If the two differ, one of them is not
+            // exact, and a stop that lands on a wrong count is no stop at the count. The
+            // planted leak moves W by itself, and is not exact for that reason already.
+            exact &= report.alarm_counted == report.work;
+            println!(
+                "{name}: {} stops, {} wrong, {}",
+                grouped(report.stops),
+                grouped(report.wrong),
+                match report.missed {
+                    None => "none missed".to_owned(),
+                    Some((target, at)) => format!(
+                        "and then one MISSED: asked for at w={target}, and the guest came back \
+                         at w={at}, {} past it. The run ended there",
+                        at.saturating_sub(target)
+                    ),
+                }
+            );
+            for wrong in &report.first_wrong {
+                println!(
+                    "{name}:   stop {} at w={}: {}",
+                    wrong.number,
+                    wrong.target,
+                    wrong.differences.join("; ")
+                );
+            }
+            let skid = &stats.skid;
+            println!(
+                "{name}: the counter's interrupt came {} times. Units of work past its mark: \
+                 least {}, half at most {}, 999 in 1000 at most {}, most {}",
+                grouped(skid.total()),
+                skid.smallest().unwrap_or(0),
+                skid.at_most(500),
+                skid.at_most(999),
+                skid.largest(),
+            );
+            println!("{name}: skid by sixteens: {}", by_sixteens(skid));
+            println!(
+                "{name}: single steps for one stop: mean {}, most {}. One step added at most \
+                 {} to the count{}",
+                stats.steps.mean(),
+                stats.steps.largest(),
+                stats.largest_step,
+                if stats.early > 0 {
+                    format!(". {} returns from the guest were for another signal", stats.early)
+                } else {
+                    String::new()
+                },
+            );
+            println!(
+                "{name}: w={} at the end. The alarm's own counter counted {}{}",
+                grouped(report.work),
+                if report.alarm_counted == report.work {
+                    "the same".to_owned()
+                } else {
+                    format!("{}, which is NOT the same", grouped(report.alarm_counted))
+                },
+                if report.rereads == 1 {
+                    ". 1 read of the counter was made twice: the kernel's two times for it \
+                     disagreed at the first read and agreed at the second"
+                        .to_owned()
+                } else if report.rereads > 1 {
+                    format!(
+                        ". {} reads of the counter were made twice: each time the kernel's \
+                         two times for it disagreed at the first read and agreed at the second",
+                        grouped(report.rereads)
+                    )
+                } else {
+                    String::new()
+                },
+            );
+            let (with, without) = (run.real.as_secs_f64(), run.plain.as_secs_f64());
+            let per_stop = (with - without).max(0.0) * 1e6 / (report.stops.max(1) as f64);
+            println!(
+                "{name}: {with:.3} s with the stops, {without:.3} s for the same work with \
+                 one: {per_stop:.1} µs a stop, {:.2} µs a single step. Signals {}, \
+                 system-management interrupts {}.",
+                per_stop / (stats.steps.mean().max(1) as f64),
+                grouped(report.host.signals),
+                report.smis.map_or_else(|| "not reported".to_owned(), grouped),
+            );
+        }
+    }
+    println!(
+        "stops: {} stops in all. The counter's interrupt came at most {} units of work late, \
+         and {} are allowed for. A stop took {} single steps on average, {} at most.",
+        grouped(all.stops),
+        all.skid.largest(),
+        grouped(margin),
+        all.steps.mean(),
+        all.steps.largest(),
+    );
+    if exact {
+        println!("exact: every stop landed on the count it was asked for");
+        Ok(ExitCode::SUCCESS)
+    } else {
+        println!("NOT EXACT: at least one stop did not land on the count it was asked for");
+        Ok(ExitCode::from(DIFFERENT))
+    }
+}
+
+/// How often each skid occurred, sixteen values to a group.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn by_sixteens(spread: &detvm_progress::Spread) -> String {
+    let mut groups: std::collections::BTreeMap<u64, u64> = std::collections::BTreeMap::new();
+    for (value, count) in spread.occurred() {
+        *groups.entry(value / 16).or_default() += count;
+    }
+    if groups.is_empty() {
+        return "none".to_owned();
+    }
+    let groups: Vec<String> = groups
+        .iter()
+        .map(|(group, count)| format!("{}-{} {}", group * 16, group * 16 + 15, grouped(*count)))
+        .collect();
+    groups.join(", ")
+}
+
+/// `detvm step`: a flat guest, one instruction at a time.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn step(options: &Options) -> Result<ExitCode, String> {
+    let guest = options.guest()?;
+    let Guest::Flat { image, mode, .. } = &guest else {
+        return Err("`step` is for flat guests.".to_owned());
+    };
+    for line in on_kvm::step(options, image, *mode).map_err(|error| kvm_error(&error))? {
+        println!("{line}");
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
 /// The CPU model, microcode and kind of core of CPU `cpu`, as a record names them.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn host_on(cpu: usize) -> Result<saved::Host, String> {
@@ -1226,6 +1694,7 @@ fn host_on(cpu: usize) -> Result<saved::Host, String> {
 fn host_text() -> Result<String, String> {
     let kvm = detvm_kvm::Kvm::open().map_err(|error| kvm_error(&error))?;
     let patched = kvm.has_counter_exit().map_err(|error| kvm_error(&error))?;
+    let steps = kvm.has_step_exit().map_err(|error| kvm_error(&error))?;
     let intel = kvm
         .supported_cpuid()
         .map(|table| cpuid::is_intel(&table))
@@ -1289,6 +1758,23 @@ fn host_text() -> Result<String, String> {
         "counter: host. This KVM is stock, without the detvm patch: a guest would read the \
          host's time-stamp counter, so detvm runs one only with --leak host-tsc."
     };
+    let step = if steps {
+        "step: yes. This KVM has the second part of the detvm patch: it can run a guest one \
+         instruction at a time, and the guest cannot tell."
+    } else {
+        "step: no. This KVM cannot run a guest one instruction at a time without the guest \
+         noticing: the second part of the detvm patch is missing, or the CPU is not an Intel \
+         one."
+    };
+    let stops = if steps && counts {
+        "stops: exact. A guest is stopped at an exact count of its work, so what it does not \
+         cause itself reaches it at the same instruction in every run."
+    } else {
+        "stops: exits. A guest cannot be stopped at an exact count of its work here, which \
+         takes a count of that work and the step above. detvm runs a guest that counts its \
+         work only with --events exits: what it does not cause itself reaches it at its \
+         next exit."
+    };
     let random = if intel {
         "rdrand: faults. This CPU is an Intel one, and can make RDRAND and RDSEED fault."
     } else {
@@ -1296,7 +1782,7 @@ fn host_text() -> Result<String, String> {
          guest, and a guest that executes them anyway gets hardware randomness."
     };
     Ok(format!(
-        "{counter}\n{work}\n{random}\ncores: {}\ncpu: {}\nmicrocode: {}\n",
+        "{counter}\n{work}\n{step}\n{stops}\n{random}\ncores: {}\ncpu: {}\nmicrocode: {}\n",
         cores.join(" "),
         cpu.model_line(),
         cpu.microcode_word()
@@ -1318,15 +1804,16 @@ mod on_kvm {
 
     use std::time::{Duration, Instant};
 
-    use detvm_core::{Board, Clock, Recording, StatePart, VirtualClock, msr};
+    use detvm_core::guest::Mode;
+    use detvm_core::{Board, Clock, Exit, Recording, StatePart, Vcpu as _, VirtualClock, msr};
     use detvm_devices::PcBoard;
     use detvm_kvm::{
-        CountPlan, CountReport, Counter, Error, HostReport, LeakyClock, LinuxBoot, Machine, Setup,
-        StallGuard, Work,
+        CountPlan, CountReport, Counter, Error, Gaps, HostReport, KvmVcpu, LeakyClock, LinuxBoot,
+        Machine, Setup, StallGuard, Stepped, StopPlan, StopReport, Stops, Work,
     };
     use detvm_progress::{HostCpu, Scope};
 
-    use super::{Guest, Options, Ran, RunMode, saved, write_stdout};
+    use super::{Devices, Events, Guest, Options, Ran, RunMode, StopNumbers, saved, write_stdout};
 
     /// A CPU as a record names it.
     pub fn host_of(cpu: &HostCpu) -> saved::Host {
@@ -1355,6 +1842,20 @@ mod on_kvm {
             match self {
                 Self::Virtual(clock) => clock.exit_taken(work),
                 Self::Leaky(clock) => clock.exit_taken(work),
+            }
+        }
+
+        fn work_reached(&mut self, work: u64) {
+            match self {
+                Self::Virtual(clock) => clock.work_reached(work),
+                Self::Leaky(clock) => clock.work_reached(work),
+            }
+        }
+
+        fn work_at(&self, deadline_ns: u64) -> Option<u64> {
+            match self {
+                Self::Virtual(clock) => clock.work_at(deadline_ns),
+                Self::Leaky(clock) => clock.work_at(deadline_ns),
             }
         }
 
@@ -1405,12 +1906,19 @@ mod on_kvm {
             burst: mode.burst,
             trace: mode.trace,
             checkpoints: mode.checkpoints,
+            max_work: mode.max_work,
+            preempt: mode.preempt,
         };
         let scope = if mode.leaks.host_work { Scope::GuestAndHost } else { Scope::Guest };
         let setup = Setup {
             leak: mode.leaks.cpu,
             counter: if mode.leaks.host_tsc { Counter::Host } else { Counter::Virtual },
             work: mode.unit.map(|unit| Work { unit, scope }),
+            stops: match (mode.events, mode.leaks.no_step) {
+                (Events::Exits, _) => Stops::AtExits,
+                (Events::Exact, false) => Stops::Exact,
+                (Events::Exact, true) => Stops::AtAlarm,
+            },
         };
         let virtual_clock = VirtualClock::on_work(mode.pace, mode.ns_per_exit);
         let mut clock = if mode.leaks.host_time {
@@ -1425,13 +1933,27 @@ mod on_kvm {
         let describe = |machine: &Machine| {
             machine.vcpu.counter().map_or_else(|| "none".to_owned(), |counter| counter.describe())
         };
-        let (record, work_counter) = match guest {
-            Guest::Flat { image, mode: cpu_mode } => {
+        let (record, work_counter, stops) = match guest {
+            Guest::Flat { image, mode: cpu_mode, devices } => {
                 let mut machine = detvm_kvm::flat_machine(image, *cpu_mode, setup)?;
                 note_host(&machine.host, cpu);
                 let _guard = guard(&machine, mode)?;
                 let work_counter = describe(&machine);
-                (detvm_kvm::record_flat_on(&mut machine, how, &mut clock)?, work_counter)
+                let record = match devices {
+                    Devices::First => detvm_kvm::record_flat_on(&mut machine, how, &mut clock)?,
+                    Devices::Pc => {
+                        let mut board = PcBoard::new();
+                        let record = detvm_core::record(
+                            &mut machine.vcpu,
+                            &mut board,
+                            &mut clock,
+                            how,
+                            |_| {},
+                        )?;
+                        detvm_kvm::with_memory(record, &machine.vcpu)
+                    }
+                };
+                (record, work_counter, stop_numbers(&machine.vcpu))
             }
             Guest::Linux { kernel, initrd, cmdline, ram_len, rng_seed } => {
                 let boot = LinuxBoot {
@@ -1442,15 +1964,30 @@ mod on_kvm {
                     rng_seed: rng_seed.as_ref(),
                     setup,
                 };
-                let machine = detvm_kvm::linux_machine(&boot)?;
+                let mut machine = detvm_kvm::linux_machine(&boot)?;
                 note_host(&machine.host, cpu);
                 let _guard = guard(&machine, mode)?;
                 let work_counter = describe(&machine);
-                (boot_linux(machine, how, mode, &mut clock)?, work_counter)
+                let record = boot_linux(&mut machine, how, mode, &mut clock)?;
+                (record, work_counter, stop_numbers(&machine.vcpu))
             }
         };
         let (clock_ns, real) = (clock.now_ns(), started.elapsed());
-        Ok(Ran { record, cpu, clock_ns, real, host, work_counter })
+        Ok(Ran { record, cpu, clock_ns, real, host, work_counter, stops })
+    }
+
+    /// What a CPU's stops at exact counts came to, if it makes any.
+    fn stop_numbers(vcpu: &KvmVcpu) -> Option<StopNumbers> {
+        let stats = vcpu.stop_stats()?;
+        Some(StopNumbers {
+            stops: stats.stops,
+            steps: stats.steps.sum(),
+            most_steps: stats.steps.largest(),
+            largest_skid: stats.skid.largest(),
+            alarms: stats.skid.total(),
+            margin: vcpu.stop_margin().unwrap_or(0),
+            skids: super::by_sixteens(&stats.skid),
+        })
     }
 
     /// Experiment E1 on every CPU the options name, all at once: one guest each. Returns
@@ -1492,6 +2029,114 @@ mod on_kvm {
                 })
                 .collect()
         })
+    }
+
+    /// One run of experiment E2, and how long it took.
+    pub struct StopRun {
+        pub report: StopReport,
+        /// How long the run took, set-up included.
+        pub real: Duration,
+        /// How long the same work took with one stop, at its end.
+        pub plain: Duration,
+    }
+
+    /// Experiment E2 for one loop on every CPU the options name, all at once.
+    pub fn stops(
+        options: &Options,
+        spin: detvm_core::spins::Spin,
+        margin: u64,
+    ) -> Result<Vec<StopRun>, Error> {
+        let cpus = match &options.cpus {
+            Some(cpus) => cpus.clone(),
+            None => vec![detvm_kvm::cores_for_guests()?[0]],
+        };
+        let plan = StopPlan {
+            spin,
+            stops: options.stops.stops,
+            gaps: Gaps::Seeded { seed: detvm_core::Seed(options.seed), mean: options.stops.gap },
+            margin,
+            how: if options.leaks.no_step { Stops::AtAlarm } else { Stops::Exact },
+            counter: if options.leaks.host_tsc { Counter::Host } else { Counter::Virtual },
+            keep: options.count.keep,
+        };
+        std::thread::scope(|scope| {
+            let threads: Vec<_> = cpus
+                .iter()
+                .map(|&cpu| {
+                    scope.spawn(move || {
+                        detvm_kvm::pin_to_cpu(cpu)?;
+                        // An error ends the whole experiment, and the message that
+                        // reports it does not know which of the guests it came from.
+                        let said_where = |what: &str, error: Error| {
+                            eprintln!("detvm: on CPU {cpu}, {what}: {error}");
+                            error
+                        };
+                        // How long the runs take is measured for the person at the
+                        // terminal. It reaches no guest and decides nothing.
+                        #[allow(clippy::disallowed_methods)]
+                        let started = Instant::now();
+                        let report = detvm_kvm::stops(&plan)
+                            .map_err(|error| said_where("in the run with the stops", error))?;
+                        let real = started.elapsed();
+                        // The same work with one stop: what the guest's own running, and
+                        // setting the machine up, cost.
+                        let again = StopPlan { stops: 1, gaps: Gaps::Each(report.work), ..plan };
+                        #[allow(clippy::disallowed_methods)]
+                        let started = Instant::now();
+                        detvm_kvm::stops(&again).map_err(|error| {
+                            said_where("in the run of the same work with one stop", error)
+                        })?;
+                        Ok(StopRun { report, real, plain: started.elapsed() })
+                    })
+                })
+                .collect();
+            threads
+                .into_iter()
+                .map(|thread| {
+                    thread.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+                })
+                .collect()
+        })
+    }
+
+    /// A flat guest, one instruction at a time: a line for each step.
+    pub fn step(options: &Options, image: &[u8], cpu_mode: Mode) -> Result<Vec<String>, Error> {
+        let cpu = match &options.cpus {
+            Some(cpus) => cpus[0],
+            None => detvm_kvm::cores_for_guests()?[0],
+        };
+        detvm_kvm::pin_to_cpu(cpu)?;
+        let setup = Setup {
+            counter: if options.leaks.host_tsc { Counter::Host } else { Counter::Virtual },
+            work: options.unit().map(|unit| Work { unit, scope: Scope::Guest }),
+            ..Setup::default()
+        };
+        let mut machine = detvm_kvm::flat_machine(image, cpu_mode, setup)?;
+        let mut lines = Vec::new();
+        let mut steps = 0;
+        while steps < options.stops.max_steps {
+            let (work, what) = match machine.vcpu.step()? {
+                // The host interrupted the thread, and the guest did nothing.
+                (_, Stepped::Nothing) => continue,
+                (work, Stepped::Instruction) => (work, "one instruction".to_owned()),
+                (work, Stepped::Exit(Exit::PortOut { port, data, .. })) => {
+                    (work, format!("an exit: out port={port:#x} data={}", saved::hex(data)))
+                }
+                (work, Stepped::Exit(Exit::Hlt)) => (work, "an exit: hlt".to_owned()),
+                (work, Stepped::Exit(other)) => (work, format!("an exit: {other:?}")),
+            };
+            steps += 1;
+            let regs = machine.vcpu.regs()?;
+            lines.push(format!(
+                "step {steps:>3}: w={work} rip={:#x} rflags={:#x} rax={:#x} rbx={:#x} \
+                 rcx={:#x} rdx={:#x} rsp={:#x}  {what}",
+                regs.rip, regs.rflags, regs.rax, regs.rbx, regs.rcx, regs.rdx, regs.rsp
+            ));
+            if what == "an exit: hlt" || what.starts_with("an exit: ") && !what.contains("out ") {
+                break;
+            }
+        }
+        Ok(lines)
     }
 
     /// The guard against a guest that stops causing exits, unless the user switched it off.
@@ -1561,7 +2206,7 @@ mod on_kvm {
     }
 
     fn boot_linux(
-        mut machine: Machine,
+        machine: &mut Machine,
         how: Recording,
         mode: RunMode,
         clock: &mut RunClock,
@@ -1634,6 +2279,16 @@ fn count(_options: &Options) -> Result<ExitCode, String> {
 }
 
 #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+fn stops(_options: &Options) -> Result<ExitCode, String> {
+    Err(NO_KVM.to_owned())
+}
+
+#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+fn step(_options: &Options) -> Result<ExitCode, String> {
+    Err(NO_KVM.to_owned())
+}
+
+#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
 fn host_on(_cpu: usize) -> Result<saved::Host, String> {
     Err(NO_KVM.to_owned())
 }
@@ -1651,14 +2306,14 @@ fn host_cpuid_text() -> Result<String, String> {
 #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
 fn run_guest(guest: &Guest, mode: RunMode) -> Result<Ran, String> {
     let what = match guest {
-        Guest::Flat { image, mode: Mode::Real } => {
+        Guest::Flat { image, mode: Mode::Real, .. } => {
             format!(
                 "a 16-bit flat guest of {} bytes, loaded at {:#x}",
                 image.len(),
                 guest::LOAD_ADDR
             )
         }
-        Guest::Flat { image, mode: Mode::Long } => {
+        Guest::Flat { image, mode: Mode::Long, .. } => {
             format!(
                 "a 64-bit flat guest of {} bytes, loaded at {:#x}",
                 image.len(),
@@ -1685,6 +2340,9 @@ fn run_guest(guest: &Guest, mode: RunMode) -> Result<Ran, String> {
         mode.ns_per_exit,
         mode.unit,
         mode.pace,
+        mode.events,
+        mode.preempt,
+        mode.max_work,
         mode.stall_seconds,
         mode.cpu,
         mode.index,
@@ -1694,4 +2352,18 @@ fn run_guest(guest: &Guest, mode: RunMode) -> Result<Ran, String> {
          monitor's logic against a scripted CPU, and scripts/qemu-rig/run.sh runs the real \
          thing inside an emulated x86-64 Linux."
     ))
+}
+
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+mod tests {
+    use super::kvm_error;
+
+    /// A host that counts and cannot step refuses a run with exact stops. The refusal must
+    /// name the option that runs the guest anyway: there is no quiet fallback.
+    #[test]
+    fn a_host_that_cannot_step_is_told_how_to_run_its_guest() {
+        let message = kvm_error(&detvm_kvm::Error::NoStepExit);
+        assert!(message.contains("one instruction at a time"), "{message}");
+        assert!(message.contains("--events exits"), "{message}");
+    }
 }

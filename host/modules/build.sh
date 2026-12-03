@@ -1,11 +1,15 @@
 #!/bin/sh
 # Builds this machine's three KVM modules again, from its own kernel's source, with the detvm
-# patch. Nothing is installed and nothing is loaded: the modules are written to host/out/.
+# patches. Nothing is installed and nothing is loaded: the modules are written to host/out/.
 #
 #   host/modules/build.sh            build the patched modules for the running kernel
-#   host/modules/build.sh --stock    build them without the patch, to check the build: the
+#   host/modules/build.sh --stock    build them without the patches, to check the build: the
 #                                    result must hold the same machine code, byte for
 #                                    byte, as the modules the kernel came with
+#
+# The patches are the two in host/patches for the kernel's release, applied in this order:
+# kvm-rdtsc-exit (the guest's time-stamp counter comes from the monitor) and kvm-step-exit
+# (the monitor can run the guest one instruction at a time).
 #
 # Needs no root. Needs the kernel's headers (linux-headers-<release>), the compiler the
 # kernel was built with, and about 2 GB of disk for the kernel source, which is fetched once
@@ -39,8 +43,12 @@ version="$(dpkg-query -W -f='${Version}' "linux-image-$kernel" 2>/dev/null)" \
     || die "linux-image-$kernel is not an installed package: only Ubuntu's kernels are known here"
 package="linux-source-${kernel%%-*}"
 series="$(sed -n 's/^VERSION = //p;s/^PATCHLEVEL = //p' "$headers/Makefile" | paste -sd.)"
-patch_file="$repo/host/patches/kvm-rdtsc-exit-$series.patch"
-[ -f "$patch_file" ] || die "no patch for Linux $series ($patch_file)"
+patch_files=""
+for change in kvm-rdtsc-exit kvm-step-exit; do
+    patch_file="$repo/host/patches/$change-$series.patch"
+    [ -f "$patch_file" ] || die "no patch for Linux $series ($patch_file)"
+    patch_files="$patch_files $patch_file"
+done
 
 mkdir -p "$work"
 deb="$work/${package}_${version}_all.deb"
@@ -73,10 +81,11 @@ if [ ! -f "$tree/.detvm-prepared" ]; then
     touch "$tree/.detvm-prepared"
 fi
 
-# The files the patch touches are kept aside as they came, so that every build starts from
-# the same source whatever the patch looked like last time.
+# The files the patches touch are kept aside as they came, so that every build starts from
+# the same source whatever the patches looked like last time.
 pristine="$work/pristine"
-touched="$(sed -n 's|^+++ b/||p' "$patch_file")"
+# shellcheck disable=SC2086 # One word per patch file, and none of them has a space.
+touched="$(sed -n 's|^+++ b/||p' $patch_files | sort -u)"
 for file in $touched; do
     if [ ! -f "$pristine/$file" ]; then
         mkdir -p "$pristine/$(dirname "$file")"
@@ -85,8 +94,10 @@ for file in $touched; do
     cp "$pristine/$file" "$tree/$file"
 done
 if [ "$stock" = 0 ]; then
-    say "applying $(basename "$patch_file")"
-    (cd "$tree" && patch -p1 --no-backup-if-mismatch -s < "$patch_file")
+    for patch_file in $patch_files; do
+        say "applying $(basename "$patch_file")"
+        (cd "$tree" && patch -p1 --no-backup-if-mismatch -s < "$patch_file")
+    done
 fi
 
 # The kernel's own build passed three things to make that its configuration file does not

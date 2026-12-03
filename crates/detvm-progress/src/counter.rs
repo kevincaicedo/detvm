@@ -52,7 +52,17 @@ pub enum Error {
     /// The count has a hole in it: for a while the thread ran and nothing counted. The
     /// kernel took the counter away (it is opened "pinned", which turns sharing into this
     /// error), or the thread ran on a kind of core its counter does not exist on.
-    Lost,
+    Lost {
+        /// Which counter said so: the one W is read from, the alarm, or a meter.
+        counter: &'static str,
+        /// The nanoseconds the counter was switched on while its thread ran, as the kernel
+        /// has them.
+        enabled: u64,
+        /// The nanoseconds of those that it sat on a hardware counter. Zero, like
+        /// `enabled`, when the kernel answered the read with nothing at all: its way of
+        /// saying that it took a pinned counter off the hardware for good.
+        running: u64,
+    },
     /// A `read` of the counter returned something other than three numbers.
     BadRead(usize),
     /// A description of an event in the kernel's files could not be understood.
@@ -92,12 +102,23 @@ impl fmt::Display for Error {
                 "this CPU does not count {unit} exactly ({cpu}): {why}. Measured in experiment \
                  E1"
             ),
-            Self::Lost => f.write_str(
-                "the guest's thread ran for a while with nothing counting its work, so the \
-                 count is not complete. Either something else on this machine is using every \
-                 hardware counter, or the thread ran on another kind of core than the one \
-                 its counter was opened on",
-            ),
+            Self::Lost { counter, enabled, running } => {
+                f.write_str(
+                    "the guest's thread ran for a while with nothing counting its work, so \
+                     the count is not complete. Either something else on this machine is \
+                     using every hardware counter, or the thread ran on another kind of core \
+                     than the one its counter was opened on",
+                )?;
+                if *enabled == 0 && *running == 0 {
+                    write!(f, " ({counter}: the kernel took it off the hardware and reads nothing)")
+                } else {
+                    write!(
+                        f,
+                        " ({counter}: switched on for {enabled} ns, on the hardware for \
+                         {running} ns of them)"
+                    )
+                }
+            }
             Self::BadRead(len) => write!(f, "a read of the counter returned {len} bytes, not 24"),
             Self::BadAlias { path, text } => {
                 write!(f, "cannot make sense of the event `{text}` in {path}")
@@ -117,12 +138,12 @@ impl std::error::Error for Error {
 
 /// One counting unit of the machine: the CPU's counters, or one kind of core's.
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct CountingUnit {
+pub(crate) struct CountingUnit {
     /// The kernel's name for it: `cpu`, or on a CPU with two kinds of core `cpu_core` and
     /// `cpu_atom`.
-    name: String,
+    pub(crate) name: String,
     /// The number `perf_event_open` knows it by.
-    type_: u32,
+    pub(crate) type_: u32,
 }
 
 /// Reads a list of CPU numbers such as `0-15`. `None` when the text is not one.
@@ -195,16 +216,28 @@ fn branch_event(cpu: &HostCpu) -> Result<u64, Error> {
     }
 }
 
+/// The event that counts `unit` on the CPU the calling thread is on, and the counting unit
+/// it belongs to.
+pub(crate) fn event_for(unit: WorkUnit) -> Result<(CountingUnit, u64), Error> {
+    let cpu = HostCpu::here().map_err(|source| Error::Os { call: "sched_getcpu", source })?;
+    let counters = unit_of_cpu(cpu.number)?;
+    let config = match unit {
+        WorkUnit::Instructions => named_event(&counters, "instructions")?,
+        WorkUnit::Branches => branch_event(&cpu)?,
+    };
+    Ok((counters, config))
+}
+
 /// An open counter. Closing it frees the hardware counter.
 #[derive(Debug)]
-struct Event {
+pub(crate) struct Event {
     fd: OwnedFd,
 }
 
 impl Event {
     /// Opens a counter for the calling thread (`cpu` is `None`), or for everything that runs
     /// on one CPU.
-    fn open(attr: &sys::perf_event_attr, cpu: Option<usize>) -> Result<Self, Error> {
+    pub(crate) fn open(attr: &sys::perf_event_attr, cpu: Option<usize>) -> Result<Self, Error> {
         let (pid, cpu): (libc::pid_t, libc::c_int) = match cpu {
             None => (0, -1),
             Some(cpu) => (-1, libc::c_int::try_from(cpu).unwrap_or(libc::c_int::MAX)),
@@ -231,8 +264,60 @@ impl Event {
         Ok(Self { fd: unsafe { OwnedFd::from_raw_fd(fd) } })
     }
 
+    /// Makes the counter interrupt after `period` more events, counted from now, and after
+    /// every `period` from then on. The kernel starts the count afresh, and switches the
+    /// counter back on if it had switched it off for interrupting too often.
+    pub(crate) fn set_period(&self, period: u64) -> Result<(), Error> {
+        // SAFETY: the kernel reads one u64 behind the pointer, which is a live local.
+        let ret = unsafe {
+            libc::ioctl(
+                self.fd.as_raw_fd(),
+                sys::PERF_EVENT_IOC_PERIOD as libc::Ioctl,
+                ptr::from_ref(&period),
+            )
+        };
+        if ret < 0 {
+            return Err(Error::Os {
+                call: "PERF_EVENT_IOC_PERIOD",
+                source: io::Error::last_os_error(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Has the kernel send `signal` to the calling thread, and to no other, every time the
+    /// counter interrupts.
+    pub(crate) fn signal_this_thread(&self, signal: libc::c_int) -> Result<(), Error> {
+        let fd = self.fd.as_raw_fd();
+        let failed = |call| Error::Os { call, source: io::Error::last_os_error() };
+        // SAFETY: gettid takes no argument and cannot fail.
+        let thread = unsafe { libc::syscall(libc::SYS_gettid) };
+        let owner =
+            sys::f_owner_ex { type_: sys::F_OWNER_TID, pid: i32::try_from(thread).unwrap_or(0) };
+        // SAFETY: F_SETOWN_EX reads one `f_owner_ex` behind the pointer, a live local. The
+        // other two calls take plain numbers.
+        unsafe {
+            if libc::fcntl(fd, sys::F_SETOWN_EX, ptr::from_ref(&owner)) < 0 {
+                return Err(failed("fcntl(F_SETOWN_EX)"));
+            }
+            if libc::fcntl(fd, sys::F_SETSIG, signal) < 0 {
+                return Err(failed("fcntl(F_SETSIG)"));
+            }
+            let flags = libc::fcntl(fd, libc::F_GETFL);
+            if flags < 0 || libc::fcntl(fd, libc::F_SETFL, flags | libc::O_ASYNC) < 0 {
+                return Err(failed("fcntl(O_ASYNC)"));
+            }
+        }
+        Ok(())
+    }
+
+    /// The raw descriptor.
+    pub(crate) fn as_raw_fd(&self) -> i32 {
+        self.fd.as_raw_fd()
+    }
+
     /// The count, and for how long the event was enabled and was on a hardware counter.
-    fn read(&self) -> Result<sys::read_format, Error> {
+    pub(crate) fn read(&self, counter: &'static str) -> Result<sys::read_format, Error> {
         let mut out = sys::read_format::default();
         // SAFETY: the kernel writes at most `size_of::<read_format>()` bytes into `out`,
         // which is a live, exclusive value of that size.
@@ -242,15 +327,62 @@ impl Event {
         match usize::try_from(len) {
             Err(_) => Err(Error::Os { call: "read a counter", source: io::Error::last_os_error() }),
             // The kernel's way of saying that a pinned event could not stay on its counter.
-            Ok(0) => Err(Error::Lost),
+            Ok(0) => Err(Error::Lost { counter, enabled: 0, running: 0 }),
             Ok(len) if len == size_of_val(&out) => Ok(out),
             Ok(len) => Err(Error::BadRead(len)),
         }
     }
 }
 
+impl Event {
+    /// Reads the counter and checks that it has counted for as long as it was switched on:
+    /// the kernel keeps two times for an event, how long it was switched on while its
+    /// thread ran, and how long it sat on a hardware counter. For a pinned event the two
+    /// are the same, unless the thread ran somewhere the event cannot count: on the other
+    /// kind of core of a CPU with two kinds. Nothing is counted there, and the kernel
+    /// reports no error. The two times do.
+    ///
+    /// The second part of the answer says whether the read had to be made twice. The
+    /// kernel hands out the two times one after the other, without the lock that guards
+    /// them (`__perf_event_read_value` in `kernel/events/core.c`), and it can take the CPU
+    /// away from the reading thread in between. The time on the hardware then includes the
+    /// microseconds up to that moment, and the time switched on does not: the read says
+    /// that the counter counted for longer than it was on. Measured on the reference box,
+    /// that is one read in about a thousand million, 2,480 ns ahead when it was first
+    /// seen. It says nothing about the count. A real hole in the count is in the kernel's
+    /// own sums and is there at every later read, so a pair that disagrees is read once
+    /// more, and only a second disagreement is an error.
+    pub(crate) fn read_counting(
+        &self,
+        counter: &'static str,
+    ) -> Result<(sys::read_format, bool), Error> {
+        counting(counter, || self.read(counter))
+    }
+}
+
+/// [`Event::read_counting`], with the reading left to the caller so that a test can say
+/// what the kernel answers.
+fn counting(
+    counter: &'static str,
+    mut read: impl FnMut() -> Result<sys::read_format, Error>,
+) -> Result<(sys::read_format, bool), Error> {
+    let first = read()?;
+    if first.time_enabled == first.time_running {
+        return Ok((first, false));
+    }
+    let second = read()?;
+    if second.time_enabled == second.time_running {
+        return Ok((second, true));
+    }
+    Err(Error::Lost { counter, enabled: second.time_enabled, running: second.time_running })
+}
+
+/// What the errors call the counter W is read from, and a counter of something else.
+const WORK: &str = "the counter of the guest's work";
+const METER: &str = "a counter of something other than work";
+
 /// The settings every counter here shares.
-fn attr(type_: u32, config: u64, flags: u64) -> sys::perf_event_attr {
+pub(crate) fn attr(type_: u32, config: u64, flags: u64) -> sys::perf_event_attr {
     sys::perf_event_attr {
         type_,
         size: sys::PERF_ATTR_SIZE_VER0,
@@ -279,6 +411,8 @@ pub struct GuestCounter {
     last: u64,
     /// The sum of every change seen so far: W.
     total: u64,
+    /// How many reads had to be made twice: see [`GuestCounter::rereads`].
+    rereads: u64,
 }
 
 impl GuestCounter {
@@ -290,21 +424,16 @@ impl GuestCounter {
     /// CPU, or when the kernel refuses (a `perf_event_paranoid` setting above 1 refuses a
     /// plain user).
     pub fn open(unit: WorkUnit, scope: Scope) -> Result<Self, Error> {
-        let cpu = HostCpu::here().map_err(|source| Error::Os { call: "sched_getcpu", source })?;
-        let counters = unit_of_cpu(cpu.number)?;
-        let config = match unit {
-            WorkUnit::Instructions => named_event(&counters, "instructions")?,
-            WorkUnit::Branches => branch_event(&cpu)?,
-        };
+        let (counters, config) = event_for(unit)?;
         let mut flags = sys::FLAG_PINNED;
         if scope == Scope::Guest {
             flags |= sys::FLAG_EXCLUDE_HOST;
         }
         let event = Event::open(&attr(counters.type_, config, flags), None)?;
         let place = format!("{} event {config:#x}", counters.name);
-        let mut counter = Self { event, unit, scope, place, last: 0, total: 0 };
+        let mut counter = Self { event, unit, scope, place, last: 0, total: 0, rereads: 0 };
         // Whatever the counter holds now is not guest work.
-        counter.last = counter.event.read()?.value;
+        counter.last = counter.event.read(WORK)?.value;
         Ok(counter)
     }
 
@@ -319,18 +448,19 @@ impl GuestCounter {
     /// [`Error::Lost`] when the kernel took the counter away at some point: the count would
     /// have a hole in it.
     pub fn read(&mut self) -> Result<u64, Error> {
-        let now = self.event.read()?;
-        // The kernel keeps two times for an event: how long it was switched on while its
-        // thread ran, and how long it sat on a hardware counter. For a pinned event the two
-        // are the same, unless the thread ran somewhere the event cannot count: on the
-        // other kind of core of a CPU with two kinds. Nothing is counted there, and the
-        // kernel reports no error. The two times do.
-        if now.time_enabled != now.time_running {
-            return Err(Error::Lost);
-        }
+        let (now, again) = self.event.read_counting(WORK)?;
+        self.rereads += u64::from(again);
         self.total += now.value.wrapping_sub(self.last);
         self.last = now.value;
         Ok(self.total)
+    }
+
+    /// How many reads had to be made twice, because the kernel's two times for the counter
+    /// disagreed the first time and agreed the second. Such a read is the kernel's, caught
+    /// between two numbers, and says nothing about the count.
+    #[must_use]
+    pub fn rereads(&self) -> u64 {
+        self.rereads
     }
 
     /// What this counter counts.
@@ -398,7 +528,7 @@ impl Meter {
     }
 
     fn start(event: Event) -> Result<Self, Error> {
-        let last = event.read()?.value;
+        let last = event.read(METER)?.value;
         Ok(Self { event, last })
     }
 
@@ -408,7 +538,7 @@ impl Meter {
     ///
     /// Fails when the kernel took the counter away.
     pub fn take(&mut self) -> Result<u64, Error> {
-        let now = self.event.read()?.value;
+        let now = self.event.read(METER)?.value;
         let change = now.wrapping_sub(self.last);
         self.last = now;
         Ok(change)
@@ -456,6 +586,66 @@ mod tests {
         assert_eq!(cpu_list("5"), Some(vec![5]));
         assert_eq!(cpu_list(""), Some(vec![]));
         assert_eq!(cpu_list("a-b"), None);
+    }
+
+    /// What a read answers: a count, the time switched on and the time on the hardware.
+    fn answer(value: u64, time_enabled: u64, time_running: u64) -> sys::read_format {
+        sys::read_format { value, time_enabled, time_running }
+    }
+
+    /// Runs `counting` against the answers given, and says how many of them it asked for.
+    fn counted(answers: &[sys::read_format]) -> (Result<(sys::read_format, bool), Error>, usize) {
+        let mut asked = 0;
+        let result = counting("a test counter", || {
+            asked += 1;
+            Ok(answers[asked - 1])
+        });
+        (result, asked)
+    }
+
+    #[test]
+    fn a_read_whose_two_times_agree_is_taken_as_it_is() {
+        let (result, asked) = counted(&[answer(7, 100, 100)]);
+        assert_eq!(result.ok(), Some((answer(7, 100, 100), false)));
+        assert_eq!(asked, 1);
+    }
+
+    #[test]
+    fn a_read_the_kernel_was_caught_in_the_middle_of_is_made_again() {
+        // What the box showed: the time on the hardware 2,480 ns ahead of the time switched
+        // on, in one read. The next read has both times ahead of that and the same.
+        let torn = answer(7, 74_869_385_627, 74_869_388_107);
+        let whole = answer(7, 74_869_390_000, 74_869_390_000);
+        let (result, asked) = counted(&[torn, whole]);
+        assert_eq!(result.ok(), Some((whole, true)));
+        assert_eq!(asked, 2);
+    }
+
+    #[test]
+    fn a_hole_in_the_count_is_still_there_at_the_second_read() {
+        // The thread ran for 500 ns somewhere its counter does not exist. The kernel's sums
+        // keep that for good, so the second read differs by it too.
+        let (result, asked) = counted(&[answer(7, 1_500, 1_000), answer(7, 1_600, 1_100)]);
+        assert!(
+            matches!(result, Err(Error::Lost { enabled: 1_600, running: 1_100, .. })),
+            "{result:?}"
+        );
+        assert_eq!(asked, 2);
+
+        // And the message has the two times, so a person can tell a hole from a torn read.
+        let text = result.err().map(|error| error.to_string()).unwrap_or_default();
+        assert!(text.contains("switched on for 1600 ns, on the hardware for 1100 ns"), "{text}");
+    }
+
+    #[test]
+    fn a_read_that_fails_is_not_read_again() {
+        let mut asked = 0;
+        let result = counting("a test counter", || {
+            asked += 1;
+            Err(Error::BadRead(8))
+        });
+        assert!(matches!(result, Err(Error::BadRead(8))), "{result:?}");
+        assert_eq!(asked, 1);
     }
 
     fn cpu(vendor: &str, model: u32, core: CoreKind) -> HostCpu {

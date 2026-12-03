@@ -80,6 +80,27 @@ pub const FLAG_EXCLUDE_GUEST: u64 = 1 << 20;
 /// one starts.
 pub const PERF_FLAG_FD_CLOEXEC: u64 = 1 << 3;
 
+/// The `ioctl` that sets a counter's period: how many events pass between two interrupts.
+/// It takes a pointer to a `u64`. In the kernel's header it is `_IOW('$', 4, __u64)`.
+pub const PERF_EVENT_IOC_PERIOD: u32 = 0x4008_2404;
+
+/// For `fcntl`: which signal the kernel sends when a descriptor has news. From the kernel's
+/// `asm-generic/fcntl.h`, like the three below. The `libc` crate does not have them.
+pub const F_SETSIG: i32 = 10;
+/// For `fcntl`: who gets that signal, given as an [`f_owner_ex`].
+pub const F_SETOWN_EX: i32 = 15;
+/// For [`f_owner_ex`]: one thread, by its thread id, and no other thread of its process.
+pub const F_OWNER_TID: i32 = 0;
+
+/// Who gets the signals of a descriptor.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct f_owner_ex {
+    /// What kind of owner `pid` names: [`F_OWNER_TID`] for a thread.
+    pub type_: i32,
+    pub pid: i32,
+}
+
 /// What a `read` returns with both `PERF_FORMAT_TOTAL_TIME_` switches on.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -98,4 +119,5 @@ const _: () = {
     assert!(offset_of!(perf_event_attr, wakeup_events) == 48);
     assert!(offset_of!(perf_event_attr, config1) == 56);
     assert!(size_of::<read_format>() == 24);
+    assert!(size_of::<f_owner_ex>() == 8);
 };

@@ -79,6 +79,16 @@ pub enum ExitKind {
         /// The interrupt vector.
         vector: u8,
     },
+    /// Not an exit: the monitor stopped the guest at a W of its choosing, the one at which
+    /// a timed event came due or a budget of work ran out. The guest did nothing to cause
+    /// it and cannot tell that it happened. It is in the trace because the instruction
+    /// pointer of the line is where the guest stood at that W, and two runs that count the
+    /// same work must stand at the same instruction.
+    Stopped,
+    /// Not an exit: the monitor stopped the guest at a W that the run's seed chose, and let
+    /// the time up to the guest's next timer deadline pass at once. See
+    /// [`Preemption`](crate::Preemption).
+    Preempted,
     /// The guest faulted three times in a row.
     Shutdown,
     /// The CPU refused to enter guest mode.
@@ -114,11 +124,23 @@ impl ExitKind {
             Self::Hlt => "hlt",
             Self::InterruptWindow => "interrupt-window",
             Self::Injected { .. } => "inject",
+            Self::Stopped => "stop",
+            Self::Preempted => "preempt",
             Self::Shutdown => "shutdown",
             Self::FailEntry { .. } => "fail-entry",
             Self::InternalError { .. } => "internal-error",
             Self::Unhandled { .. } => "unhandled",
         }
+    }
+}
+
+impl ExitKind {
+    /// Whether this is something the monitor did, and no exit of the guest's: an injected
+    /// interrupt, or a stop at a chosen W. Such events are in the trace, and do not count as
+    /// exits.
+    #[must_use]
+    pub fn is_the_monitors(&self) -> bool {
+        matches!(self, Self::Injected { .. } | Self::Stopped | Self::Preempted)
     }
 }
 
@@ -253,6 +275,8 @@ impl fmt::Display for ExitKind {
             Self::Hlt => f.write_str("hlt"),
             Self::InterruptWindow => f.write_str("interrupt-window"),
             Self::Injected { vector } => write!(f, "inject vector={vector:#x}"),
+            Self::Stopped => f.write_str("stop"),
+            Self::Preempted => f.write_str("preempt"),
             Self::Shutdown => f.write_str("shutdown"),
             Self::FailEntry { hardware_reason } => {
                 write!(f, "fail-entry reason={hardware_reason:#x}")

@@ -25,6 +25,18 @@ pub enum Mode {
     Long,
 }
 
+/// The devices a flat guest finds around it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Devices {
+    /// The first board: a serial port to write to, and nothing else. No timer, so nothing
+    /// ever interrupts the guest.
+    #[default]
+    First,
+    /// The devices of a PC, as a kernel gets them: the timer and the interrupt controller
+    /// among them.
+    Pc,
+}
+
 /// A guest given as raw bytes: code first, data after.
 #[derive(Clone, Copy, Debug)]
 pub struct FlatImage {
@@ -34,6 +46,8 @@ pub struct FlatImage {
     pub about: &'static str,
     /// The mode the code is written for.
     pub mode: Mode,
+    /// The devices the guest needs.
+    pub devices: Devices,
     /// The machine code, loaded at [`LOAD_ADDR`], or at [`LOAD_ADDR_64`] for a 64-bit guest.
     pub code: &'static [u8],
     /// Bytes placed right after the code.
@@ -58,6 +72,7 @@ pub const HELLO: FlatImage = FlatImage {
     name: "hello",
     about: "prints a line on the serial port and halts; the same on every run",
     mode: Mode::Real,
+    devices: Devices::First,
     #[rustfmt::skip]
     code: &[
         0xBE, 0x0F, 0x10, // 1000  mov  si, 0x100f   address of the text, right after the code
@@ -81,6 +96,7 @@ pub const TSC: FlatImage = FlatImage {
     name: "tsc",
     about: "prints the low 4 bytes of the time-stamp counter, which is the monitor's clock",
     mode: Mode::Real,
+    devices: Devices::First,
     #[rustfmt::skip]
     code: &[
         0x0F, 0x31,             // 1000  rdtsc             edx:eax = ticks since the CPU started
@@ -109,6 +125,7 @@ pub const MMIO: FlatImage = FlatImage {
     name: "mmio",
     about: "writes one byte above the end of memory, the way a device register is written",
     mode: Mode::Real,
+    devices: Devices::First,
     #[rustfmt::skip]
     code: &[
         0xB8, 0xFF, 0xFF,             // 1000  mov  ax, 0xffff
@@ -135,6 +152,7 @@ pub const HELLO64: FlatImage = FlatImage {
     name: "hello64",
     about: "the same line, from 64-bit code: tests long mode with no kernel involved",
     mode: Mode::Long,
+    devices: Devices::First,
     #[rustfmt::skip]
     code: &[
         0x48, 0x8D, 0x35, 0x17, 0x00, 0x00, 0x00, // 100000  lea  rsi, [rip + 0x17]   the text
@@ -215,6 +233,7 @@ pub const CPUID: FlatImage = FlatImage {
     name: "cpuid",
     about: "prints every CPUID leaf the CPU answers; the same on every host and core",
     mode: Mode::Real,
+    devices: Devices::First,
     #[rustfmt::skip]
     code: &[
         0xBC, 0x00, 0x10,                   // 1000  mov sp,0x1000
@@ -324,6 +343,7 @@ pub const RAND: FlatImage = FlatImage {
     name: "rand",
     about: "tries RDRAND and RDSEED; both fault on the fixed CPU",
     mode: Mode::Real,
+    devices: Devices::First,
     #[rustfmt::skip]
     code: &[
         0xBC, 0x00, 0x10,                   // 1000  mov sp,0x1000
@@ -439,6 +459,7 @@ pub const MSR: FlatImage = FlatImage {
     name: "msr",
     about: "reads model-specific registers; each gives a fixed value or a fault",
     mode: Mode::Real,
+    devices: Devices::First,
     #[rustfmt::skip]
     code: &[
         0xBC, 0x00, 0x10,                   // 1000  mov sp,0x1000
@@ -634,6 +655,7 @@ pub const COUNT: FlatImage = FlatImage {
     name: "count",
     about: "does the same work round after round and calls the monitor after each (E1)",
     mode: Mode::Long,
+    devices: Devices::First,
     #[rustfmt::skip]
     code: &[
         0x48, 0x8D, 0x2D, 0x96, 0x00, 0x00, 0x00, // 100000  lea  rbp, [rip + 0x96]    the four numbers
@@ -700,13 +722,118 @@ pub const COUNT: FlatImage = FlatImage {
     ],
 };
 
-/// The built-in guests.
-pub const ALL: &[FlatImage] = &[HELLO, TSC, MMIO, HELLO64, CPUID, RAND, MSR, COUNT];
+/// How many timer ticks [`TICK`] takes before it halts.
+pub const TICK_TICKS: usize = 8;
+
+/// The address of the first instruction of [`TICK`]'s loop. The other one is two bytes on.
+pub const TICK_LOOP: u64 = 0x1036;
+
+/// The line [`TICK`] prints for a tick that found its loop about to execute the
+/// instruction at `rip`, with `count` in the loop's counter.
+#[must_use]
+pub fn tick_line(rip: u64, count: u32) -> String {
+    format!("{rip:08x} {count:08x}\n")
+}
+
+/// A loop with no call to the monitor in it, and a timer that interrupts it.
+///
+/// The guest sets up a PC's interrupt controller and timer, switches interrupts on, and
+/// counts in a loop for ever. About every millisecond of its own time the timer interrupts
+/// it, and the handler prints where the tick found the loop: see [`tick_line`]. After
+/// [`TICK_TICKS`] ticks the guest halts.
+///
+/// Its clock moves only with its work between two ticks, so a monitor that cannot stop a
+/// guest at a chosen count of work never gets it out of the loop. One that can stops it at
+/// the same instruction in every run, and every run prints the same lines.
+pub const TICK: FlatImage = FlatImage {
+    name: "tick",
+    about: "counts in a loop that a timer interrupts; prints where each tick found it",
+    mode: Mode::Real,
+    devices: Devices::Pc,
+    #[rustfmt::skip]
+    code: &[
+        0xFA,                               // 1000  cli
+        0xBC, 0x00, 0x10,                   // 1001  mov  sp, 0x1000        a stack, below the code
+        0xC7, 0x06, 0x20, 0x00, 0x3A, 0x10, // 1004  mov  word [0x20], 0x103a   interrupt 8: the handler
+        0xC7, 0x06, 0x22, 0x00, 0x00, 0x00, // 100a  mov  word [0x22], 0
+        0xB0, 0x11,                         // 1010  mov  al, 0x11          the controller: set-up starts
+        0xE6, 0x20,                         // 1012  out  0x20, al
+        0xB0, 0x08,                         // 1014  mov  al, 0x08          its lines are interrupts 8 to 15
+        0xE6, 0x21,                         // 1016  out  0x21, al
+        0xB0, 0x04,                         // 1018  mov  al, 0x04          the second chip is on line 2
+        0xE6, 0x21,                         // 101a  out  0x21, al
+        0xB0, 0x01,                         // 101c  mov  al, 0x01          the mode of a PC
+        0xE6, 0x21,                         // 101e  out  0x21, al
+        0xB0, 0xFE,                         // 1020  mov  al, 0xfe          listen to line 0 only
+        0xE6, 0x21,                         // 1022  out  0x21, al
+        0xB0, 0x34,                         // 1024  mov  al, 0x34          the timer: counter 0, periodic
+        0xE6, 0x43,                         // 1026  out  0x43, al
+        0xB0, 0xA9,                         // 1028  mov  al, 0xa9          a tick every 1193 counts
+        0xE6, 0x40,                         // 102a  out  0x40, al
+        0xB0, 0x04,                         // 102c  mov  al, 0x04
+        0xE6, 0x40,                         // 102e  out  0x40, al
+        0x66, 0x31, 0xDB,                   // 1030  xor  ebx, ebx          the count
+        0x31, 0xED,                         // 1033  xor  bp, bp            ticks seen
+        0xFB,                               // 1035  sti
+        // spin:
+        0x66, 0x43,                         // 1036  inc  ebx
+        0xEB, 0xFC,                         // 1038  jmp  0x1036
+        // handler:
+        0x89, 0xE6,                         // 103a  mov  si, sp
+        0x66, 0x0F, 0xB7, 0x04,             // 103c  movzx eax, word [si]   where the loop was
+        0xE8, 0x1C, 0x00,                   // 1040  call 0x105f
+        0xB0, 0x20,                         // 1043  mov  al, 0x20
+        0xE8, 0x32, 0x00,                   // 1045  call 0x107a
+        0x66, 0x89, 0xD8,                   // 1048  mov  eax, ebx          how far it had counted
+        0xE8, 0x11, 0x00,                   // 104b  call 0x105f
+        0xB0, 0x0A,                         // 104e  mov  al, 0x0a
+        0xE8, 0x27, 0x00,                   // 1050  call 0x107a
+        0xB0, 0x20,                         // 1053  mov  al, 0x20          end of interrupt
+        0xE6, 0x20,                         // 1055  out  0x20, al
+        0x45,                               // 1057  inc  bp
+        0x83, 0xFD, 0x08,                   // 1058  cmp  bp, 8
+        0x73, 0x01,                         // 105b  jae  0x105e
+        0xCF,                               // 105d  iret
+        // done:
+        0xF4,                               // 105e  hlt
+        // hex:
+        0x51,                               // 105f  push cx
+        0xB9, 0x08, 0x00,                   // 1060  mov  cx, 8
+        // digit:
+        0x66, 0xC1, 0xC0, 0x04,             // 1063  rol  eax, 4
+        0x50,                               // 1067  push ax
+        0x24, 0x0F,                         // 1068  and  al, 0x0f
+        0x3C, 0x0A,                         // 106a  cmp  al, 10
+        0x72, 0x02,                         // 106c  jb   0x1070
+        0x04, 0x27,                         // 106e  add  al, 0x27
+        // decimal:
+        0x04, 0x30,                         // 1070  add  al, 0x30
+        0xE8, 0x05, 0x00,                   // 1072  call 0x107a
+        0x58,                               // 1075  pop  ax
+        0xE2, 0xEB,                         // 1076  loop 0x1063
+        0x59,                               // 1078  pop  cx
+        0xC3,                               // 1079  ret
+        // putc:
+        0x52,                               // 107a  push dx
+        0xBA, 0xF8, 0x03,                   // 107b  mov  dx, 0x3f8
+        0xEE,                               // 107e  out  dx, al
+        0x5A,                               // 107f  pop  dx
+        0xC3,                               // 1080  ret
+    ],
+    data: &[],
+};
+
+/// The built-in guests. The loops of [`crate::spins`] are guests too, and [`by_name`]
+/// finds them.
+pub const ALL: &[FlatImage] = &[HELLO, TSC, MMIO, HELLO64, CPUID, RAND, MSR, COUNT, TICK];
 
 /// Looks a built-in guest up by name.
 #[must_use]
 pub fn by_name(name: &str) -> Option<FlatImage> {
-    ALL.iter().copied().find(|guest| guest.name == name)
+    ALL.iter()
+        .copied()
+        .find(|guest| guest.name == name)
+        .or_else(|| crate::spins::by_name(name).map(|spin| spin.flat()))
 }
 
 #[cfg(test)]
@@ -737,6 +864,25 @@ mod tests {
         assert_eq!(code[12], 0xEB);
         let target = 12 + 2 - usize::from(code[13].wrapping_neg());
         assert_eq!(code[target], 0xAC, "jmp must land on lodsb");
+    }
+
+    #[test]
+    fn the_tick_guest_points_its_interrupt_at_its_handler() {
+        let code = TICK.code;
+        // `mov word [0x20], imm16` at offset 4 carries the handler's address, and the
+        // handler starts right after the loop's jump.
+        assert_eq!(&code[4..8], &[0xC7, 0x06, 0x20, 0x00]);
+        let handler = u64::from(u16::from_le_bytes([code[8], code[9]]));
+        let spin = (TICK_LOOP - LOAD_ADDR) as usize;
+        assert_eq!(handler, TICK_LOOP + 4);
+        // The loop: a counter and a jump back to it.
+        assert_eq!(&code[spin..spin + 4], &[0x66, 0x43, 0xEB, 0xFC]);
+        // The timer's count is 1193: about a millisecond.
+        assert_eq!(u16::from_le_bytes([code[0x29], code[0x2d]]), 1193);
+        assert_eq!(tick_line(0x1038, 0x2a), "00001038 0000002a\n");
+        // The loops of the stop experiment are guests by name too.
+        assert_eq!(by_name("spin-incs").map(|guest| guest.mode), Some(Mode::Long));
+        assert_eq!(by_name("tick").map(|guest| guest.devices), Some(Devices::Pc));
     }
 
     #[test]

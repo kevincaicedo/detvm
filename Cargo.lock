@@ -95,11 +95,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "detvm-guest-race"
+version = "0.0.0"
+
+[[package]]
 name = "detvm-kvm"
 version = "0.0.0"
 dependencies = [
  "detvm-boot",
  "detvm-core",
+ "detvm-devices",
  "detvm-progress",
  "libc",
 ]

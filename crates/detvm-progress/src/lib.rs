@@ -5,10 +5,14 @@
 //! set up so that it runs only while the CPU is in guest mode. Whatever the host does in
 //! between, an interrupt, a page fault, the monitor's own code, is not counted.
 //!
-//! Three things live here:
+//! What lives here:
 //!
 //! - [`GuestCounter`]: the counter itself. It counts in one of two units, instructions or
 //!   conditional branches: [`detvm_core::WorkUnit`].
+//! - [`Alarm`]: a second counter of the same thing, which interrupts the guest after a set
+//!   amount of work. With it the monitor gets back a guest that does not exit by itself.
+//! - [`stop`]: the way from there to a stop at an exact W. The alarm arrives a margin
+//!   early, and the guest is stepped the rest of the way.
 //! - [`HostCpu`]: which CPU this is. A count is exact on one model with one microcode, as
 //!   far as an experiment can show, so every record of a run names both.
 //! - [`Meter`] and [`Storm`]: tools for experiment E1, which asks whether the count is
@@ -17,11 +21,12 @@
 //!
 //! The kernel's interface is `perf_event_open`, written out by hand in [`sys`]. Everything
 //! except [`sys`] exists only on Linux on x86-64.
-//!
-//! Milestone M5 adds the other half of this crate's name: stopping the guest at a chosen W.
 
+pub mod stop;
 pub mod sys;
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod alarm;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod counter;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -30,8 +35,11 @@ mod host;
 mod measured;
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub use alarm::Alarm;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub use counter::{Error, GuestCounter, Meter, Scope, Storm};
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub use host::{CoreKind, HostCpu};
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub use measured::{Measured, measured};
+pub use stop::{Approach, MARGIN, Spread, StopStats, approach};
