@@ -60,3 +60,59 @@ CONFIG_POSIX_TIMERS=y
 # Readable crash reports.
 CONFIG_BUG=y
 CONFIG_KALLSYMS=y
+
+# From milestone M6: the devices of a machine that runs a database.
+
+# virtio devices at fixed addresses, named on the kernel command line
+# (virtio_mmio.device=4K@0xd0000000:5), as Firecracker does. The board has no bus to find
+# them on.
+CONFIG_VIRTIO_MENU=y
+CONFIG_VIRTIO_MMIO=y
+CONFIG_VIRTIO_MMIO_CMDLINE_DEVICES=y
+
+# A disk, and a file system on it: ext4, as guest/disk/build.sh makes it. The same driver
+# also mounts a disk that holds the older ext2.
+CONFIG_BLOCK=y
+CONFIG_BLK_DEV=y
+CONFIG_VIRTIO_BLK=y
+CONFIG_EXT4_FS=y
+CONFIG_EXT4_USE_FOR_EXT2=y
+CONFIG_FILE_LOCKING=y
+
+# A network card, and TCP/IP over it. No IPv6, no wireless, no drivers for real cards.
+CONFIG_NET=y
+CONFIG_INET=y
+CONFIG_UNIX=y
+CONFIG_NETDEVICES=y
+CONFIG_NET_CORE=y
+CONFIG_VIRTIO_NET=y
+# CONFIG_IPV6 is not set
+# CONFIG_WIRELESS is not set
+# CONFIG_WLAN is not set
+# CONFIG_ETHERNET is not set
+
+# Entropy from the monitor's seed.
+CONFIG_HW_RANDOM=y
+CONFIG_HW_RANDOM_VIRTIO=y
+# CONFIG_HW_RANDOM_VIA is not set
+
+# Several "machines" in one kernel: each node of a test gets its own network stack, its own
+# mounts and its own host name.
+CONFIG_NAMESPACES=y
+CONFIG_NET_NS=y
+CONFIG_UTS_NS=y
+
+# What a database asks of a kernel: waiting on many sockets, timers and events as files,
+# both kinds of asynchronous I/O, advice about memory and files.
+CONFIG_EPOLL=y
+CONFIG_EVENTFD=y
+CONFIG_SIGNALFD=y
+CONFIG_TIMERFD=y
+CONFIG_AIO=y
+CONFIG_IO_URING=y
+CONFIG_ADVISE_SYSCALLS=y
+CONFIG_MEMBARRIER=y
+
+# dst.ko, the module behind /dev/dst (guest/dst-kmod), is loaded by the guest's first
+# program.
+CONFIG_MODULES=y

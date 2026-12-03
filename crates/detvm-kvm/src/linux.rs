@@ -1,10 +1,12 @@
 //! The three KVM objects (system, VM, vCPU), guest memory, and the loader for flat guests.
 
+use std::cell::RefCell;
 use std::fmt;
 use std::fs::OpenOptions;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::ptr::{self, NonNull};
+use std::rc::Rc;
 use std::slice;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -14,7 +16,7 @@ use detvm_boot::cpuid::CpuidEntry;
 use detvm_boot::linux::BootError;
 use detvm_boot::long_mode::{LongMode, Segment};
 use detvm_boot::{GuestMemory, OutOfRange};
-use detvm_core::{Exit, MsrReply, Regs, StateBytes, StatePart, Vcpu, msr};
+use detvm_core::{Exit, Memory, MsrReply, Regs, StateBytes, StatePart, Vcpu, msr};
 use detvm_progress::{Alarm, Approach, GuestCounter, StopStats, approach};
 
 use crate::stall::{Progress, StallGuard};
@@ -373,6 +375,22 @@ fn ioctl_cpuid(
 pub struct GuestRam {
     start: NonNull<u8>,
     len: usize,
+    /// The pages the monitor itself has written to since the last look, one bit per page,
+    /// while someone is counting: see [`Vm::log_dirty_pages`]. KVM notes the pages the
+    /// guest writes. It cannot see a write made from here, through our own mapping.
+    written: RefCell<Option<Vec<u64>>>,
+}
+
+/// How many pages of guest memory were written to between two looks: see
+/// [`DirtyLog::take`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DirtyPages {
+    /// Pages the guest's own instructions wrote to.
+    pub by_guest: u64,
+    /// Pages the monitor wrote to: a device handing the guest data or an answer.
+    pub by_monitor: u64,
+    /// Pages written to by either. A snapshot has to copy this many.
+    pub either: u64,
 }
 
 impl GuestRam {
@@ -398,7 +416,7 @@ impl GuestRam {
         }
         let start = NonNull::new(start.cast::<u8>())
             .ok_or(Error::BadRunPage("mmap returned a null address for guest memory"))?;
-        Ok(Self { start, len })
+        Ok(Self { start, len, written: RefCell::new(None) })
     }
 
     /// The size of guest memory in bytes.
@@ -432,6 +450,13 @@ impl GuestRam {
         // `bytes` cannot overlap it because no reference into the mapping ever exists.
         unsafe {
             ptr::copy_nonoverlapping(bytes.as_ptr(), self.start.as_ptr().add(offset), bytes.len());
+        }
+        if !bytes.is_empty()
+            && let Some(written) = self.written.borrow_mut().as_mut()
+        {
+            for page in offset / PAGE_LEN..=(offset + bytes.len() - 1) / PAGE_LEN {
+                written[page / 64] |= 1 << (page % 64);
+            }
         }
         Ok(())
     }
@@ -485,6 +510,18 @@ impl GuestRam {
     }
 }
 
+/// What a device sees of guest memory: reads and writes that copy, and are refused whole
+/// when they leave it.
+impl Memory for GuestRam {
+    fn read(&self, addr: u64, buf: &mut [u8]) -> bool {
+        GuestRam::read(self, addr, buf).is_ok()
+    }
+
+    fn write(&self, addr: u64, bytes: &[u8]) -> bool {
+        GuestRam::write(self, addr, bytes).is_ok()
+    }
+}
+
 /// Loading writes through a shared reference, like every other write to guest memory.
 impl GuestMemory for &GuestRam {
     fn size(&self) -> u64 {
@@ -504,13 +541,55 @@ impl Drop for GuestRam {
     }
 }
 
+/// The notes of which pages of a VM's memory were written to: see
+/// [`Vm::log_dirty_pages`]. It can be asked while the CPU is lent out to a run loop, as
+/// long as the guest is not running at that moment.
+#[derive(Debug)]
+pub struct DirtyLog {
+    /// The VM's descriptor, a second time.
+    vm: OwnedFd,
+    ram: Rc<GuestRam>,
+}
+
+impl DirtyLog {
+    /// How many pages were written to since the last call, or since the notes were
+    /// started, and starts them over.
+    ///
+    /// # Errors
+    ///
+    /// Fails when KVM refuses to hand its notes over.
+    pub fn take(&self) -> Result<DirtyPages, Error> {
+        let mut written = self.ram.written.borrow_mut();
+        let Some(by_monitor) = written.as_mut() else {
+            return Err(Error::Missing("the dirty log was never started"));
+        };
+        // One bit per page of the slot, in whole 64-bit words: the size KVM writes.
+        let mut by_guest = vec![0u64; by_monitor.len()];
+        let mut log =
+            sys::kvm_dirty_log { slot: 0, padding: 0, dirty_bitmap: by_guest.as_mut_ptr() as u64 };
+        ioctl_with(&self.vm, "KVM_GET_DIRTY_LOG", sys::KVM_GET_DIRTY_LOG, &mut log)?;
+        let ones = |words: &mut dyn Iterator<Item = u64>| -> u64 {
+            words.map(|word| u64::from(word.count_ones())).sum()
+        };
+        let pages = DirtyPages {
+            by_guest: ones(&mut by_guest.iter().copied()),
+            by_monitor: ones(&mut by_monitor.iter().copied()),
+            either: ones(&mut by_guest.iter().zip(by_monitor.iter()).map(|(a, b)| a | b)),
+        };
+        by_monitor.fill(0);
+        Ok(pages)
+    }
+}
+
 /// A virtual machine: an empty computer with memory and no CPU yet.
 #[derive(Debug)]
 pub struct Vm {
     // Field order is drop order. The VM descriptor must close before the memory is unmapped,
     // so that the guest can never see addresses that have gone back to our process.
     fd: OwnedFd,
-    ram: GuestRam,
+    /// Shared with the board, whose devices read and write it. Whoever lets go last unmaps
+    /// it, and by then the descriptor above is closed either way.
+    ram: Rc<GuestRam>,
     run_len: usize,
     /// How many bytes the floating-point and vector state of a CPU of this VM takes.
     xsave_len: usize,
@@ -538,7 +617,7 @@ impl Vm {
 
         ioctl(&fd, "KVM_SET_TSS_ADDR", sys::KVM_SET_TSS_ADDR, TSS_ADDR)?;
 
-        let ram = GuestRam::new(ram_len)?;
+        let ram = Rc::new(GuestRam::new(ram_len)?);
         let mut region = sys::kvm_userspace_memory_region {
             slot: 0,
             flags: 0,
@@ -693,6 +772,46 @@ impl Vm {
         &self.ram
     }
 
+    /// The VM's memory, for a board whose devices work in it.
+    #[must_use]
+    pub fn shared_ram(&self) -> Rc<GuestRam> {
+        Rc::clone(&self.ram)
+    }
+
+    /// Starts keeping note of every page of guest memory that is written to, by the guest
+    /// or by the monitor. The [`DirtyLog`] that comes back reads the notes.
+    ///
+    /// The guest cannot tell: KVM takes its memory away for writing and gives each page
+    /// back at the first write to it, inside the host. It does run slower, because its
+    /// memory is then mapped in small pages only. This is for experiment E5, and later for
+    /// snapshots.
+    ///
+    /// # Errors
+    ///
+    /// Fails when KVM refuses to change the memory slot.
+    pub fn log_dirty_pages(&self) -> Result<DirtyLog, Error> {
+        let mut region = sys::kvm_userspace_memory_region {
+            slot: 0,
+            flags: sys::KVM_MEM_LOG_DIRTY_PAGES,
+            guest_phys_addr: 0,
+            memory_size: self.ram.len as u64,
+            userspace_addr: self.ram.start.as_ptr() as u64,
+        };
+        ioctl_with(
+            &self.fd,
+            "KVM_SET_USER_MEMORY_REGION",
+            sys::KVM_SET_USER_MEMORY_REGION,
+            &mut region,
+        )?;
+        let words = (self.ram.len / PAGE_LEN).div_ceil(64);
+        *self.ram.written.borrow_mut() = Some(vec![0; words]);
+        let vm = self
+            .fd
+            .try_clone()
+            .map_err(|source| Error::Os { call: "dup the VM descriptor", source })?;
+        Ok(DirtyLog { vm, ram: Rc::clone(&self.ram) })
+    }
+
     /// Gives the VM its CPU. detvm guests have exactly one, so the CPU takes the VM with it.
     ///
     /// # Errors
@@ -732,6 +851,8 @@ impl Vm {
             mid_flight: false,
             stepping: false,
             stopper: None,
+            refused: false,
+            second_tries: 0,
         })
     }
 }
@@ -825,6 +946,11 @@ pub struct KvmVcpu {
     stepping: bool,
     /// What stops the guest at a chosen W, when this CPU can.
     stopper: Option<Stopper>,
+    /// Whether the last `KVM_RUN` ended with KVM refusing an instruction as one met in the
+    /// middle of an event's delivery, and the instruction is being tried once more.
+    refused: bool,
+    /// How many instructions went through at such a second try.
+    second_tries: u64,
 }
 
 impl KvmVcpu {
@@ -995,36 +1121,77 @@ impl KvmVcpu {
         Ok(())
     }
 
-    /// One `KVM_RUN`.
+    /// One `KVM_RUN`, or two: see [`KvmVcpu::second_tries`].
     fn enter(&mut self) -> Result<Left, Error> {
-        // A guard gave up on this guest. It stays stopped.
-        if self.progress.stalled.load(Ordering::Relaxed) {
-            return Err(self.stalled());
-        }
-        self.progress.in_guest.store(true, Ordering::Relaxed);
-        // SAFETY: KVM_RUN takes no argument. The kernel writes its answer into the run page,
-        // which we mapped for exactly that.
-        let ret = unsafe { libc::ioctl(self.fd.as_raw_fd(), sys::KVM_RUN as libc::Ioctl, 0) };
-        // Read before anything else can change it.
-        let source = io::Error::last_os_error();
-        self.progress.in_guest.store(false, Ordering::Relaxed);
-        self.progress.runs.fetch_add(1, Ordering::Relaxed);
-        if ret < 0 {
-            if source.raw_os_error() == Some(libc::EINTR) {
-                if self.progress.stalled.load(Ordering::Relaxed) {
-                    return Err(self.stalled());
+        loop {
+            // A guard gave up on this guest. It stays stopped.
+            if self.progress.stalled.load(Ordering::Relaxed) {
+                return Err(self.stalled());
+            }
+            self.progress.in_guest.store(true, Ordering::Relaxed);
+            // SAFETY: KVM_RUN takes no argument. The kernel writes its answer into the run
+            // page, which we mapped for exactly that.
+            let ret = unsafe { libc::ioctl(self.fd.as_raw_fd(), sys::KVM_RUN as libc::Ioctl, 0) };
+            // Read before anything else can change it.
+            let source = io::Error::last_os_error();
+            self.progress.in_guest.store(false, Ordering::Relaxed);
+            self.progress.runs.fetch_add(1, Ordering::Relaxed);
+            if ret < 0 {
+                if source.raw_os_error() == Some(libc::EINTR) {
+                    if self.progress.stalled.load(Ordering::Relaxed) {
+                        return Err(self.stalled());
+                    }
+                    return Ok(Left::Interrupted);
                 }
+                return Err(Error::Os { call: "KVM_RUN", source });
+            }
+            // SAFETY: the run page is at least as long as its header (checked in
+            // `Vm::new`), and KVM_RUN has returned, so the kernel is not writing it.
+            let reason = unsafe { (*self.run.as_ptr()).exit_reason };
+            if reason == sys::KVM_EXIT_INTR {
                 return Ok(Left::Interrupted);
             }
-            return Err(Error::Os { call: "KVM_RUN", source });
+            if reason == sys::KVM_EXIT_INTERNAL_ERROR && !self.refused {
+                // SAFETY: as above, and `internal` is the member the kernel filled in for
+                // this exit reason.
+                let suberror = unsafe { (*self.run.as_ptr()).exit.internal.suberror };
+                if suberror == sys::KVM_INTERNAL_ERROR_DELIVERY_EV {
+                    // KVM changed nothing of the guest. The guest stands before the
+                    // instruction, and the next `KVM_RUN` gives it to the CPU again.
+                    self.refused = true;
+                    continue;
+                }
+            }
+            if self.refused && reason != sys::KVM_EXIT_INTERNAL_ERROR {
+                self.second_tries += 1;
+            }
+            self.refused = false;
+            return Ok(match reason {
+                sys::KVM_EXIT_X86_STEP => Left::Stepped,
+                reason => Left::Guest(reason),
+            });
         }
-        // SAFETY: the run page is at least as long as its header (checked in `Vm::new`),
-        // and KVM_RUN has returned, so the kernel is not writing it.
-        Ok(match unsafe { (*self.run.as_ptr()).exit_reason } {
-            sys::KVM_EXIT_INTR => Left::Interrupted,
-            sys::KVM_EXIT_X86_STEP => Left::Stepped,
-            reason => Left::Guest(reason),
-        })
+    }
+
+    /// How many times an instruction of the guest's went through at a second try, after KVM
+    /// had refused it with `KVM_INTERNAL_ERROR_DELIVERY_EV`.
+    ///
+    /// KVM refuses to emulate an instruction when the CPU says that the guest left guest
+    /// mode in the middle of an interrupt's or exception's delivery. On AMD's side it reads
+    /// that from a field of the CPU's report without looking at the field's "valid" bit. A
+    /// real CPU clears the whole field. QEMU's emulated one leaves the kind of the last
+    /// exception it delivered in it, so there KVM now and then refuses a guest's plain
+    /// write to a device's register (seen in milestone M6, the first with such registers).
+    /// KVM changes nothing of the guest when it refuses, and the emulator clears the field
+    /// as the guest leaves, so one more `KVM_RUN` runs the instruction as if nothing had
+    /// been. An instruction that is refused twice with nothing in between is a guest whose
+    /// event really cannot be delivered, and that ends the run as before.
+    ///
+    /// The guest cannot tell: the instruction runs once. It is no exit, moves no clock and
+    /// is in no trace. The number is for people.
+    #[must_use]
+    pub fn second_tries(&self) -> u64 {
+        self.second_tries
     }
 
     /// Starts a guard that ends the run when the guest executes for `limit` of real time

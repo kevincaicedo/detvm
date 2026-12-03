@@ -33,6 +33,16 @@ if [ ! -f guest/out/vmlinux ]; then
     exit 2
 fi
 sh guest/initramfs/build.sh
+# The second guest, of milestone M6: the agent, a Redis server and its client, and the disk
+# a node starts with. Three of its files are made in a container, once.
+for needed in dst.ko redis-server disk.img; do
+    if [ ! -f "guest/out/$needed" ]; then
+        echo "guest/out/$needed is missing. guest/kernel/build.sh makes dst.ko, guest/redis/build.sh" >&2
+        echo "redis-server and guest/disk/build.sh disk.img (all need Docker)." >&2
+        exit 2
+    fi
+done
+sh guest/redis/initramfs.sh
 # Whether KVM here has the detvm patch (host/README.md). Without it the tests above and the
 # checks below still run, and leave out everything that needs the monitor's clock in a guest.
 patched=0
@@ -60,6 +70,12 @@ if [ "$exact" -eq 1 ]; then
     echo "=== seeded preemption: twenty seeds, two boots each, the host under load"
     # The milestone's hundred seeds are this script with its default, SEEDS=100.
     SEEDS=20 sh scripts/preempt-seeds.sh target/release/detvm guest/out
+fi
+
+if [ "$patched" -eq 1 ]; then
+    echo "=== the Redis workload: ten seeds, two runs each, the host under load"
+    # The milestone's hundred seeds are this script with its default, SEEDS=100.
+    SEEDS=10 sh scripts/redis-seeds.sh target/release/detvm guest/out
 fi
 
 if [ "$patched" -eq 1 ] && [ "$exact" -eq 1 ]; then

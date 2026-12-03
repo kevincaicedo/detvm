@@ -12,6 +12,7 @@ detvm-boot.workspace = true
 detvm-core.workspace = true
 detvm-devices.workspace = true
 detvm-kvm.workspace = true
+detvm-net.workspace = true
 
 # The hardware counter is a Linux interface to an x86 CPU, like KVM.
 [target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dependencies]

@@ -1,6 +1,7 @@
 # syntax=docker/dockerfile:1
-# Builds the guest kernel. The container cross-compiles to x86-64, so it runs at full speed
-# on an ARM Mac too. Use guest/kernel/build.sh, which copies the result out.
+# Builds the guest kernel and its one module. The container cross-compiles to x86-64, so it
+# runs at full speed on an ARM Mac too. Use guest/kernel/build.sh, which copies the result
+# out. The build's context is guest/, so that it sees kernel/ and dst-kmod/.
 
 FROM debian:trixie-slim AS build
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -22,7 +23,7 @@ RUN curl -fsSL --retry 3 -o linux.tar.xz \
 
 ENV ARCH=x86_64 CROSS_COMPILE=x86_64-linux-gnu-
 WORKDIR /build/linux
-COPY config.fragment check-config.sh /build/
+COPY kernel/config.fragment kernel/check-config.sh /build/
 RUN make tinyconfig \
     && ./scripts/kconfig/merge_config.sh -m .config /build/config.fragment \
     && make olddefconfig \
@@ -38,9 +39,16 @@ ENV KBUILD_BUILD_TIMESTAMP="Thu Jan  1 00:00:00 UTC 2026" \
 # A new BUILD_ID compiles again without downloading again. Use it to check that two builds
 # give the same bytes.
 ARG BUILD_ID=0
-RUN : "build ${BUILD_ID}" && make -j"$(nproc)" vmlinux
+RUN : "build ${BUILD_ID}" && make -j"$(nproc)" vmlinux modules
+
+# dst.ko, the guest's channel to the monitor. A module is tied to the kernel it was built
+# against, so it is built here, against this tree, and nowhere else.
+COPY dst-kmod /build/dst-kmod
+RUN make M=/build/dst-kmod modules \
+    && x86_64-linux-gnu-strip --strip-debug /build/dst-kmod/dst.ko
 
 FROM scratch
 COPY --from=build /build/linux/vmlinux /vmlinux
 COPY --from=build /build/linux/.config /config
 COPY --from=build /build/linux/System.map /System.map
+COPY --from=build /build/dst-kmod/dst.ko /dst.ko

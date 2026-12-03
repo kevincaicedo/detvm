@@ -39,8 +39,8 @@ pub use count::{CountPlan, CountReport, Tally, WrongRound, count};
 pub use leaky_clock::LeakyClock;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub use linux::{
-    Error, GuestRam, Kvm, KvmVcpu, Pmu, Stepped, Stops, Vm, cores_for_guests, is_small_core,
-    pin_to_cpu,
+    DirtyLog, DirtyPages, Error, GuestRam, Kvm, KvmVcpu, Pmu, Stepped, Stops, Vm, cores_for_guests,
+    is_small_core, pin_to_cpu,
 };
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub use machines::{

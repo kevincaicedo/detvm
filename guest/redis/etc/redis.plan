@@ -1,0 +1,9 @@
+# The Redis test: a server with its disk, and a client on another node that writes to it,
+# reads back and checks. guest/agent reads this: see its plan.rs.
+#
+# Words in braces come from the kernel's command line (detvm.ops=N, detvm.connections=N),
+# or have the value after the colon. {seed} is a number the agent asks the monitor for.
+
+node   server  10.0.0.1  /bin/redis-server /etc/redis.conf
+ready  6379
+test   client  10.0.0.2  /bin/workload --server 10.0.0.1:6379 --seed {seed} --ops {ops:400} --connections {connections:4}

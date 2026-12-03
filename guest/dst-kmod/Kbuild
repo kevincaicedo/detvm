@@ -1,0 +1,3 @@
+# Built by guest/kernel/build.sh, in the same container as the kernel and against the same
+# tree: a module is tied to the exact kernel it was built for.
+obj-m := dst.o

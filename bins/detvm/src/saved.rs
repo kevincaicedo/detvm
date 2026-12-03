@@ -1,9 +1,9 @@
 //! A run written to files, and what is needed to run it again and compare.
 //!
-//! `--out DIR` writes four files for every run: `run-N.record`, `run-N.trace`,
-//! `run-N.console` and `run-N.checkpoints`. The first is the run's record: which machine made
-//! it, what was run and how, and how it ended. `detvm replay DIR` reads it back, runs the
-//! same guest the same way, and compares.
+//! `--out DIR` writes five files for every run: `run-N.record`, `run-N.trace`,
+//! `run-N.console`, `run-N.checkpoints` and `run-N.journals`. The first is the run's record:
+//! which machine made it, what was run and how, and how it ended. `detvm replay DIR` reads it
+//! back, runs the same guest the same way, and compares.
 //!
 //! **A record names the host's CPU model and its microcode, and a replay on another is
 //! refused.** A guest's work is counted by a hardware counter. Whether that count is exact
@@ -158,6 +158,9 @@ pub struct Evidence {
     pub console: Vec<u8>,
     /// The state hashes, one line per checkpoint and one for the end.
     pub checkpoints: String,
+    /// The lists the board kept, one after the other, each under a line with its name:
+    /// what the guest told the monitor, every packet through the switch.
+    pub journals: String,
 }
 
 impl Evidence {
@@ -169,11 +172,24 @@ impl Evidence {
             checkpoints.push_str(&format!("{number:>6} {checkpoint}\n"));
         }
         checkpoints.push_str(&format!("   end {}\n", record.end));
-        Self { trace: record.trace.to_string(), console: record.console.clone(), checkpoints }
+        let mut journals = String::new();
+        for journal in &record.journals {
+            journals.push_str(&format!("== {}\n", journal.name));
+            for line in &journal.lines {
+                journals.push_str(line);
+                journals.push('\n');
+            }
+        }
+        Self {
+            trace: record.trace.to_string(),
+            console: record.console.clone(),
+            checkpoints,
+            journals,
+        }
     }
 
     /// Where `now` first differs from this, the recorded run, in words. `None` when the
-    /// three are the same, which leaves only what the fingerprint covers beyond them:
+    /// four are the same, which leaves only what the fingerprint covers beyond them:
     /// memory.
     #[must_use]
     pub fn first_difference(&self, now: &Self) -> Option<String> {
@@ -204,6 +220,9 @@ impl Evidence {
         let shared = self.console.iter().zip(&now.console).take_while(|(a, b)| a == b).count();
         if shared < self.console.len().max(now.console.len()) {
             return Some(format!("the serial output, from byte {shared}"));
+        }
+        if let Some(difference) = lines("the board's lists", &self.journals, &now.journals) {
+            return Some(difference);
         }
         None
     }
@@ -296,6 +315,7 @@ mod tests {
             trace: trace.to_owned(),
             console: console.to_vec(),
             checkpoints: checkpoints.to_owned(),
+            journals: "== packets through the switch\nt=5 packet 0 arrives at port 1\n".to_owned(),
         }
     }
 
@@ -322,6 +342,36 @@ mod tests {
             recorded.first_difference(&other_console).as_deref(),
             Some("the serial output, from byte 1")
         );
+
+        // The board's lists come last: a packet that arrived at another time.
+        let mut other_packets = recorded.clone();
+        other_packets.journals = other_packets.journals.replace("t=5", "t=6");
+        let why = recorded.first_difference(&other_packets).expect("a packet differs");
+        assert!(why.starts_with("the board's lists, line 1:"), "{why}");
+        assert!(why.contains("t=5 packet 0") && why.contains("t=6 packet 0"), "{why}");
+    }
+
+    #[test]
+    fn the_boards_lists_are_saved_one_after_the_other_under_their_names() {
+        use detvm_core::twin::{Checkpoint, RunRecord};
+        use detvm_core::{Journal, Regs, Stop, Trace};
+        let record = RunRecord {
+            stop: Stop::Halted,
+            exits: 0,
+            work: 0,
+            trace: Trace::new(),
+            checkpoints: Vec::new(),
+            end: Checkpoint { exits: 0, events: 0, work: 0, parts: Vec::new() },
+            end_state: Vec::new(),
+            regs: Regs::default(),
+            console: Vec::new(),
+            journals: vec![
+                Journal { name: "first", lines: vec!["a".to_owned(), "b".to_owned()] },
+                Journal { name: "second", lines: Vec::new() },
+            ],
+            memory: Vec::new(),
+        };
+        assert_eq!(Evidence::of(&record).journals, "== first\na\nb\n== second\n");
     }
 
     #[test]

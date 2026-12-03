@@ -16,6 +16,12 @@ pub enum Stop {
     Halted,
     /// The guest asked for a reset, as a kernel does to reboot or after a panic.
     Reset,
+    /// The guest ended the run itself and gave an exit code, through the board's channel
+    /// to the monitor. This is how a test inside the guest says how it went.
+    Exited {
+        /// The code. Zero means success, as for a process.
+        code: u8,
+    },
     /// The guest faulted three times in a row.
     Shutdown,
     /// The guest touched an address that no memory backs, and the board had no answer.
@@ -54,6 +60,7 @@ impl fmt::Display for Stop {
         match self {
             Self::Halted => f.write_str("halted"),
             Self::Reset => f.write_str("reset requested by the guest"),
+            Self::Exited { code } => write!(f, "the guest ended the run with exit code {code}"),
             Self::Shutdown => f.write_str("shutdown (triple fault)"),
             Self::UnmappedMmio { addr, write: true } => {
                 write!(f, "write to unmapped address {addr:#x}")
@@ -312,6 +319,9 @@ pub fn run_limited<V: Vcpu, B: Board, C: Clock>(
                     return Ok((Stop::Halted, exits));
                 }
             }
+        }
+        if let Some(code) = board.exit_code() {
+            return Ok((Stop::Exited { code }, exits));
         }
         if board.reset_requested() {
             return Ok((Stop::Reset, exits));
@@ -694,22 +704,35 @@ mod tests {
         pending: bool,
         acknowledged: u32,
         reset: bool,
+        /// The exit code the guest wrote to the port for it, if it did.
+        exit: Option<u8>,
     }
 
     const VECTOR: u8 = 0x30;
     const PERIOD: u64 = 4_000_000;
     const RESET_PORT: u16 = 0x64;
+    const EXIT_PORT: u16 = 0xd51;
 
     impl TimerBoard {
         fn new() -> Self {
-            Self { now_ns: 0, next_ns: Some(PERIOD), pending: false, acknowledged: 0, reset: false }
+            Self {
+                now_ns: 0,
+                next_ns: Some(PERIOD),
+                pending: false,
+                acknowledged: 0,
+                reset: false,
+                exit: None,
+            }
         }
     }
 
     impl PortIo for TimerBoard {
-        fn port_out(&mut self, port: u16, _data: &[u8]) {
+        fn port_out(&mut self, port: u16, data: &[u8]) {
             if port == RESET_PORT {
                 self.reset = true;
+            }
+            if port == EXIT_PORT {
+                self.exit = data.first().copied();
             }
         }
 
@@ -747,6 +770,10 @@ mod tests {
 
         fn reset_requested(&self) -> bool {
             self.reset
+        }
+
+        fn exit_code(&self) -> Option<u8> {
+            self.exit
         }
     }
 
@@ -959,6 +986,33 @@ mod tests {
         let stop = run(&mut vcpu, &mut board, &mut ManualClock::new(), &mut trace, 100);
         assert_eq!(stop, Ok(Stop::Reset));
         assert_eq!(trace.len(), 2);
+    }
+
+    #[test]
+    fn an_exit_code_from_the_guest_ends_the_run_at_that_exit() {
+        let steps = vec![out(0x2000, COM1, b"a"), out(0x2001, EXIT_PORT, &[7]), hlt(0x2002)];
+        let mut vcpu = ScriptedVcpu::new(steps);
+        let mut board = TimerBoard::new();
+        board.next_ns = None;
+        let mut trace = Trace::new();
+        let stop = run(&mut vcpu, &mut board, &mut ManualClock::new(), &mut trace, 100);
+        assert_eq!(stop, Ok(Stop::Exited { code: 7 }));
+        // The exit that carried the code is the run's last: the halt after it never ran.
+        assert_eq!(trace.len(), 2);
+        assert_eq!(
+            Stop::Exited { code: 7 }.to_string(),
+            "the guest ended the run with exit code 7"
+        );
+
+        // An exit code of zero is an exit all the same, and it comes before a reset asked
+        // for in the same breath.
+        let steps = vec![out(0x2000, EXIT_PORT, &[0]), hlt(0x2002)];
+        let mut vcpu = ScriptedVcpu::new(steps);
+        let mut board = TimerBoard::new();
+        board.next_ns = None;
+        board.reset = true;
+        let stop = run(&mut vcpu, &mut board, &mut ManualClock::new(), &mut trace, 100);
+        assert_eq!(stop, Ok(Stop::Exited { code: 0 }));
     }
 
     // ---- Virtual time ----------------------------------------------------------------------

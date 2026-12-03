@@ -4,7 +4,7 @@ A deterministic virtual machine monitor in Rust, built on Linux KVM.
 
 A normal computer gives a program three things it cannot predict: the time, random numbers, and the moment outside events arrive. `detvm` is a virtual computer where all three come from the monitor. The same disk image, configuration and seed then give the same run, instruction for instruction, so a bug found once can be replayed for ever.
 
-> **Status: milestone M5, a stop at an exact instruction. Nothing here is usable yet.** `detvm` boots an unmodified Linux 6.18 kernel to a shell script, on its own serial port, interrupt controller and timer. The guest sees one fixed CPU on every host and every core, gets no hardware randomness, and reads its time from the monitor. **Two boots with the same seed are the same run:** every exit, every injected interrupt, the registers, the console and all of memory. The guest's clock follows the guest's own work, the number of instructions it has finished, counted by the CPU. Since M5 the monitor can stop the guest at an exact count of that work, at the same instruction in every run, so a timer's interrupt goes in where it is due and not at the guest's next exit, and a guest that spins without an exit is interrupted like any other. On the Intel reference machine (an i7-13700KF) experiment E2 stopped guests 8,520,000 times at counts a seed drew, with the machine quiet and with every CPU busy, and every stop landed on the instruction the guest's listing names for that count. The counter's interrupt came at most 285 instructions late, and 512 are allowed for. **A seed chooses where the guest's threads are switched:** a program of two threads with a race ends differently for each seed and the same way for the same seed, on any core. M0 to M5 are done.
+> **Status: milestone M6, devices and a database. Nothing here is usable yet.** `detvm` boots an unmodified Linux 6.18 kernel on its own serial port, interrupt controller and timer, and since M6 on its own disk, network cards and source of random bytes. The guest sees one fixed CPU on every host and every core, gets no hardware randomness, and reads its time from the monitor. The guest's clock follows the guest's own work, the number of instructions it has finished, counted by the CPU, and the monitor can stop the guest at an exact count of that work, at the same instruction in every run. **A database runs inside:** one kernel plays two machines, a Redis server with a disk on one and a seeded client on the other, with a switch inside the monitor between them. The client checks every reply against a model, and the run ends with the client's exit code. **Two runs with the same seed are the same run:** every exit, every packet with its time, every byte of the disk at the end, and all of memory. On the Intel reference machine (an i7-13700KF) that held for a hundred seeds with the machine quiet and for the same hundred with every CPU busy and the second run on another core. Another seed gives other latencies and another order of packets. M0 to M6 are done, M6 with one step left: its recorded runs are replayed after the machine's next reboot.
 >
 > **It needs a small patch to KVM,** in two parts: one hands the guest's reads of the time-stamp counter to the monitor, the other lets the monitor run the guest one instruction at a time without the guest being able to tell (Intel CPUs only). [`host/`](host/README.md) has the patch and how it gets under detvm. On stock KVM detvm refuses to run a guest and says why.
 
@@ -14,22 +14,30 @@ A normal computer gives a program three things it cannot predict: the time, rand
 |---|---|
 | `detvm-core` | The seams (`Vcpu`, `Board`, `Clock`), the run loop (deliver, aim at the work the next event is due at, run, handle), the virtual clock (time from the guest's work at a fixed pace, and the way back from a time to the work) and the event queue, the exit trace with the work in front of every event, the state hash and the twin-run comparison, the rules for model-specific registers, the seed and the rows of numbers drawn from it, seeded preemption, a scripted CPU for tests, the built-in flat guests, and loops whose registers are known for every count of work. No system calls |
 | `detvm-boot` | What a kernel needs before its first instruction: page tables and long mode, a loader for `vmlinux`, the Linux boot parameters with the random-number seed, the fixed CPUID table. No system calls |
-| `detvm-devices` | The board: a 16550 serial port, two 8259 interrupt controllers, an 8254 timer whose ticks are events in the queue, a clock with a fixed date. No system calls |
-| `detvm-kvm` | KVM by hand: request numbers and structures in `sys`, then the system, VM and vCPU objects, guest memory, the register filter, the counter exit of the detvm patch, interrupt injection, reading the CPU's whole state, pinning to a core, a guard against a guest that never exits, the single step of the detvm patch, the stop at an exact count of work, and the two experiments that check the count and the stop against a listing. Linux x86-64 only |
+| `detvm-devices` | The board: a 16550 serial port, two 8259 interrupt controllers, an 8254 timer whose ticks are events in the queue, a clock with a fixed date. Since M6 virtio over memory-mapped registers (the registers, the queues), a disk whose answers come at times the seed draws, a network card, a source of seeded random bytes, and the DST port, the guest's channel to the monitor. No system calls |
+| `detvm-net` | The network between a guest's cards: a switch inside the monitor that decides where each frame goes and when it arrives, and writes both down. No system calls |
+| `detvm-kvm` | KVM by hand: request numbers and structures in `sys`, then the system, VM and vCPU objects, guest memory, the register filter, the counter exit of the detvm patch, interrupt injection, reading the CPU's whole state, pinning to a core, a guard against a guest that never exits, the single step of the detvm patch, the stop at an exact count of work, and the two experiments that check the count and the stop against a listing. Since M6 the list of pages written to, the guest's and the monitor's own, and one more try when an emulated AMD CPU makes KVM refuse a write to a device's register. Linux x86-64 only |
 | `detvm-progress` | The count of a guest's work: a hardware counter that runs in guest mode only (`perf_event_open` by hand), a second one that interrupts the guest after a set amount of work, how a guest is brought to an exact count, which CPU this is, and what the experiments found on the CPUs they were run on. Linux x86-64 only |
-| `detvm` | The command: `run`, `boot`, `twin`, `replay`, `count`, `stops`, `step`, `cpu`, `host`, `cores`, `guests`, `image` |
+| `detvm` | The command: `run`, `boot`, `twin`, `replay`, `count`, `stops`, `step`, `cpu`, `host`, `cores`, `guests`, `image`. Since M6 `--disk`, `--net`, `--entropy`, and an exit status that follows the guest's exit code |
 | `detvm-guest-cpuid` | A program for the inside of a guest: it prints what `CPUID` answers there |
 | `detvm-guest-race` | Another: two threads add to one number with no lock, and it prints what is left |
+| `detvm-guest-agent` | The first program of a guest that runs a test: one set of namespaces per node, each with a card and a disk, then the nodes' programs, then the report to the monitor |
+| `detvm-guest-dst` | What a guest program links to talk to the monitor through `/dev/dst`: set-up complete, a log line, an assertion, a random number, the exit code |
+| `detvm-guest-workload` | A seeded client for a Redis server: four connections, a model of what the database must hold, a check of every reply |
+| `detvm-guest-uring` | Writes to a disk and reads back through `io_uring`, several requests at once |
 
-One write-up per milestone says what was built and what running it showed: [M0, the first guest](docs/m0-first-guest.md), [M1, Linux boots](docs/m1-boot-linux.md), [M2, a fixed CPU](docs/m2-fixed-cpu.md), [M3, virtual time](docs/m3-virtual-time.md), [M4, counting guest work](docs/m4-guest-work-counter.md) and [M5, a stop at an exact instruction](docs/m5-precise-stop.md).
+One write-up per milestone says what was built and what running it showed: [M0, the first guest](docs/m0-first-guest.md), [M1, Linux boots](docs/m1-boot-linux.md), [M2, a fixed CPU](docs/m2-fixed-cpu.md), [M3, virtual time](docs/m3-virtual-time.md), [M4, counting guest work](docs/m4-guest-work-counter.md), [M5, a stop at an exact instruction](docs/m5-precise-stop.md) and [M6, devices and a database](docs/m6-devices-and-a-database.md).
 
 ## Try it
 
 Build the guest once, on any machine with Docker:
 
 ```sh
-guest/kernel/build.sh       # Linux 6.18 with a minimal configuration -> guest/out/vmlinux
+guest/kernel/build.sh       # Linux 6.18 with a minimal configuration -> guest/out/vmlinux, and dst.ko
 guest/initramfs/build.sh    # busybox, one script, two programs   -> guest/out/initramfs.cpio
+guest/redis/build.sh        # Redis 7.2 as one static file         -> guest/out/redis-server
+guest/disk/build.sh         # an empty ext4 file system of 64 MiB  -> guest/out/disk.img
+guest/redis/initramfs.sh    # the agent, Redis, its client, plans  -> guest/out/redis.cpio
 ```
 
 On Linux x86-64 with KVM, and the detvm patch in it ([`host/`](host/README.md)):
@@ -51,6 +59,18 @@ cargo run --release -p detvm -- stops --stops 1000   # experiment E2: does a sto
 cargo run --release -p detvm -- run spin-incs --max-work 1000003   # a guest that never exits, ended at exactly that count
 cargo run --release -p detvm -- boot --kernel guest/out/vmlinux --initrd guest/out/initramfs.cpio \
     --append detvm.race=300000 --preempt 100000 --seed 7   # two racing threads, switched where seed 7 says
+cargo run --release -p detvm -- boot --kernel guest/out/vmlinux --initrd guest/out/redis.cpio \
+    --disk guest/out/disk.img --net 2 --entropy      # Redis on one node, a seeded client on another: 1,600 commands, checked
+cargo run --release -p detvm -- twin --kernel guest/out/vmlinux --initrd guest/out/redis.cpio \
+    --disk guest/out/disk.img --net 2 --entropy --out /tmp/redis --disk-out /tmp/redis
+                                                     # twice, compared: every exit, every packet, the disk. Then look yourself:
+cmp /tmp/redis/run-1.disk-0.img /tmp/redis/run-2.disk-0.img && cmp /tmp/redis/run-1.journals /tmp/redis/run-2.journals
+cargo run --release -p detvm -- boot --kernel guest/out/vmlinux --initrd guest/out/redis.cpio \
+    --disk guest/out/disk.img --net 2 --entropy --device-seed 1   # the same commands, other latencies, another order of packets
+cargo run --release -p detvm -- twin --kernel guest/out/vmlinux --initrd guest/out/redis.cpio \
+    --disk guest/out/disk.img --net 2 --entropy --leak net-thread   # frames on a second thread, as an ordinary monitor has them: the runs differ
+cargo run --release -p detvm -- boot --kernel guest/out/vmlinux --initrd guest/out/redis.cpio \
+    --net 2 --append detvm.plan=ping                 # two nodes, each with its own network stack, and a ping through the switch
 cargo run --release -p detvm -- cpu                  # the CPU every guest gets, and its registers
 cargo run --release -p detvm -- run cpuid            # the same CPU, as a guest reads it
 cargo run --release -p detvm -- run rand             # RDRAND and RDSEED in the guest: both fault
@@ -58,18 +78,24 @@ scripts/host-check.sh target/release/detvm           # the host's settings, read
 scripts/e1.sh target/release/detvm                   # E1 in full: quiet, disturbed, under load, the planted leak
 scripts/e2.sh target/release/detvm guest/out         # E2 in full: every loop, quiet and under load, a kernel, the planted leak
 scripts/preempt-seeds.sh target/release/detvm guest/out   # a hundred seeds, two boots each on different cores, the host under load
+scripts/redis-seeds.sh target/release/detvm guest/out     # the Redis workload: a hundred seeds, two runs each, the host under load
+scripts/e5.sh target/release/detvm guest/out         # under Redis: the speed, clock reads a second (E4), pages written in 100 ms (E5)
 scripts/test-kvm.sh                                  # every test and check, then all checks again under load
 ```
 
-`twin` runs a guest several times, each time on another core, and compares every exit and injected interrupt, a hash of the machine's state every 100 exits, the registers, the serial output and all of memory. When two runs differ it says where: the events around the first difference, the pieces of state that differed while the traces still agreed, the console lines, and the registers that differ at the end. `--out DIR` keeps each run's record, trace, console and hashes as files. The record names the CPU model and microcode of the machine that made the run, and `replay` refuses to run it on another: whether a count of guest work is exact is known for the CPU it was measured on.
+`twin` runs a guest several times, each time on another core, and compares every exit and injected interrupt, a hash of the machine's state every 100 exits, the registers, the serial output, what the guest told the monitor, every packet through the switch, the content of every disk and all of memory. When two runs differ it says where: the events around the first difference, the pieces of state that differed while the traces still agreed, the console lines, and the registers that differ at the end. `--out DIR` keeps each run's record, trace, console, hashes and journals as files, and `--disk-out DIR` each disk as an image. The record names the CPU model and microcode of the machine that made the run, and `replay` refuses to run it on another: whether a count of guest work is exact is known for the CPU it was measured on.
 
 **The guest's clock follows its work.** `W` is the number of instructions the guest has finished in guest mode, and stands in front of every line of a trace. Time is W at a nanosecond for every eight instructions, plus a microsecond for every exit. `--clock exits` runs the clock of M3 instead, which exits alone move. It needs no counter, so it is what runs in a virtual machine and in the test rig. Without a counter, detvm refuses the default clock and names that option.
 
 **What the guest does not cause itself arrives at an exact count of its work.** A timer's interrupt is due at a time, the time is a count of work, and the monitor stops the guest at that count: a counter's interrupt a little before it, then one instruction at a time. `--events exits` delivers at the guest's next exit instead, as before M5, and is what runs on a host that cannot step a guest. `--preempt N` adds points of the guest's work, drawn from the seed and N instructions apart on average, at which the guest's timer fires at once: a kernel then switches its threads where that seed says. `--max-work N` ends a run at exactly N instructions.
 
+**A device answers at a time the seed draws.** A disk does its work the moment the guest asks and answers 20 µs to 1 ms later. A frame arrives 50 to 200 µs after it was sent. Both are events in the same queue as the timer's ticks, so they reach the guest at the same instruction in every run. Nothing waits for the host's disk or network: the disk is an image read before the run with the run's writes kept in memory, and the network is a switch inside the monitor. `--device-seed` moves the timing and holds everything else still.
+
+**The guest ends the run.** A program in the guest writes to `/dev/dst`: "set-up is complete", an assertion that held or did not, and at the end an exit code. `detvm boot` exits with 0 for exit code 0 and with 4 for anything else, or for a failed assertion.
+
 A sleeping guest costs little real time: the clock jumps to the next tick. Add `detvm.sleep=3600` to the kernel command line (`--cmdline`) and the guest sleeps an hour in 22 seconds.
 
-`--leak` puts one source of difference back, to prove that the comparison can fail: `no-step` for what M5 closed (a stop is made where the counter's interrupt leaves the guest), `host-work` for what M4 closed (the counter then also runs while the host works for the guest), `host-time` and `host-tsc` for M3, `rdrand` and `host-cpuid` for M2. On a machine with stock KVM, `--leak host-tsc` is the only way a guest runs at all.
+`--leak` puts one source of difference back, to prove that the comparison can fail: `disk-host-time` and `net-thread` for what M6 keeps out (a disk as slow as the host's clock says, and frames carried by a second thread), `no-step` for what M5 closed (a stop is made where the counter's interrupt leaves the guest), `host-work` for what M4 closed (the counter then also runs while the host works for the guest), `host-time` and `host-tsc` for M3, `rdrand` and `host-cpuid` for M2. On a machine with stock KVM, `--leak host-tsc` is the only way a guest runs at all.
 
 On any other machine, a Mac included:
 
@@ -86,18 +112,24 @@ The rig boots a Linux kernel with the detvm patch inside QEMU, which emulates AM
 ```
 crates/detvm-core      the run loop and its seams. No system calls: testable anywhere
 crates/detvm-boot      memory layout, long mode, kernel loading. No system calls
-crates/detvm-devices   the devices of the board. No system calls
+crates/detvm-devices   the devices of the board, virtio and the DST port among them. No system calls
+crates/detvm-net       the switch between a guest's network cards. No system calls
 crates/detvm-kvm       the virtual CPU on KVM
 crates/detvm-progress  the count of a guest's work, from a hardware counter
 bins/detvm             the command
 bins/guest-cpuid       a program that runs inside the guest and prints its CPUID
 bins/guest-race        a program that runs inside the guest: two threads and a race
-guest/                 the Linux guest: kernel configuration and build, initramfs
+guest/                 the Linux guest: kernel configuration and build, the first initramfs. For the test
+                       with a database: agent/ (its first program), dst-kmod/ (/dev/dst, GPL-2.0), dst/
+                       (the library for it), workload/ (the client), uring/, redis/ (the server's build,
+                       its configuration, the plans, the second initramfs), disk/ (the disk a node starts with)
 host/                  the KVM patch (GPL-2.0), the rig's kernel, and the modules for a real machine
 guests/                assembly sources of the built-in flat guests
 scripts/               test-kvm.sh (Linux), qemu-rig/ (anywhere), cli-checks.sh (shared), hostile-twin.sh,
                        host-check.sh (the host's settings), e1.sh (is the count exact?), e2.sh (does a
-                       stop land on its count?), preempt-seeds.sh (a hundred seeds)
+                       stop land on its count?), preempt-seeds.sh (a hundred seeds), redis-seeds.sh (the
+                       database over a hundred seeds), redis-replay.sh (recorded runs again), e5.sh (E4, E5
+                       and the speed under the database)
 docs/                  one write-up per milestone
 ```
 
@@ -108,13 +140,14 @@ There are two dependencies outside this repository: `libc`, for the system calls
 ## Rules for the code
 
 - **Nothing reaches the guest unless it is a function of the image, the configuration, the seed, the fault schedule and the guest's own past.** No wall clock, no host randomness, no second thread.
-- **The crates that decide what a guest sees cannot read the host's clock.** A lint forbids the calls in the whole workspace, and a test reads the source of `detvm-core`, `detvm-devices` and `detvm-boot`.
-- **One thread runs the virtual CPU and every device.** The types that hold KVM state cannot be sent to another thread. A second thread exists for one purpose: it ends a run whose guest has stopped causing exits, and touches no guest.
+- **The crates that decide what a guest sees cannot read the host's clock.** A lint forbids the calls in the whole workspace, and a test reads the source of `detvm-core`, `detvm-devices`, `detvm-net` and `detvm-boot`.
+- **One thread runs the virtual CPU and every device.** The types that hold KVM state cannot be sent to another thread. A second thread exists for one purpose: it ends a run whose guest has stopped causing exits, and touches no guest. A disk's answer and a frame's arrival are events at a virtual time, never something a thread or the host's kernel finishes when it gets to it.
+- **A run never changes the files it starts from.** The kernel, the initramfs and every disk image are read before the run. What a guest writes to its disk stays in memory until it is asked for.
 - **Every determinism check has a planted leak that turns it red.** A check that has never failed proves nothing.
 - **A guest runs on one core, a fast one.** On a CPU with two kinds of core the kinds are not the same CPU to a guest (M2 measured it), and the small cores of the reference CPU do not count instructions exactly (M4 measured it).
 - **A count that was measured and found wrong is refused.** So is a clock that needs a count on a machine that has none, and a stop at a count on a machine that cannot step. Nothing falls back quietly.
 - **A stop that misses its count ends the run.** The monitor never hands the guest something a few instructions late and carries on.
-- **`unsafe` only in `detvm-kvm`,** and every block says why it is sound.
+- **`unsafe` only where the kernel is called:** `detvm-kvm` and `detvm-progress` on the host, the agent and the `io_uring` program in the guest. Every block says why it is sound.
 
 ## Road map
 
@@ -126,12 +159,12 @@ There are two dependencies outside this repository: `libc`, for the system calls
 | M3 | Virtual time: the guest's clock reads come to the monitor. Two boots are the same run | Done 2026-12-02 |
 | M4 | Time counted from the guest's own instructions | Done 2026-12-02 |
 | M5 | Stop the guest at an exact instruction. A seed chooses where threads are switched | Done 2026-12-03 |
-| M6 | virtio disk and network. A database running inside, identical on every run | Next |
-| M7 | Snapshots, and many branches from one snapshot | |
+| M6 | virtio disk and network. A database running inside, identical on every run | Done 2026-12-03 |
+| M7 | Snapshots, and many branches from one snapshot | Next |
 | M8 | A control socket, so a test orchestrator can drive it | |
 | M9 | Faults: packet loss, disk errors, power cuts at an exact instruction | |
 | M10 | An own VT-x kernel module in place of KVM | |
 
 ## License
 
-Apache-2.0. See [LICENSE](LICENSE). The kernel patch in `host/patches/` is kernel code and is GPL-2.0, like the kernel.
+Apache-2.0. See [LICENSE](LICENSE). The kernel patch in `host/patches/` and the guest module in `guest/dst-kmod/` are kernel code and are GPL-2.0, like the kernel.

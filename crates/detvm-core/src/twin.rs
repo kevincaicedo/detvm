@@ -18,7 +18,7 @@
 use std::fmt;
 
 use crate::clock::Clock;
-use crate::devices::Board;
+use crate::devices::{Board, Journal};
 use crate::exit::{Regs, StatePart, Vcpu};
 use crate::machine::{Limits, Stop, run_limited};
 use crate::preempt::Preemption;
@@ -160,6 +160,9 @@ pub struct RunRecord {
     pub regs: Regs,
     /// What the guest sent to the serial port.
     pub console: Vec<u8>,
+    /// The lists the board kept: every packet through its switch, every message the guest
+    /// sent the monitor. Empty on a board that keeps none.
+    pub journals: Vec<Journal>,
     /// The guest's memory at the end. Empty when the run did not keep it.
     pub memory: Vec<u8>,
 }
@@ -192,6 +195,13 @@ impl RunRecord {
             }
         }
         field("console", &self.console);
+        for journal in &self.journals {
+            field("journal", journal.name.as_bytes());
+            field("journal lines", &(journal.lines.len() as u64).to_le_bytes());
+            for line in &journal.lines {
+                field("journal line", line.as_bytes());
+            }
+        }
         field("memory", &self.memory);
         *hasher.finalize().as_bytes()
     }
@@ -284,6 +294,7 @@ pub fn record<V: Vcpu, B: Board, C: Clock>(
         checkpoints,
         regs: vcpu.regs()?,
         console: board.console().to_vec(),
+        journals: board.journals(),
         memory: Vec::new(),
         trace,
     })
@@ -353,6 +364,18 @@ pub enum Difference {
         /// Position of the first differing byte.
         offset: usize,
     },
+    /// One of the board's lists differs at line `index`: the packets through the switch,
+    /// the messages the guest sent the monitor. `None` means that run's list had ended.
+    Journal {
+        /// Which list.
+        name: &'static str,
+        /// Position in the list.
+        index: usize,
+        /// The first run's line.
+        first: Option<String>,
+        /// The second run's line.
+        second: Option<String>,
+    },
     /// Guest memory differs at `addr`, or one memory is larger.
     Memory {
         /// The first differing guest physical address.
@@ -383,6 +406,12 @@ impl fmt::Display for Difference {
             }
             Self::EndState { parts } => write!(f, "state at the end: {}", parts.join(", ")),
             Self::Console { offset } => write!(f, "serial output from byte {offset}"),
+            Self::Journal { name, index, first, second } => {
+                let line = |line: &Option<String>| {
+                    line.clone().unwrap_or_else(|| "(the list had ended)".to_owned())
+                };
+                write!(f, "{name}, line {index}: {}  vs  {}", line(first), line(second))
+            }
             Self::Memory { addr } => write!(f, "guest memory at {addr:#x}"),
         }
     }
@@ -501,7 +530,34 @@ pub fn first_difference(first: &RunRecord, second: &RunRecord) -> Option<Differe
     if let Some(offset) = first_mismatch(&first.console, &second.console) {
         return Some(Difference::Console { offset });
     }
+    if let Some(journal) = journal_difference(first, second) {
+        return Some(journal);
+    }
     first_mismatch(&first.memory, &second.memory).map(|addr| Difference::Memory { addr })
+}
+
+/// Where the lists two boards kept first differ, or `None` when they are the same. A list
+/// that only one run has differs at its first line.
+#[must_use]
+pub fn journal_difference(first: &RunRecord, second: &RunRecord) -> Option<Difference> {
+    let empty: &[String] = &[];
+    let lines_of = |record: &'_ RunRecord, name: &str| -> Option<usize> {
+        record.journals.iter().position(|journal| journal.name == name)
+    };
+    let names = first.journals.iter().chain(&second.journals).map(|journal| journal.name);
+    for name in names {
+        let a = lines_of(first, name).map_or(empty, |at| first.journals[at].lines.as_slice());
+        let b = lines_of(second, name).map_or(empty, |at| second.journals[at].lines.as_slice());
+        if let Some(index) = first_mismatch(a, b) {
+            return Some(Difference::Journal {
+                name,
+                index,
+                first: a.get(index).cloned(),
+                second: b.get(index).cloned(),
+            });
+        }
+    }
+    None
 }
 
 /// The first index where two slices differ. A missing element differs from a present one.
@@ -611,6 +667,7 @@ mod tests {
             ],
             regs: Regs { rip: 0x100f, rflags: 0x2, ..Regs::default() },
             console: b"a".to_vec(),
+            journals: Vec::new(),
             memory: vec![0; 64],
         }
     }

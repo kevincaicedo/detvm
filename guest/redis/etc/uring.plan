@@ -1,0 +1,3 @@
+# One node writes to its disk through io_uring, several requests at once, and reads back.
+
+test  uring  10.0.0.1  /bin/uring /data/uring-file --blocks {blocks:8}

@@ -1,0 +1,18 @@
+[package]
+name = "detvm-guest-workload"
+description = "Runs inside a detvm guest: a seeded client that writes to a Redis server, reads back and checks"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "workload"
+path = "src/main.rs"
+
+[dependencies]
+detvm-guest-dst.workspace = true
+
+[lints]
+workspace = true

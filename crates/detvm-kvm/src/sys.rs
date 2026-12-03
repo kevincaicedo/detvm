@@ -64,6 +64,7 @@ pub const KVM_CHECK_EXTENSION: u32 = io(0x03);
 
 // On a VM descriptor.
 pub const KVM_CREATE_VCPU: u32 = io(0x41);
+pub const KVM_GET_DIRTY_LOG: u32 = iow::<kvm_dirty_log>(0x42);
 pub const KVM_SET_USER_MEMORY_REGION: u32 = iow::<kvm_userspace_memory_region>(0x46);
 pub const KVM_SET_TSS_ADDR: u32 = io(0x47);
 pub const KVM_ENABLE_CAP: u32 = iow::<kvm_enable_cap>(0xa3);
@@ -155,6 +156,10 @@ pub const KVM_EXIT_SHUTDOWN: u32 = 8;
 pub const KVM_EXIT_FAIL_ENTRY: u32 = 9;
 pub const KVM_EXIT_INTR: u32 = 10;
 pub const KVM_EXIT_INTERNAL_ERROR: u32 = 17;
+/// The `suberror` of a [`KVM_EXIT_INTERNAL_ERROR`] that says: the guest left guest mode while
+/// an interrupt or exception was being delivered to it, for an instruction KVM would have
+/// to emulate, and KVM will not emulate one in that state.
+pub const KVM_INTERNAL_ERROR_DELIVERY_EV: u32 = 3;
 pub const KVM_EXIT_X86_RDMSR: u32 = 29;
 pub const KVM_EXIT_X86_WRMSR: u32 = 30;
 /// The guest executed `rdtsc` or `rdtscp`. Only with [`KVM_CAP_X86_RDTSC_EXIT`] switched on.
@@ -177,6 +182,19 @@ pub struct kvm_userspace_memory_region {
     pub guest_phys_addr: u64,
     pub memory_size: u64,
     pub userspace_addr: u64,
+}
+
+/// A flag of [`kvm_userspace_memory_region`]: keep a note of every page the guest writes to.
+pub const KVM_MEM_LOG_DIRTY_PAGES: u32 = 1;
+
+/// "Give me the notes of which pages of this memory slot the guest wrote to, and start
+/// over." `dirty_bitmap` is the address of our buffer: one bit per page.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct kvm_dirty_log {
+    pub slot: u32,
+    pub padding: u32,
+    pub dirty_bitmap: u64,
 }
 
 /// The general registers.
@@ -609,6 +627,8 @@ const _: () = {
     assert!(KVM_INTERRUPT == 0x4004_AE86);
     assert!(KVM_CREATE_VCPU == 0xAE41);
     assert!(KVM_SET_USER_MEMORY_REGION == 0x4020_AE46);
+    assert!(size_of::<kvm_dirty_log>() == 16);
+    assert!(KVM_GET_DIRTY_LOG == 0x4010_AE42);
     assert!(KVM_SET_TSS_ADDR == 0xAE47);
     assert!(KVM_RUN == 0xAE80);
     assert!(KVM_GET_REGS == 0x8090_AE81);

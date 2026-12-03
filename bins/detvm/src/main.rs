@@ -5,6 +5,7 @@
 
 #![forbid(unsafe_code)]
 
+mod devices;
 mod report;
 mod saved;
 
@@ -18,24 +19,30 @@ use detvm_core::guest::CountWork;
 use detvm_core::guest::{self, Devices, Mode};
 use detvm_core::twin::short;
 use detvm_core::{Pace, Preempt, RunRecord, Seed, Stop, WorkUnit, first_difference, msr};
+use detvm_devices::Disk;
+use detvm_devices::disk::{BadDisk, SECTOR};
 
 const USAGE: &str = "\
-detvm, a deterministic virtual machine monitor (milestone M5)
+detvm, a deterministic virtual machine monitor (milestone M6)
 
 Usage:
   detvm run <guest> [--trace] [--max-exits N] [--long] [--pc]
       Run a flat guest once. Its serial output goes to standard output.
 
   detvm boot --kernel <vmlinux> [--initrd <cpio>] [--cmdline <text>] [--mem-mib N]
-             [--seed N] [--trace] [--max-exits N]
-      Boot a Linux kernel. Its console goes to standard output as it is written.
+             [--seed N] [--disk IMAGE]... [--net N] [--entropy] [--trace]
+             [--max-exits N]
+      Boot a Linux kernel. Its console goes to standard output as it is written. The
+      run ends when the kernel halts for good, or when a program in the guest ends it
+      with an exit code through the DST port (/dev/dst in the guest).
 
   detvm twin <guest> [--runs N] [--max-exits N]
   detvm twin --kernel <vmlinux> [--initrd <cpio>] ... [--runs N]
       Run the guest N times (default 2), each time on another core, and compare each
       run with the first: every exit and injected interrupt, a hash of the machine's
-      state every so many exits, the registers, the serial output and all of memory.
-      When two runs differ, show where.
+      state every so many exits, the registers, the serial output, what the guest told
+      the monitor, every packet through the switch, what is on each disk at the end,
+      and all of memory. When two runs differ, show where.
 
   detvm count [--rounds N] [--spins N] [--length BYTES] [--pages N] [--cpu LIST]
               [--storm CYCLES] [--neighbour HZ] [--forget-every N] [--keep N]
@@ -142,6 +149,28 @@ Options for run, boot and twin:
                         without one return to the monitor (default 60). 0 waits for
                         ever.
 
+Devices for a kernel. Each is a virtio device, which the kernel finds through words
+that detvm adds to its command line. Disks come first, then network cards, then the
+entropy device, eight devices at most:
+  --disk IMAGE          A disk that starts with the content of the file IMAGE. The file
+                        is never written to: what the guest writes stays in memory.
+                        `blank:N` is a disk of N MiB of zeroes. Can be given more than
+                        once: the first is /dev/vda in the guest, the next /dev/vdb.
+                        A request is answered after a time that the seed draws.
+  --net N               N network cards, eth0 to eth<N-1> in the guest, all on one
+                        switch inside the monitor. A frame arrives at the other cards
+                        after a time that the seed draws. Nothing outside the monitor
+                        is on that network.
+  --entropy             A source of random bytes for the kernel, drawn from the seed.
+  --device-seed N       The seed of how long disks and the network take, when it is
+                        not to be the run's seed. Other values give other latencies
+                        and another order of packets for the same guest and seed.
+  --disk-out DIR        Write each disk's content at the end of run N to
+                        DIR/run-N.disk-K.img, an image a later run can start from.
+  --dirty-every-ms N    Experiment E5: count the pages of memory written to in every
+                        N milliseconds of the guest's time, and print the counts at
+                        the end. The guest cannot tell, but runs slower.
+
 Options that break determinism on purpose, to show that the checks catch it. --leak
 can be given more than once:
   --leak rdrand         Put the RDRAND instruction back in the CPU's description.
@@ -152,12 +181,17 @@ can be given more than once:
   --leak host-work      Let the counter of guest work run in the host too.
   --leak no-step        Stop the guest where the counter's interrupt leaves it, short
                         of the count it was asked to stop at, and call that the count.
+  --leak disk-host-time Answer each disk request later by a time read from the host's
+                        clock.
+  --leak net-thread     Carry frames from the switch to the cards on a second thread,
+                        which hands each one over when the host gets to it.
   --no-rng-seed         Boot the kernel without a seed for its random numbers.
 
-Exit status: 0 the guest ran and halted, 1 twin runs differ (or a replay is not its
-record, or a round of `count` or a stop of `stops` was not exact), 2 detvm could not
-run the guest, refused to, or gave up on it, 3 the guest ended in another way (reset,
-fault, exit limit, work limit).
+Exit status: 0 the guest ran and halted, or ended the run with exit code 0. 1 twin
+runs differ (or a replay is not its record, or a round of `count` or a stop of `stops`
+was not exact). 2 detvm could not run the guest, refused to, or gave up on it. 3 the
+guest ended in another way (reset, fault, exit limit, work limit). 4 the guest ended
+the run with another exit code, or one of its assertions failed.
 ";
 
 /// The command line a kernel gets when none is given.
@@ -205,6 +239,9 @@ const DIFFERENT: u8 = 1;
 const FAILED: u8 = 2;
 /// The exit status when the guest ran but did not end by halting.
 const GUEST_ENDED_BADLY: u8 = 3;
+/// The exit status when the guest ended the run itself and reported a failure: an exit
+/// code other than 0, or an assertion that did not hold.
+const GUEST_FAILED: u8 = 4;
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -287,6 +324,19 @@ struct Options {
     preempt_seed: Option<u64>,
     /// More words for the kernel's command line.
     append: Option<String>,
+    /// The disks of a kernel's machine, as given: the path of an image, or `blank:N`.
+    disks: Vec<String>,
+    /// How many network cards it has.
+    cards: u64,
+    /// Whether it has an entropy device.
+    entropy: bool,
+    /// The seed of what takes time in the devices, when it is not the run's seed.
+    device_seed: Option<u64>,
+    /// Where to write each disk's content at the end of a run.
+    disk_out: Option<String>,
+    /// For `boot`: count the pages written to every so many milliseconds of the guest's
+    /// time (experiment E5).
+    dirty_every_ms: Option<u64>,
     /// Give a flat guest from a file the devices of a PC.
     pc: bool,
     /// For `stops` and `step`: the experiment's own numbers.
@@ -382,6 +432,12 @@ impl Options {
             preempt: None,
             preempt_seed: None,
             append: None,
+            disks: Vec::new(),
+            cards: 0,
+            entropy: false,
+            device_seed: None,
+            disk_out: None,
+            dirty_every_ms: None,
             pc: false,
             stops: StopOptions { stops: 100_000, gap: 100_000, margin: None, max_steps: 64 },
             max_work: None,
@@ -452,6 +508,12 @@ impl Options {
                 "--preempt" => options.preempt = Some(number(arg, args.next())?),
                 "--preempt-seed" => options.preempt_seed = Some(number(arg, args.next())?),
                 "--append" => options.append = Some(text(arg, args.next())?),
+                "--disk" => options.disks.push(text(arg, args.next())?),
+                "--net" => options.cards = number(arg, args.next())?,
+                "--entropy" => options.entropy = true,
+                "--device-seed" => options.device_seed = Some(number(arg, args.next())?),
+                "--disk-out" => options.disk_out = Some(text(arg, args.next())?),
+                "--dirty-every-ms" => options.dirty_every_ms = Some(number(arg, args.next())?),
                 "--pc" => options.pc = true,
                 "--stops" => options.stops.stops = number(arg, args.next())?,
                 "--gap" => options.stops.gap = number(arg, args.next())?,
@@ -493,7 +555,52 @@ impl Options {
                 .to_owned());
         }
         options.check_events()?;
+        options.check_devices()?;
         Ok(options)
+    }
+
+    /// How many virtio devices the options ask for.
+    fn device_count(&self) -> u64 {
+        self.disks.len() as u64 + self.cards + u64::from(self.entropy)
+    }
+
+    /// Refuses the combinations of options about devices that cannot mean anything.
+    fn check_devices(&self) -> Result<(), String> {
+        let most = detvm_devices::virtio::MAX_DEVICES as u64;
+        if self.device_count() > most {
+            return Err(format!(
+                "{} devices were asked for (--disk, --net, --entropy), and a machine holds at \
+                 most {most}: each needs an interrupt line of its own",
+                self.device_count()
+            ));
+        }
+        if self.device_count() > 0 && self.kernel.is_none() && self.guest.is_some() {
+            return Err("--disk, --net and --entropy are devices for a kernel: a flat guest \
+                        has no driver for them"
+                .to_owned());
+        }
+        if self.device_seed.is_some() && self.disks.is_empty() && self.cards == 0 {
+            return Err("--device-seed is the seed of how long disks and the network take, \
+                        and neither --disk nor --net was given"
+                .to_owned());
+        }
+        if self.disk_out.is_some() && self.disks.is_empty() {
+            return Err("--disk-out writes the disks' content, and no --disk was given".to_owned());
+        }
+        if self.leaks.disk_time && self.disks.is_empty() {
+            return Err("--leak disk-host-time slows a disk by the host's clock, and no --disk \
+                        was given"
+                .to_owned());
+        }
+        if self.leaks.net_thread && self.cards == 0 {
+            return Err("--leak net-thread carries frames between network cards on a second \
+                        thread, and no --net was given"
+                .to_owned());
+        }
+        if self.dirty_every_ms == Some(0) {
+            return Err("--dirty-every-ms needs at least 1".to_owned());
+        }
+        Ok(())
     }
 
     /// Refuses the combinations of options about stops that cannot mean anything.
@@ -594,8 +701,20 @@ impl Options {
             options.initrd =
                 record.get("initrd").filter(|path| !path.is_empty()).map(str::to_owned);
             options.cmdline = record.need("cmdline")?.to_owned();
+            // Before milestone M6 a record's command line had the appended words in it.
+            options.append =
+                record.get("append").filter(|words| !words.is_empty()).map(str::to_owned);
             options.mem_mib = record.number("memory mib")?;
             options.rng_seed = record.flag("rng seed")?;
+            // Records from before milestone M6 have none of these: no machine had a device
+            // beyond the board's own.
+            if let Some(disks) = record.get("disks") {
+                options.disks =
+                    disks.split(' ').filter(|disk| !disk.is_empty()).map(str::to_owned).collect();
+            }
+            options.cards = optional("cards")?.unwrap_or(0);
+            options.entropy = record.get("entropy") == Some("yes");
+            options.device_seed = optional("device seed")?;
         } else {
             options.guest = Some(record.need("guest")?.to_owned());
             options.long = record.flag("long mode")?;
@@ -608,6 +727,7 @@ impl Options {
         options.max_exits = Some(record.number("max exits")?);
         options.checkpoint_every = record.number("checkpoint every")?;
         options.check_events()?;
+        options.check_devices()?;
         Ok((options, kind))
     }
 
@@ -667,11 +787,45 @@ impl Options {
         })
     }
 
-    /// The kernel's command line: the one given or the default, and the words to append.
+    /// The kernel's command line: the one given or the default, the words to append, and
+    /// one word for each virtio device, which says where the kernel finds it.
     fn kernel_cmdline(&self) -> String {
-        match &self.append {
-            Some(words) => format!("{} {words}", self.cmdline),
-            None => self.cmdline.clone(),
+        let mut cmdline = self.cmdline.clone();
+        let devices = usize::try_from(self.device_count()).unwrap_or(usize::MAX);
+        let words = [self.append.clone(), Some(detvm_devices::virtio::kernel_words(devices))];
+        for words in words.into_iter().flatten().filter(|words| !words.is_empty()) {
+            cmdline.push(' ');
+            cmdline.push_str(&words);
+        }
+        cmdline
+    }
+
+    /// One disk as the options give it: the content of an image file, or `blank:N` for N
+    /// mebibytes of zeroes.
+    fn disk(given: &str) -> Result<DiskSource, String> {
+        if let Some(size) = given.strip_prefix("blank:") {
+            let bytes = size
+                .parse::<u64>()
+                .ok()
+                .filter(|mib| *mib > 0)
+                .and_then(|mib| mib.checked_mul(1 << 20))
+                .ok_or_else(|| format!("--disk blank:N needs a size in MiB, got `{size}`"))?;
+            return Ok(DiskSource::Blank(bytes));
+        }
+        let image = std::fs::read(given)
+            .map_err(|error| format!("reading the disk image `{given}` failed: {error}"))?;
+        // The checks the disk itself makes, here where the file's name is still known.
+        let len = image.len() as u64;
+        let bad = if len == 0 {
+            Some(BadDisk::Empty)
+        } else if !len.is_multiple_of(SECTOR) {
+            Some(BadDisk::NotSectors(len))
+        } else {
+            None
+        };
+        match bad {
+            Some(why) => Err(format!("`{given}` cannot be a disk: {why}")),
+            None => Ok(DiskSource::Image(image)),
         }
     }
 
@@ -690,6 +844,9 @@ impl Options {
             cmdline: self.kernel_cmdline(),
             ram_len,
             rng_seed: self.rng_seed.then(|| Seed(self.seed).bytes_for(RNG_SEED_PURPOSE)),
+            disks: self.disks.iter().map(|given| Self::disk(given)).collect::<Result<_, _>>()?,
+            cards: usize::try_from(self.cards).map_err(|_| "--net is too large".to_owned())?,
+            entropy: self.entropy,
         })
     }
 
@@ -715,6 +872,13 @@ impl Options {
             stall_seconds: self.stall_seconds,
             cpu: self.cpus.as_ref().map(|cpus| cpus[index % cpus.len()]),
             index,
+            seed: self.seed,
+            device_seed: self.device_seed.unwrap_or(self.seed),
+            keep_disks: self.disk_out.is_some(),
+            dirty_every_ns: self
+                .dirty_every_ms
+                .filter(|_| kind == Kind::Boot)
+                .map(|ms| ms.saturating_mul(1_000_000)),
         }
     }
 }
@@ -733,6 +897,11 @@ struct Leaks {
     /// A stop at a count of work is made where the counter's interrupt leaves the guest,
     /// without stepping to the count.
     no_step: bool,
+    /// Every disk request takes longer by a number read from the host's clock.
+    disk_time: bool,
+    /// Frames between network cards travel through a second thread, and arrive when the
+    /// host gets round to it.
+    net_thread: bool,
 }
 
 impl Leaks {
@@ -744,6 +913,8 @@ impl Leaks {
         names.extend(self.host_time.then_some("host-time"));
         names.extend(self.host_work.then_some("host-work"));
         names.extend(self.no_step.then_some("no-step"));
+        names.extend(self.disk_time.then_some("disk-host-time"));
+        names.extend(self.net_thread.then_some("net-thread"));
         if names.is_empty() { "none".to_owned() } else { names.join(" ") }
     }
 
@@ -754,11 +925,13 @@ impl Leaks {
             "host-time" => self.host_time = true,
             "host-work" => self.host_work = true,
             "no-step" => self.no_step = true,
+            "disk-host-time" => self.disk_time = true,
+            "net-thread" => self.net_thread = true,
             _ => {
                 let leak = Leak::by_name(name).ok_or_else(|| {
                     format!(
                         "--leak takes `rdrand`, `host-cpuid`, `host-tsc`, `host-time`, \
-                         `host-work` or `no-step`, got `{name}`"
+                         `host-work`, `no-step`, `disk-host-time` or `net-thread`, got `{name}`"
                     )
                 })?;
                 if self.cpu.is_some_and(|planted| planted != leak) {
@@ -838,7 +1011,40 @@ enum Guest {
         cmdline: String,
         ram_len: usize,
         rng_seed: Option<[u8; 32]>,
+        /// What each disk holds before the run.
+        disks: Vec<DiskSource>,
+        /// How many network cards.
+        cards: usize,
+        /// Whether there is an entropy device.
+        entropy: bool,
     },
+}
+
+/// What a disk holds before a run. Every run of a command starts from this again.
+enum DiskSource {
+    /// Zeroes, this many bytes.
+    Blank(u64),
+    /// The content of an image file.
+    Image(Vec<u8>),
+}
+
+impl DiskSource {
+    /// A fresh disk with this content.
+    fn disk(&self) -> Result<Disk, String> {
+        match self {
+            Self::Blank(bytes) => Disk::blank(*bytes),
+            Self::Image(image) => Disk::from_image(image.clone()),
+        }
+        .map_err(|error| error.to_string())
+    }
+
+    /// What a record says the disk started as: the hash of its image, or `blank`.
+    fn hash(&self) -> String {
+        match self {
+            Self::Blank(_) => "blank".to_owned(),
+            Self::Image(image) => saved::hash_hex(image),
+        }
+    }
 }
 
 impl Guest {
@@ -894,6 +1100,15 @@ struct RunMode {
     /// Which run of the command this is, counting from zero. Without a chosen CPU, run k
     /// goes to the k-th core.
     index: usize,
+    /// The run's seed: what the entropy device gives and what the guest's programs get
+    /// when they ask the monitor for random numbers.
+    seed: u64,
+    /// The seed of how long disk requests and frames take.
+    device_seed: u64,
+    /// Keep each disk's whole content at the end, to write it to a file.
+    keep_disks: bool,
+    /// Count the pages written to every so many nanoseconds of the guest's time.
+    dirty_every_ns: Option<u64>,
 }
 
 /// A finished run, and where it ran.
@@ -912,6 +1127,8 @@ struct Ran {
     work_counter: String,
     /// What the run's stops at exact counts of work came to, on a machine that makes them.
     stops: Option<StopNumbers>,
+    /// What the machine's devices did, for a kernel's machine.
+    devices: Option<devices::Report>,
 }
 
 /// What a run's stops at exact counts of work came to. For people: it reaches no guest and
@@ -1075,14 +1292,22 @@ fn boot(options: &Options) -> Result<ExitCode, String> {
     let kinds: Vec<String> =
         record.trace.counts().iter().map(|(kind, count)| format!("{kind} {count}")).collect();
     eprintln!("detvm: exits and injected interrupts by kind: {}", kinds.join(", "));
+    let real = ran.real.as_secs_f64();
     eprintln!(
-        "detvm: the guest's clock reads {}. The run took {:.2} s of real time.",
+        "detvm: the guest's clock reads {}. The run took {real:.2} s of real time: {:.2} \
+         seconds of the guest's for one of ours.",
         seconds(ran.clock_ns),
-        ran.real.as_secs_f64()
+        ran.clock_ns as f64 / 1e9 / real.max(1e-9)
     );
     note_stops(&ran);
+    let failed_assertions = ran.devices.as_ref().map_or(0, devices::Report::failed_assertions);
+    if let Some(devices) = &ran.devices {
+        eprint!("{}", devices.lines());
+    }
+    save_disks(options, 1, &ran)?;
     Ok(match record.stop {
-        Stop::Halted => ExitCode::SUCCESS,
+        Stop::Halted | Stop::Exited { code: 0 } if failed_assertions == 0 => ExitCode::SUCCESS,
+        Stop::Halted | Stop::Exited { .. } => ExitCode::from(GUEST_FAILED),
         _ => ExitCode::from(GUEST_ENDED_BADLY),
     })
 }
@@ -1092,6 +1317,7 @@ fn twin(options: &Options) -> Result<ExitCode, String> {
     let first = run_guest(&guest, options.mode(&guest, 0, Kind::Twin))?;
     eprintln!("detvm: run 1 on CPU {}: {}", first.cpu, summary(&first.record));
     save(options, &guest, Kind::Twin, 1, &first)?;
+    save_disks(options, 1, &first)?;
 
     let mut cpus = vec![first.cpu];
     for index in 2..=options.runs {
@@ -1099,6 +1325,7 @@ fn twin(options: &Options) -> Result<ExitCode, String> {
         let again = run_guest(&guest, options.mode(&guest, slot, Kind::Twin))?;
         eprintln!("detvm: run {index} on CPU {}: {}", again.cpu, summary(&again.record));
         save(options, &guest, Kind::Twin, index, &again)?;
+        save_disks(options, index, &again)?;
         cpus.push(again.cpu);
 
         if let Some(difference) = first_difference(&first.record, &again.record) {
@@ -1166,14 +1393,23 @@ fn record_of(options: &Options, guest: &Guest, kind: Kind, ran: &Ran) -> saved::
             record.set("devices", if *devices == Devices::Pc { "pc" } else { "first" });
             record.set("image hash", saved::hash_hex(image));
         }
-        Guest::Linux { kernel, initrd, cmdline, rng_seed, .. } => {
+        Guest::Linux { kernel, initrd, rng_seed, disks, cards, entropy, .. } => {
             record.set("kernel", options.kernel.as_deref().unwrap_or_default());
             record.set("kernel hash", saved::hash_hex(kernel));
             record.set("initrd", options.initrd.as_deref().unwrap_or_default());
             record.set("initrd hash", initrd.as_deref().map(saved::hash_hex).unwrap_or_default());
-            record.set("cmdline", cmdline.as_str());
+            // The command line as it was given. A replay adds the words for --append and
+            // for the devices again, from the lines below.
+            record.set("cmdline", options.cmdline.as_str());
+            record.set("append", options.append.as_deref().unwrap_or_default());
             record.set("memory mib", options.mem_mib.to_string());
             record.set("rng seed", yes_no(rng_seed.is_some()));
+            record.set("disks", options.disks.join(" "));
+            let hashes: Vec<String> = disks.iter().map(DiskSource::hash).collect();
+            record.set("disk hashes", hashes.join(" "));
+            record.set("cards", cards.to_string());
+            record.set("entropy", yes_no(*entropy));
+            record.set("device seed", or_none(options.device_seed));
         }
     }
     record.set("seed", options.seed.to_string());
@@ -1197,16 +1433,35 @@ fn save(options: &Options, guest: &Guest, kind: Kind, index: u64, ran: &Ran) -> 
     std::fs::create_dir_all(dir)
         .map_err(|error| format!("creating `{}` failed: {error}", dir.display()))?;
     let evidence = saved::Evidence::of(&ran.record);
-    let files: [(&str, Vec<u8>); 4] = [
+    let files: [(&str, Vec<u8>); 5] = [
         ("record", record_of(options, guest, kind, ran).to_text().into_bytes()),
         ("trace", evidence.trace.into_bytes()),
         ("console", evidence.console),
         ("checkpoints", evidence.checkpoints.into_bytes()),
+        ("journals", evidence.journals.into_bytes()),
     ];
     for (kind, bytes) in files {
         let path = dir.join(format!("run-{index}.{kind}"));
         std::fs::write(&path, bytes)
             .map_err(|error| format!("writing `{}` failed: {error}", path.display()))?;
+    }
+    Ok(())
+}
+
+/// Writes each disk's whole content at the end of run `index` to a file in the directory
+/// `--disk-out` names, if it was given: `run-N.disk-K.img`, an image a later run can start
+/// from.
+fn save_disks(options: &Options, index: u64, ran: &Ran) -> Result<(), String> {
+    let (Some(dir), Some(devices)) = (&options.disk_out, &ran.devices) else { return Ok(()) };
+    let dir = Path::new(dir);
+    std::fs::create_dir_all(dir)
+        .map_err(|error| format!("creating `{}` failed: {error}", dir.display()))?;
+    for (number, disk) in devices.disks.iter().enumerate() {
+        let Some(image) = &disk.image else { continue };
+        let path = dir.join(format!("run-{index}.disk-{number}.img"));
+        std::fs::write(&path, image)
+            .map_err(|error| format!("writing `{}` failed: {error}", path.display()))?;
+        eprintln!("detvm: disk {number} of run {index} is in {}", path.display());
     }
     Ok(())
 }
@@ -1246,10 +1501,17 @@ fn replay(own: &Options) -> Result<ExitCode, String> {
     let guest = options.guest()?;
     let hashes: Vec<(&str, String)> = match &guest {
         Guest::Flat { image, .. } => vec![("image hash", saved::hash_hex(image))],
-        Guest::Linux { kernel, initrd, .. } => vec![
-            ("kernel hash", saved::hash_hex(kernel)),
-            ("initrd hash", initrd.as_deref().map(saved::hash_hex).unwrap_or_default()),
-        ],
+        Guest::Linux { kernel, initrd, disks, .. } => {
+            let mut hashes = vec![
+                ("kernel hash", saved::hash_hex(kernel)),
+                ("initrd hash", initrd.as_deref().map(saved::hash_hex).unwrap_or_default()),
+            ];
+            if !disks.is_empty() {
+                let disks: Vec<String> = disks.iter().map(DiskSource::hash).collect();
+                hashes.push(("disk hashes", disks.join(" ")));
+            }
+            hashes
+        }
     };
     for (name, now) in hashes {
         let then = recorded.need(name)?;
@@ -1261,7 +1523,12 @@ fn replay(own: &Options) -> Result<ExitCode, String> {
         }
     }
 
-    let ran = run_guest(&guest, options.mode(&guest, 0, kind))?;
+    // A record is written by a run with --out, and such a run keeps its trace, which its
+    // fingerprint covers. So the replay keeps it too, with or without an --out of its own:
+    // a boot replayed without one used to differ from its record in every line of the trace.
+    let mut mode = options.mode(&guest, 0, kind);
+    mode.trace = true;
+    let ran = run_guest(&guest, mode)?;
     eprintln!("detvm: replayed on CPU {}: {}", ran.cpu, summary(&ran.record));
     save(&options, &guest, kind, 1, &ran)?;
 
@@ -1279,11 +1546,13 @@ fn replay(own: &Options) -> Result<ExitCode, String> {
         trace: text("trace")?,
         console: read("console")?,
         checkpoints: text("checkpoints")?,
+        // A record from before milestone M6 has no such file: its board kept no lists.
+        journals: text("journals").unwrap_or_default(),
     };
     let difference =
         then.first_difference(&saved::Evidence::of(&ran.record)).unwrap_or_else(|| {
-            "nothing in the trace, the state hashes or the serial output. What is left is what \
-         only the fingerprint covers: the guest's memory"
+            "nothing in the trace, the state hashes, the serial output or the board's lists. \
+             What is left is what only the fingerprint covers: the guest's memory"
                 .to_owned()
         });
     println!("DIFFERENT: the replay is not the recorded run. First difference: {difference}");
@@ -1805,7 +2074,10 @@ mod on_kvm {
     use std::time::{Duration, Instant};
 
     use detvm_core::guest::Mode;
-    use detvm_core::{Board, Clock, Exit, Recording, StatePart, Vcpu as _, VirtualClock, msr};
+    use detvm_core::twin::PartHash;
+    use detvm_core::{
+        Board, Clock, Exit, Recording, Seed, StatePart, Vcpu as _, VirtualClock, msr,
+    };
     use detvm_devices::PcBoard;
     use detvm_kvm::{
         CountPlan, CountReport, Counter, Error, Gaps, HostReport, KvmVcpu, LeakyClock, LinuxBoot,
@@ -1813,7 +2085,9 @@ mod on_kvm {
     };
     use detvm_progress::{HostCpu, Scope};
 
-    use super::{Devices, Events, Guest, Options, Ran, RunMode, StopNumbers, saved, write_stdout};
+    use super::{
+        Devices, Events, Guest, Options, Ran, RunMode, StopNumbers, devices, saved, write_stdout,
+    };
 
     /// A CPU as a record names it.
     pub fn host_of(cpu: &HostCpu) -> saved::Host {
@@ -1933,7 +2207,7 @@ mod on_kvm {
         let describe = |machine: &Machine| {
             machine.vcpu.counter().map_or_else(|| "none".to_owned(), |counter| counter.describe())
         };
-        let (record, work_counter, stops) = match guest {
+        let (record, work_counter, stops, devices) = match guest {
             Guest::Flat { image, mode: cpu_mode, devices } => {
                 let mut machine = detvm_kvm::flat_machine(image, *cpu_mode, setup)?;
                 note_host(&machine.host, cpu);
@@ -1953,9 +2227,10 @@ mod on_kvm {
                         detvm_kvm::with_memory(record, &machine.vcpu)
                     }
                 };
-                (record, work_counter, stop_numbers(&machine.vcpu))
+                note_second_tries(&machine.vcpu);
+                (record, work_counter, stop_numbers(&machine.vcpu), None)
             }
-            Guest::Linux { kernel, initrd, cmdline, ram_len, rng_seed } => {
+            Guest::Linux { kernel, initrd, cmdline, ram_len, rng_seed, disks, cards, entropy } => {
                 let boot = LinuxBoot {
                     kernel,
                     initrd: initrd.as_deref(),
@@ -1968,12 +2243,34 @@ mod on_kvm {
                 note_host(&machine.host, cpu);
                 let _guard = guard(&machine, mode)?;
                 let work_counter = describe(&machine);
-                let record = boot_linux(&mut machine, how, mode, &mut clock)?;
-                (record, work_counter, stop_numbers(&machine.vcpu))
+                let wanted = detvm_devices::Devices {
+                    seed: Seed(mode.seed),
+                    timing: Seed(mode.device_seed),
+                    // The sizes were checked when the options were read.
+                    disks: disks.iter().filter_map(|disk| disk.disk().ok()).collect(),
+                    cards: *cards,
+                    entropy: *entropy,
+                };
+                let (record, devices) = boot_linux(&mut machine, wanted, how, mode, &mut clock)?;
+                note_second_tries(&machine.vcpu);
+                (record, work_counter, stop_numbers(&machine.vcpu), Some(devices))
             }
         };
         let (clock_ns, real) = (clock.now_ns(), started.elapsed());
-        Ok(Ran { record, cpu, clock_ns, real, host, work_counter, stops })
+        Ok(Ran { record, cpu, clock_ns, real, host, work_counter, stops, devices })
+    }
+
+    /// Says so when instructions of the guest's needed a second try, which only the quirk
+    /// of an emulated CPU asks for: see [`KvmVcpu::second_tries`].
+    fn note_second_tries(vcpu: &KvmVcpu) {
+        let tries = vcpu.second_tries();
+        if tries > 0 {
+            eprintln!(
+                "detvm: {tries} time(s) this host's KVM refused an instruction of the guest's \
+                 as one met in the middle of an event's delivery, and ran it at the second \
+                 try. An emulated AMD CPU does that. The guest cannot tell."
+            );
+        }
     }
 
     /// What a CPU's stops at exact counts came to, if it makes any.
@@ -2207,11 +2504,27 @@ mod on_kvm {
 
     fn boot_linux(
         machine: &mut Machine,
+        wanted: detvm_devices::Devices,
         how: Recording,
         mode: RunMode,
         clock: &mut RunClock,
-    ) -> Result<detvm_core::RunRecord, Error> {
-        let mut board = PcBoard::new();
+    ) -> Result<(detvm_core::RunRecord, devices::Report), Error> {
+        let mut board = PcBoard::with_devices(machine.vcpu.vm().shared_ram(), wanted);
+        if mode.leaks.disk_time {
+            board.plant_disk_delay(Box::new(devices::leaks::host_disk_delay()));
+        }
+        if mode.leaks.net_thread {
+            board.plant_packet_relay(Box::new(devices::leaks::ThreadRelay::start()));
+        }
+        // Experiment E5: KVM keeps note of the pages the guest writes to, and they are
+        // counted every so often.
+        let dirty_log = match mode.dirty_every_ns {
+            Some(every_ns) => Some((machine.vcpu.vm().log_dirty_pages()?, every_ns)),
+            None => None,
+        };
+        let mut dirty: Vec<devices::DirtySample> = Vec::new();
+        let mut dirty_error = None;
+        let mut counted_at_ns = 0;
 
         // The guest runs in bursts. Between two bursts it is stopped, which is where the
         // console is copied out, and later where snapshots and commands will go.
@@ -2223,13 +2536,51 @@ mod on_kvm {
                     let _ = write_stdout(&board.console()[printed..]);
                     printed = board.console().len();
                 }
+                if let Some((log, every_ns)) = &dirty_log
+                    && board.now_ns() >= counted_at_ns + every_ns
+                {
+                    match log.take() {
+                        Ok(pages) => dirty.push(devices::DirtySample {
+                            span_ns: board.now_ns() - counted_at_ns,
+                            by_guest: pages.by_guest,
+                            by_monitor: pages.by_monitor,
+                            either: pages.either,
+                        }),
+                        Err(error) => dirty_error = Some(error),
+                    }
+                    counted_at_ns = board.now_ns();
+                }
             })?;
+        if let Some(error) = dirty_error {
+            return Err(error);
+        }
 
         if mode.live {
             note_what_the_guest_looked_for(&board);
         }
-        Ok(if mode.keep_memory { detvm_kvm::with_memory(record, &machine.vcpu) } else { record })
+        let mut report = devices::Report::of(&board, mode.keep_disks);
+        report.dirty = dirty;
+        let mut record =
+            if mode.keep_memory { detvm_kvm::with_memory(record, &machine.vcpu) } else { record };
+        // What each disk holds at the end is part of the machine's state at the end, like
+        // its memory: one hash per disk.
+        for (disk, name) in report.disks.iter().zip(DISK_IMAGES) {
+            record.end.parts.push(PartHash { name, hash: disk.hash });
+        }
+        Ok((record, report))
     }
+
+    /// The names of the pieces of end state that are the disks' whole content.
+    const DISK_IMAGES: [&str; detvm_devices::virtio::MAX_DEVICES] = [
+        "content of disk 0",
+        "content of disk 1",
+        "content of disk 2",
+        "content of disk 3",
+        "content of disk 4",
+        "content of disk 5",
+        "content of disk 6",
+        "content of disk 7",
+    ];
 
     /// After a boot: what the guest reached for that this machine does not have, and which
     /// model-specific registers it asked the monitor for.
@@ -2320,16 +2671,30 @@ fn run_guest(guest: &Guest, mode: RunMode) -> Result<Ran, String> {
                 guest::LOAD_ADDR_64
             )
         }
-        Guest::Linux { kernel, initrd, cmdline, ram_len, rng_seed } => format!(
-            "a kernel of {} bytes with {} MiB of memory, an initramfs of {} bytes, {}, and the \
-             command line `{cmdline}`",
-            kernel.len(),
-            ram_len >> 20,
-            initrd.as_ref().map_or(0, Vec::len),
-            if rng_seed.is_some() { "a random-number seed" } else { "no random-number seed" },
-        ),
+        Guest::Linux { kernel, initrd, cmdline, ram_len, rng_seed, disks, cards, entropy } => {
+            // Every disk is looked at, as it would be for a run.
+            let disk_bytes: u64 =
+                disks.iter().filter_map(|disk| disk.disk().ok()).map(|disk| disk.len()).sum();
+            format!(
+                "a kernel of {} bytes with {} MiB of memory, an initramfs of {} bytes, {}, {} \
+                 disk(s) of {disk_bytes} bytes in all, {cards} network card(s), {}, and the \
+                 command line `{cmdline}`",
+                kernel.len(),
+                ram_len >> 20,
+                initrd.as_ref().map_or(0, Vec::len),
+                if rng_seed.is_some() { "a random-number seed" } else { "no random-number seed" },
+                disks.len(),
+                if *entropy { "an entropy device" } else { "no entropy device" },
+            )
+        }
     };
+    // What a run would have used, named here so that this machine's build knows it is used.
+    let _ = devices::Report::of;
     let _ = (
+        mode.seed,
+        mode.device_seed,
+        mode.keep_disks,
+        mode.dirty_every_ns,
         mode.max_exits,
         mode.trace,
         mode.live,

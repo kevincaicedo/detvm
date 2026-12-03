@@ -521,6 +521,10 @@ if [ -n "$guest" ]; then
         # clock are the ones the record names.
         check "a boot replays from its record" 0 "$detvm" replay "$work/twin" --run 2 $cpus
         said  "the replay is the recorded boot" '^identical: the replay is the recorded run'
+        # And so is a record that one `boot --out` wrote. Until 2026-12-03 the replay of such
+        # a record kept no trace of its own, and called every one of them different.
+        check "a single boot replays from its record" 0 "$detvm" replay "$work/seed1" $cpus
+        said  "the replay is the recorded boot" '^identical: the replay is the recorded run'
 
         if [ "$counted" -eq 1 ]; then
             # The goal of milestone M4. The three boots above ran on the clock that follows
@@ -617,6 +621,270 @@ if [ -n "$guest" ]; then
             failed=1
         fi
     fi
+fi
+
+# ---- Milestone M6: devices, the agent and a database ------------------------------------------
+#
+# The second guest: the agent as its first program, one node per network namespace, and a
+# Redis server with a seeded client. `guest/redis/initramfs.sh` builds redis.cpio, and
+# `guest/disk/build.sh` the disk a node starts with. Without both files this part is left
+# out.
+#
+#   REDIS_OPS=400   how many commands each of the client's four connections sends
+
+# Devices are for a kernel, and what cannot work is refused before anything runs.
+check "a flat guest gets no devices" 2 "$detvm" run hello --net 1 $tsc $clock $cpus
+said  "the refusal says why" 'a flat guest has no driver for them'
+
+nodes="$guest/redis.cpio"
+disk="$guest/disk.img"
+if [ -n "$guest" ] && [ -f "$nodes" ] && [ -f "$disk" ]; then
+    ops="${REDIS_OPS:-400}"
+    commands=$((4 * ops))
+    # Left unquoted where they are used: the words every run of this guest is given.
+    machine="--kernel $kernel --initrd $nodes"
+    redis="$machine --disk $disk --net 2 --entropy --append detvm.ops=$ops"
+    # A kernel's complaints about a device or a file system.
+    trouble='BUG:|WARNING:|Call Trace|I/O error|EXT4-fs error|blk_update_request|virtio.*(failed|error)'
+    disk_before="$(cksum < "$disk")"
+
+    printf 'abc' > "$work/odd.img"
+    check "a disk image that is not whole sectors is refused" 2 \
+        "$detvm" boot $machine --disk "$work/odd.img" $tsc $clock $cpus
+    said  "the refusal says why" 'cannot be a disk'
+    check "a disk image that is not there is refused" 2 \
+        "$detvm" boot $machine --disk "$work/no-such.img" $tsc $clock $cpus
+    check "a disk of no size is refused" 2 "$detvm" boot $machine --disk blank:0 $tsc $clock $cpus
+    check "more devices than interrupt lines are refused" 2 \
+        "$detvm" boot $machine --net 9 $tsc $clock $cpus
+    said  "the refusal says how many a machine holds" 'a machine holds at most 8'
+    check "a leak in a device that is not there is refused" 2 \
+        "$detvm" twin $machine --disk "$disk" --leak net-thread $tsc $clock $cpus
+
+    # Step 1 of the milestone, on the first guest: the kernel finds every device.
+    check "Linux finds a disk, two network cards and the entropy device" 0 \
+        "$detvm" boot --kernel "$kernel" --initrd "$initrd" --disk blank:8 --net 2 --entropy \
+        $tsc $clock $cpus
+    said "the kernel was told where the devices are" \
+        'Kernel command line: .*virtio_mmio\.device=4K@0xd0000000:5 virtio_mmio\.device=4K@0xd0001000:10'
+    said "the kernel found the disk and its size" \
+        'virtio_blk virtio0: \[vda\] 16384 512-byte logical blocks'
+    said "the disk has its interrupt line" '^ *5: +[0-9]+ +XT-PIC +virtio0'
+    said "a card has a line on the second interrupt controller" '^ *10: +[0-9]+ +XT-PIC +virtio1'
+    said "the entropy device has its line" '^ *9: +[0-9]+ +XT-PIC +virtio3'
+    said "the kernel asked the entropy device for bytes" \
+        '^detvm: the entropy device gave [1-9][0-9]* bytes'
+    unsaid "the kernel has no complaint about a device" "$trouble"
+
+    # Step 3: two nodes, each with a network stack of its own, and the switch between them.
+    check "two nodes ping each other through the switch" 0 \
+        "$detvm" boot $machine --net 2 --append "detvm.plan=ping" $tsc $clock $cpus
+    said "the agent is the guest's first program" '^DETVM-AGENT: plan ping'
+    said "every ping was answered" "^3 packets transmitted, 3 packets received, 0% packet loss$cr?\$"
+    said "the frames went through the switch" \
+        '^detvm: the switch: [1-9][0-9]* frames in \([0-9]+ bytes\), [1-9][0-9]* copies sent on, [1-9][0-9]* arrived, 0 refused'
+    said "both cards sent and received" \
+        '^detvm: network card 1: [1-9][0-9]* frames sent, [1-9][0-9]* received, 0 lost'
+    # Step 4: the run ends when the guest says so, with the guest's exit code.
+    said "the guest ended the run through the DST port" \
+        '^detvm: the guest ended: the guest ended the run with exit code 0 '
+    said "the agent said when its set-up was complete" 'Its set-up was complete at [0-9.]+ s'
+
+    check "a test that fails gives the run its exit code" 4 \
+        "$detvm" boot $machine --disk "$disk" --net 1 --append "detvm.plan=file detvm.file=read" \
+        $tsc $clock $cpus
+    said "the guest's exit code is the test's" \
+        '^detvm: the guest ended: the guest ended the run with exit code 1 '
+
+    # Done-when 5: a file written and synced in the guest is in the disk image afterwards.
+    text="kept-by-detvm-$$"
+    check "a node writes a file to its disk and syncs" 0 \
+        "$detvm" boot $machine --disk "$disk" --net 1 \
+        --append "detvm.plan=file detvm.text=$text" --disk-out "$work/file" $tsc $clock $cpus
+    said "the node mounted the disk" 'EXT4-fs \(vda\): mounted filesystem'
+    said "the file was written" "^DETVM-FILE: written and synced: DETVM-FILE-CONTENT $text$cr?\$"
+    unsaid "the kernel has no complaint about the disk" "$trouble"
+    # An image is mostly zero bytes, and a grep that reads lines makes one line of them: the
+    # one in the rig's machine took minutes over it and then missed the text, which lies
+    # behind a zero byte. So the zero bytes are taken out first.
+    if LC_ALL=C tr -d '\000' < "$work/file/run-1.disk-0.img" 2>/dev/null \
+        | LC_ALL=C grep -F -q "DETVM-FILE-CONTENT $text"; then
+        echo "ok: the file's content is in the disk image the run left"
+    else
+        echo "FAILED: the disk image the run left does not hold the file's content"
+        failed=1
+    fi
+    if [ "$(cksum < "$disk")" = "$disk_before" ]; then
+        echo "ok: the image the disk started from was not written to"
+    else
+        echo "FAILED: the run changed the image its disk started from"
+        failed=1
+    fi
+    check "a second boot finds the file on that disk" 0 \
+        "$detvm" boot $machine --disk "$work/file/run-1.disk-0.img" --net 1 \
+        --append "detvm.plan=file detvm.file=read" $tsc $clock $cpus
+    said "the file is there" "^DETVM-FILE: the disk holds: DETVM-FILE-CONTENT $text$cr?\$"
+    # Where the host has the tools of ext4, it looks at the image as a file system: clean,
+    # and the file reads out of it. (The rig's machine has no such tools.)
+    fsck="$(command -v e2fsck || ls /sbin/e2fsck 2>/dev/null)"
+    debugfs="$(command -v debugfs || ls /sbin/debugfs 2>/dev/null)"
+    if [ -n "$fsck" ] && [ -n "$debugfs" ]; then
+        check "the file system in that image is clean" 0 "$fsck" -fn "$work/file/run-1.disk-0.img"
+        if "$debugfs" -R 'cat /detvm-file' "$work/file/run-1.disk-0.img" 2>/dev/null \
+            | grep -q "DETVM-FILE-CONTENT $text"; then
+            echo "ok: the host reads the file out of the image"
+        else
+            echo "FAILED: the host cannot read the file out of the image"
+            failed=1
+        fi
+    fi
+
+    # The way a modern database reaches its disk: io_uring, several requests handed over
+    # at once, with the kernel's cache left out.
+    check "a program writes, syncs and reads back through io_uring" 0 \
+        "$detvm" boot $machine --disk "$disk" --net 1 --append "detvm.plan=uring" $tsc $clock $cpus
+    said "every block read back as written" \
+        '^DETVM-URING: ok: 8 blocks of 4096 bytes written, synced and read back through io_uring'
+    unsaid "the kernel has no complaint about the disk" "$trouble"
+
+    # Done-when 1: the database, and the client that checks it.
+    check "Redis serves the seeded workload to its end" 0 \
+        "$detvm" boot $redis --out "$work/redis" --disk-out "$work/redis" $tsc $clock $cpus
+    said "the server came up on its node" 'Ready to accept connections tcp'
+    said "every reply was the one the client's model expects" \
+        "^DETVM-WORKLOAD: seed [0-9]+, 4 connections, $commands commands: 0 wrong replies"
+    said "the run's exit code came from the guest" \
+        '^detvm: the guest ended: the guest ended the run with exit code 0 '
+    said "the client's three assertions held" '3 assertions, which held 3 times and failed 0 times'
+    said "the server wrote to its disk and had every write made durable" \
+        '^detvm: disk 0: [0-9]+ reads \([0-9]+ bytes\), [1-9][0-9]* writes \([0-9]+ bytes\), [1-9][0-9]* flushes, 0 requests refused'
+    said "no frame was lost" '^detvm: network card 0: [1-9][0-9]* frames sent, [1-9][0-9]* received, 0 lost'
+    unsaid "no device gave up on its driver" 'gave up on the guest'
+    unsaid "the kernel has no complaint" "$trouble"
+    # What was acknowledged is on the disk: the server starts again on the image the run
+    # left, and the client reads back every key the same seed wrote.
+    check "Redis starts again on the disk the run left, and every key is there" 0 \
+        "$detvm" boot $machine --disk "$work/redis/run-1.disk-0.img" --net 2 --entropy \
+        --append "detvm.plan=verify detvm.ops=$ops" $tsc $clock $cpus
+    said "the server loaded its log from the disk" 'DB loaded from append only file'
+    said "every key read as it was written" \
+        '^DETVM-WORKLOAD: seed [0-9]+, 4 connections, [1-9][0-9]* keys read back: 0 wrong replies'
+    said "the client's two assertions held" '2 assertions, which held 2 times and failed 0 times'
+
+    if [ "$virtual" -eq 1 ]; then
+        # Done-when 2: twin runs are identical, in everything the check compares and in the
+        # two things a person can look at afterwards: the disks and the list of packets.
+        check "two runs of the Redis workload are identical" 0 \
+            "$detvm" twin $redis --out "$work/twin" --disk-out "$work/twin" $clock $cpus
+        said "the check compared the runs and found no difference" '^identical: 2 runs'
+        if cmp -s "$work/twin/run-1.disk-0.img" "$work/twin/run-2.disk-0.img"; then
+            echo "ok: the two runs left the same disk, byte for byte"
+        else
+            echo "FAILED: the two runs left different disks"
+            failed=1
+        fi
+        packets="$(grep -c ' sends ' "$work/twin/run-1.journals" 2>/dev/null)"
+        if [ "${packets:-0}" -gt 100 ] && cmp -s "$work/twin/run-1.journals" "$work/twin/run-2.journals"; then
+            echo "ok: the two runs sent the same $packets frames through the switch at the same times"
+        else
+            echo "FAILED: the two runs' lists of packets differ, or are too short (${packets:-0} frames)"
+            failed=1
+        fi
+        check "the Redis run replays from its record" 0 "$detvm" replay "$work/twin" --run 2 $cpus
+        said  "the replay is the recorded run" '^identical: the replay is the recorded run'
+
+        # Done-when 4: other seeds, other latencies and another order of packets.
+        # sends <journals>: the frames in the order they were sent, by content and target.
+        sends() {
+            sed -n 's/^t=[0-9]* port [0-9]* sends .* frame \([0-9a-f]*\) to port \([0-9]*\) as packet.*/\1 \2/p' "$1"
+        }
+        # latencies <journals>: how long each frame was given to arrive, in nanoseconds.
+        latencies() {
+            sed -n 's/^t=\([0-9]*\) port .* due t=\([0-9]*\)$/\1 \2/p' "$1" \
+                | while read -r sent due; do echo $((due - sent)); done
+        }
+        workload() { grep '^DETVM-WORKLOAD: ' "$1" | tr -d '\r'; }
+        check "the same seed with another seed for the devices' timing" 0 \
+            "$detvm" boot $redis --device-seed 1 --out "$work/timing" $clock $cpus
+        sends "$work/twin/run-1.journals" > "$work/sends-a"
+        sends "$work/timing/run-1.journals" > "$work/sends-b"
+        latencies "$work/twin/run-1.journals" > "$work/latencies-a"
+        latencies "$work/timing/run-1.journals" > "$work/latencies-b"
+        if [ -s "$work/latencies-a" ] && ! cmp -s "$work/latencies-a" "$work/latencies-b"; then
+            echo "ok: another device seed gives other latencies (the first frame: $(head -n 1 "$work/latencies-a") ns and $(head -n 1 "$work/latencies-b") ns)"
+        else
+            echo "FAILED: another device seed gave the same latencies"
+            failed=1
+        fi
+        if [ -s "$work/sends-a" ] && ! cmp -s "$work/sends-a" "$work/sends-b"; then
+            echo "ok: another device seed gives another order of packets"
+        else
+            echo "FAILED: another device seed gave the same order of packets"
+            failed=1
+        fi
+        if [ "$(workload "$work/twin/run-1.console")" = "$(workload "$work/timing/run-1.console")" ]; then
+            echo "ok: and the same workload with the same replies: $(workload "$work/timing/run-1.console" | sed 's/.*commands: //')"
+        else
+            echo "FAILED: another device seed changed the workload or its replies"
+            failed=1
+        fi
+        check "another seed for the run" 0 "$detvm" boot $redis --seed 1 --out "$work/seed" $clock $cpus
+        sends "$work/seed/run-1.journals" > "$work/sends-c"
+        if [ -s "$work/sends-c" ] && ! cmp -s "$work/sends-a" "$work/sends-c" \
+            && [ "$(workload "$work/twin/run-1.console")" != "$(workload "$work/seed/run-1.console")" ]; then
+            echo "ok: another seed gives another workload and another order of packets"
+        else
+            echo "FAILED: another seed gave the same workload or the same order of packets"
+            failed=1
+        fi
+
+        # Done-when 7: the two planted leaks. Each must turn the twin check red (status 1).
+        check "planted leak: a disk as slow as the host's clock says" 1 \
+            "$detvm" twin $redis --leak disk-host-time $clock $cpus
+        said "the report says where the runs part" '^The runs agree for their first [0-9]+ events'
+        if [ "$one_core" -eq 0 ]; then
+            check "planted leak: frames carried by a second thread" 1 \
+                "$detvm" twin $redis --leak net-thread $clock $cpus
+            said "the report says where the runs part" '^The runs agree for their first [0-9]+ events'
+        else
+            echo "note: one core on offer. A second thread has no core of its own to race the guest"
+            echo "      from, so that leak may not show here. One check is left out."
+        fi
+
+        # Experiment E5's counting must not be something the guest can see.
+        check "the pages written to are counted, 100 ms at a time" 0 \
+            "$detvm" boot $redis --dirty-every-ms 100 --out "$work/dirty" $clock $cpus
+        said "the counts are printed" '^detvm: pages written to, in [0-9]+ stretches'
+        if cmp -s "$work/dirty/run-1.trace" "$work/twin/run-1.trace"; then
+            echo "ok: with the counting on, the guest ran the very same run"
+        else
+            echo "FAILED: counting the pages written to changed the run"
+            failed=1
+        fi
+
+        if [ "$exact" -eq 1 ]; then
+            # The devices must be right under both ways of delivering what is due, and
+            # under seeded preemption, which is how other interleavings are reached.
+            check "with events at exits, two runs of Redis are identical" 0 \
+                "$detvm" twin $redis --events exits $cpus
+            check "preempted by seed, two runs of Redis are identical" 0 \
+                "$detvm" twin $redis --preempt 100000 --out "$work/preempted" $cpus
+            if [ "$(grep -c ' preempt$' "$work/preempted/run-1.trace")" -gt 10 ] \
+                && grep -q "^DETVM-WORKLOAD: .* $commands commands: 0 wrong replies" "$work/preempted/run-1.console"; then
+                echo "ok: the workload ran to its end across $(grep -c ' preempt$' "$work/preempted/run-1.trace") points of preemption"
+            else
+                echo "FAILED: the preempted run did not finish the workload, or was not preempted"
+                failed=1
+            fi
+        fi
+    else
+        # On the host's counter two runs differ, and the database must work all the same.
+        check "with the host's counter, two runs of Redis differ" 1 \
+            "$detvm" twin $redis $tsc $clock $cpus
+    fi
+elif [ -n "$guest" ]; then
+    echo "note: $nodes or $disk is missing, so the checks of milestone M6 that need the second"
+    echo "      guest are left out. guest/redis/initramfs.sh and guest/disk/build.sh make them."
 fi
 
 exit "$failed"

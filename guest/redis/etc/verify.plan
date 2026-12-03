@@ -1,0 +1,7 @@
+# The Redis test's second half: the server starts again on the disk an earlier run left
+# (detvm boot --disk-out), and the client sends no write. It works out what the same seed
+# wrote then, and reads all of it back.
+
+node   server  10.0.0.1  /bin/redis-server /etc/redis.conf
+ready  6379
+test   client  10.0.0.2  /bin/workload --server 10.0.0.1:6379 --seed {seed} --ops {ops:400} --connections {connections:4} --verify

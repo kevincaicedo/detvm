@@ -31,7 +31,8 @@
 # and the stock kernel, come from Alpine Linux and are cached in .cache.
 #
 # The guest kernel and the rig's kernel must have been built once (guest/kernel/build.sh and
-# host/rig-kernel/build.sh, which need Docker).
+# host/rig-kernel/build.sh, which need Docker). The guest of milestone M6 goes in too when
+# guest/redis/build.sh and guest/disk/build.sh have been run.
 #
 #   RIG_KERNEL=stock       boot Alpine's kernel, whose KVM has no detvm patch
 #   RIG_KERNEL=host        boot this machine's own kernel (Ubuntu) with the patched modules
@@ -204,6 +205,17 @@ if [ "$flat_only" != 1 ]; then
     sh "$repo/guest/initramfs/build.sh" >&2
     mkdir -p "$root/rig/guest"
     cp "$repo/guest/out/vmlinux" "$repo/guest/out/initramfs.cpio" "$root/rig/guest/"
+    # The second guest, of milestone M6, when its two files made in a container are there:
+    # the Redis server, and the disk a node starts with. Without them the checks leave that
+    # part out and say so.
+    if [ -f "$repo/guest/out/redis-server" ] && [ -f "$repo/guest/out/dst.ko" ] \
+        && [ -f "$repo/guest/out/disk.img" ]; then
+        sh "$repo/guest/redis/initramfs.sh" >&2
+        cp "$repo/guest/out/redis.cpio" "$repo/guest/out/disk.img" "$root/rig/guest/"
+    else
+        echo "qemu-rig: guest/out/redis-server, dst.ko or disk.img is missing, so the checks of" >&2
+        echo "          milestone M6 that need the second guest are left out." >&2
+    fi
 fi
 if [ -n "${RIG_SCRIPT:-}" ]; then
     cp "$RIG_SCRIPT" "$root/rig/script.sh"

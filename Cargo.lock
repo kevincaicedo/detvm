@@ -63,6 +63,7 @@ dependencies = [
  "detvm-core",
  "detvm-devices",
  "detvm-kvm",
+ "detvm-net",
  "detvm-progress",
 ]
 
@@ -84,7 +85,17 @@ dependencies = [
 name = "detvm-devices"
 version = "0.0.0"
 dependencies = [
+ "blake3",
  "detvm-core",
+ "detvm-net",
+]
+
+[[package]]
+name = "detvm-guest-agent"
+version = "0.0.0"
+dependencies = [
+ "detvm-guest-dst",
+ "libc",
 ]
 
 [[package]]
@@ -95,8 +106,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "detvm-guest-dst"
+version = "0.0.0"
+
+[[package]]
 name = "detvm-guest-race"
 version = "0.0.0"
+
+[[package]]
+name = "detvm-guest-uring"
+version = "0.0.0"
+dependencies = [
+ "libc",
+]
+
+[[package]]
+name = "detvm-guest-workload"
+version = "0.0.0"
+dependencies = [
+ "detvm-guest-dst",
+]
 
 [[package]]
 name = "detvm-kvm"
@@ -107,6 +136,14 @@ dependencies = [
  "detvm-devices",
  "detvm-progress",
  "libc",
+]
+
+[[package]]
+name = "detvm-net"
+version = "0.0.0"
+dependencies = [
+ "blake3",
+ "detvm-core",
 ]
 
 [[package]]

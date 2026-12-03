@@ -1,6 +1,6 @@
 [package]
 name = "detvm-devices"
-description = "Device models for detvm: serial port, interrupt controller, timer, clock"
+description = "Device models for detvm: serial port, interrupt controller, timer, clock, virtio disk, network card and entropy, the DST port"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -9,6 +9,8 @@ publish.workspace = true
 
 [dependencies]
 detvm-core.workspace = true
+detvm-net.workspace = true
+blake3.workspace = true
 
 [lints]
 workspace = true

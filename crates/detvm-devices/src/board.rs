@@ -1,13 +1,23 @@
 //! The board: the devices of a small PC, wired together.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
 
-use detvm_core::{Board, EventId, EventQueue, PortIo, StateBytes, StatePart, msr};
+use detvm_core::{
+    Board, EventId, EventQueue, Journal, Memory, PortIo, Seed, StateBytes, StatePart, msr,
+};
+use detvm_net::Switch;
 
+use crate::disk::Disk;
+use crate::dst::{self, Dst};
 use crate::pic::Pic;
 use crate::pit::Pit;
 use crate::rtc::Rtc;
 use crate::serial::Serial;
+use crate::virtio::block::Block;
+use crate::virtio::entropy::Entropy;
+use crate::virtio::net::Card;
+use crate::virtio::{self, Transport, Wrote};
 
 /// The first serial port's eight registers.
 const SERIAL_PORTS: std::ops::RangeInclusive<u16> = 0x3f8..=0x3ff;
@@ -32,9 +42,122 @@ const IO_APIC: std::ops::RangeInclusive<u64> = 0xfec0_0000..=0xfec0_0fff;
 /// number of them, and the list is for a person to read.
 const UNANSWERED_ADDRESSES_KEPT: usize = 64;
 
-/// A PC with a serial console, an interrupt controller, a timer and a clock, and nothing
-/// else: no screen, no keyboard, no disk, no bus to find more devices on.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// How far ahead a board with a planted packet relay looks for the frames it gave away,
+/// in nanoseconds of the guest's time. See [`PcBoard::plant_packet_relay`].
+const RELAY_POLL_NS: u64 = 10_000;
+
+/// The names of the pieces of state the disks, the cards and the entropy device give, by
+/// their number. A piece's name is fixed text, so there is one for each device a board can
+/// have.
+const DISK_NAMES: [&str; virtio::MAX_DEVICES] =
+    ["disk 0", "disk 1", "disk 2", "disk 3", "disk 4", "disk 5", "disk 6", "disk 7"];
+const CARD_NAMES: [&str; virtio::MAX_DEVICES] = [
+    "network card 0",
+    "network card 1",
+    "network card 2",
+    "network card 3",
+    "network card 4",
+    "network card 5",
+    "network card 6",
+    "network card 7",
+];
+
+/// The devices a board gets beyond the ones every PC has: disks, network cards plugged
+/// into one switch, a source of entropy.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Devices {
+    /// The seed of everything the guest takes for random: the entropy device's bytes, and
+    /// the numbers its programs ask the monitor for.
+    pub seed: Seed,
+    /// The seed of everything that takes time: how long each disk request takes, how long
+    /// each frame is on its way.
+    pub timing: Seed,
+    /// The disks, in the order the guest finds them (`vda`, `vdb`, ...).
+    pub disks: Vec<Disk>,
+    /// How many network cards (`eth0`, `eth1`, ...). All are on one switch.
+    pub cards: usize,
+    /// Whether there is an entropy device.
+    pub entropy: bool,
+}
+
+impl Devices {
+    /// No device at all, and `seed` for what the guest asks the monitor for.
+    #[must_use]
+    pub fn none(seed: Seed) -> Self {
+        Self { seed, timing: seed, disks: Vec::new(), cards: 0, entropy: false }
+    }
+
+    /// How many virtio devices that makes.
+    #[must_use]
+    pub fn count(&self) -> usize {
+        self.disks.len() + self.cards + usize::from(self.entropy)
+    }
+
+    /// The words for the kernel's command line that say where the devices are: see
+    /// [`virtio::kernel_words`]. Empty when there are none.
+    #[must_use]
+    pub fn kernel_words(&self) -> String {
+        virtio::kernel_words(self.count())
+    }
+}
+
+/// One virtio device of a board.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Device {
+    Disk(Block),
+    /// A card, and the port of the switch it is plugged into.
+    Card(Card, usize),
+    Entropy(Entropy),
+}
+
+impl Device {
+    fn transport(&self) -> &Transport {
+        match self {
+            Self::Disk(block) => &block.transport,
+            Self::Card(card, _) => &card.transport,
+            Self::Entropy(entropy) => &entropy.transport,
+        }
+    }
+
+    fn transport_mut(&mut self) -> &mut Transport {
+        match self {
+            Self::Disk(block) => &mut block.transport,
+            Self::Card(card, _) => &mut card.transport,
+            Self::Entropy(entropy) => &mut entropy.transport,
+        }
+    }
+
+    /// The device's own configuration, from `offset` on.
+    fn config(&self, offset: u64, data: &mut [u8]) {
+        match self {
+            Self::Disk(block) => block.config(offset, data),
+            Self::Card(card, _) => card.config(offset, data),
+            Self::Entropy(_) => data.fill(0),
+        }
+    }
+
+    fn reset(&mut self) {
+        match self {
+            Self::Disk(block) => block.reset(),
+            Self::Card(card, _) => card.reset(),
+            Self::Entropy(entropy) => entropy.reset(),
+        }
+    }
+}
+
+/// A way for frames to leave the board and come back that is not the board's own event
+/// queue: the hook of a planted leak. See [`PcBoard::plant_packet_relay`].
+pub trait PacketRelay {
+    /// The board gives frame `id` away.
+    fn hand_over(&mut self, id: u64);
+    /// The frames that have come back since the last call, in the order they came.
+    fn handed_back(&mut self) -> Vec<u64>;
+}
+
+/// A PC with a serial console, an interrupt controller, a timer and a clock, and since
+/// milestone M6 a channel to the monitor and whatever virtio devices it was built with:
+/// disks, network cards on a switch, a source of entropy. No screen, no keyboard, no bus to
+/// find more devices on.
 pub struct PcBoard {
     /// The interrupt controller.
     pub pic: Pic,
@@ -44,15 +167,49 @@ pub struct PcBoard {
     pub serial: Serial,
     /// The date.
     pub rtc: Rtc,
+    /// The guest's channel to the monitor: the DST port.
+    pub dst: Dst,
     now_ns: u64,
-    /// Everything the board has coming at a known time. Today that is the timer's next tick.
+    /// Everything the board has coming at a known time: the timer's next tick, the answers
+    /// of the disks, the frames on their way through the switch.
     events: EventQueue<BoardEvent>,
     /// The tick that is waiting in the queue, when the timer has one coming.
     tick: Option<EventId>,
     reset: bool,
+    /// Guest memory, which a virtio device reads its requests from and writes its answers
+    /// to. A board without devices has none.
+    memory: Option<Rc<dyn Memory>>,
+    /// The virtio devices, in the order of their pages of registers.
+    devices: Vec<Device>,
+    /// The switch every card is plugged into.
+    switch: Switch,
+    /// The device each port of the switch leads to.
+    card_devices: Vec<usize>,
+    /// A planted leak: nanoseconds to add to each disk request, from outside the run.
+    disk_delay: Option<Box<dyn FnMut() -> u64>>,
+    /// A planted leak: frames travel through this and not through the event queue.
+    relay: Option<Box<dyn PacketRelay>>,
+    /// How many frames the relay holds.
+    relayed: usize,
     unanswered: BTreeSet<u16>,
     unanswered_addresses: BTreeSet<u64>,
     msr_accesses: BTreeMap<MsrAccess, u64>,
+}
+
+impl Default for PcBoard {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl std::fmt::Debug for PcBoard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PcBoard")
+            .field("now_ns", &self.now_ns)
+            .field("events", &self.events)
+            .field("devices", &self.devices.len())
+            .finish_non_exhaustive()
+    }
 }
 
 /// One kind of access to a model-specific register that reached the monitor.
@@ -72,13 +229,222 @@ pub struct MsrAccess {
 enum BoardEvent {
     /// Counter 0 of the timer chip expires and asks for interrupt line 0.
     TimerTick,
+    /// A disk's answer to one request reaches the guest.
+    DiskAnswer {
+        /// The device.
+        device: usize,
+        /// The request's number among that disk's.
+        serial: u64,
+    },
+    /// A frame comes out of the switch.
+    FrameArrives {
+        /// The frame's number in the switch.
+        id: u64,
+    },
+}
+
+impl BoardEvent {
+    /// The event for the state hash: its kind, and the number that tells it from others
+    /// of its kind.
+    fn describe(&self) -> (&'static str, u64) {
+        match *self {
+            Self::TimerTick => ("timer tick", 0),
+            Self::DiskAnswer { device, serial } => {
+                ("disk answer", ((device as u64) << 48) | serial)
+            }
+            Self::FrameArrives { id } => ("frame arrives", id),
+        }
+    }
 }
 
 impl PcBoard {
-    /// A board in its power-on state.
+    /// A board in its power-on state, with no virtio device. Its channel to the monitor
+    /// gives the random numbers of seed 0.
     #[must_use]
     pub fn new() -> Self {
-        Self::default()
+        Self::build(None, Devices::none(Seed(0)))
+    }
+
+    /// A board in its power-on state with `devices`, which find their requests in
+    /// `memory`: the guest's.
+    ///
+    /// The devices come in a fixed order, which is the order of their pages of registers
+    /// and of their interrupt lines: the disks, then the cards, then the entropy device.
+    /// A board holds at most [`virtio::MAX_DEVICES`]. What is asked for beyond that is left
+    /// out: check [`Devices::count`] first.
+    #[must_use]
+    pub fn with_devices(memory: Rc<dyn Memory>, devices: Devices) -> Self {
+        Self::build(Some(memory), devices)
+    }
+
+    fn build(memory: Option<Rc<dyn Memory>>, wanted: Devices) -> Self {
+        let mut devices = Vec::new();
+        let mut card_devices = Vec::new();
+        for (index, disk) in wanted.disks.into_iter().enumerate() {
+            devices.push(Device::Disk(Block::new(index, disk, wanted.timing)));
+        }
+        for port in 0..wanted.cards {
+            card_devices.push(devices.len());
+            devices.push(Device::Card(Card::new(port), port));
+        }
+        if wanted.entropy {
+            devices.push(Device::Entropy(Entropy::new(wanted.seed)));
+        }
+        devices.truncate(virtio::MAX_DEVICES);
+        card_devices.retain(|device| *device < virtio::MAX_DEVICES);
+        Self {
+            pic: Pic::default(),
+            pit: Pit::default(),
+            serial: Serial::default(),
+            rtc: Rtc::default(),
+            dst: Dst::new(wanted.seed),
+            now_ns: 0,
+            events: EventQueue::new(),
+            tick: None,
+            reset: false,
+            memory,
+            devices,
+            switch: Switch::new(card_devices.len(), wanted.timing),
+            card_devices,
+            disk_delay: None,
+            relay: None,
+            relayed: 0,
+            unanswered: BTreeSet::new(),
+            unanswered_addresses: BTreeSet::new(),
+            msr_accesses: BTreeMap::new(),
+        }
+    }
+
+    /// Plants a leak: every disk request takes as many nanoseconds longer as `delay`
+    /// answers when asked. A `delay` that reads the host's clock makes the guest's disk as
+    /// slow as the host happens to be, which no two runs repeat. Only a test of the twin
+    /// check should call this.
+    pub fn plant_disk_delay(&mut self, delay: Box<dyn FnMut() -> u64>) {
+        self.disk_delay = Some(delay);
+    }
+
+    /// Plants a leak: frames no longer arrive at the times the switch gave them. Each is
+    /// handed to `relay`, and arrives whenever the board finds that `relay` has handed it
+    /// back. A relay that passes the frames through a second thread makes their arrival
+    /// depend on how the host schedules that thread, which is how an ordinary monitor's
+    /// network works and why its runs cannot be repeated. Only a test of the twin check
+    /// should call this.
+    pub fn plant_packet_relay(&mut self, relay: Box<dyn PacketRelay>) {
+        self.relay = Some(relay);
+    }
+
+    /// The disks, in order, as they are now.
+    pub fn disks(&self) -> impl Iterator<Item = &Block> {
+        self.devices.iter().filter_map(|device| match device {
+            Device::Disk(block) => Some(block),
+            _ => None,
+        })
+    }
+
+    /// The network cards, in order.
+    pub fn cards(&self) -> impl Iterator<Item = &Card> {
+        self.devices.iter().filter_map(|device| match device {
+            Device::Card(card, _) => Some(card),
+            _ => None,
+        })
+    }
+
+    /// The entropy device, when the board has one.
+    #[must_use]
+    pub fn entropy(&self) -> Option<&Entropy> {
+        self.devices.iter().find_map(|device| match device {
+            Device::Entropy(entropy) => Some(entropy),
+            _ => None,
+        })
+    }
+
+    /// The switch the cards are plugged into.
+    #[must_use]
+    pub fn switch(&self) -> &Switch {
+        &self.switch
+    }
+
+    /// The virtual time as of the board's last look at the clock.
+    #[must_use]
+    pub fn now_ns(&self) -> u64 {
+        self.now_ns
+    }
+
+    /// How many virtio devices have given up on their driver: the guest handed them
+    /// tables that make no sense. Zero in a run that went well.
+    #[must_use]
+    pub fn failed_devices(&self) -> usize {
+        self.devices.iter().filter(|device| device.transport().failed()).count()
+    }
+
+    /// The device whose page of registers holds `addr`, and the offset inside the page.
+    fn device_at(&self, addr: u64) -> Option<(usize, u64)> {
+        let offset = addr.checked_sub(virtio::BASE)?;
+        let device = usize::try_from(offset / virtio::SPAN).ok()?;
+        (device < self.devices.len()).then_some((device, offset % virtio::SPAN))
+    }
+
+    /// Makes a device's interrupt line follow its registers.
+    fn follow_line(&mut self, device: usize) {
+        if let Some(found) = self.devices.get(device) {
+            self.pic.set_irq(virtio::IRQS[device], found.transport().interrupting());
+        }
+    }
+
+    /// The guest wrote a register of `device`, and the write asks the device for
+    /// something.
+    fn device_wrote(&mut self, device: usize, wrote: Wrote) {
+        let queue = match wrote {
+            Wrote::Nothing => return,
+            Wrote::Reset => {
+                self.devices[device].reset();
+                return;
+            }
+            Wrote::Notify(queue) => queue,
+        };
+        let Some(memory) = self.memory.clone() else { return };
+        match &mut self.devices[device] {
+            Device::Entropy(entropy) => entropy.notify(&*memory),
+            Device::Disk(block) => {
+                let mut none = || 0;
+                let delay: &mut dyn FnMut() -> u64 = match &mut self.disk_delay {
+                    Some(delay) => delay.as_mut(),
+                    None => &mut none,
+                };
+                for due in block.notify(&*memory, self.now_ns, delay) {
+                    let event = BoardEvent::DiskAnswer { device, serial: due.serial };
+                    self.events.schedule(due.at_ns, event);
+                }
+            }
+            Device::Card(card, port) => {
+                for frame in card.notify(queue, &*memory) {
+                    for delivery in self.switch.send(*port, frame, self.now_ns) {
+                        match &mut self.relay {
+                            Some(relay) => {
+                                relay.hand_over(delivery.id);
+                                self.relayed += 1;
+                            }
+                            None => {
+                                let event = BoardEvent::FrameArrives { id: delivery.id };
+                                self.events.schedule(delivery.at_ns, event);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Frame `id` comes out of the switch: it goes to the card on its port.
+    fn frame_arrives(&mut self, id: u64) {
+        let Some((port, frame)) = self.switch.arrive(id, self.now_ns) else { return };
+        let Some(&device) = self.card_devices.get(port) else { return };
+        if let (Some(memory), Some(Device::Card(card, _))) =
+            (self.memory.as_ref(), self.devices.get_mut(device))
+        {
+            card.receive(frame, &**memory);
+        }
+        self.follow_line(device);
     }
 
     /// Makes the queue agree with the timer chip: one tick waiting, at the moment counter 0
@@ -151,6 +517,7 @@ impl PcBoard {
             0x70 => self.rtc.selected(),
             0x71 => self.rtc.read(),
             DELAY_PORT => 0,
+            dst::BASE..=dst::LAST => self.dst.read(port),
             port if SERIAL_PORTS.contains(&port) => {
                 let value = self.serial.read(port - SERIAL_PORTS.start());
                 self.pic.set_irq(SERIAL_IRQ, self.serial.interrupt());
@@ -177,6 +544,7 @@ impl PcBoard {
             0x70 => self.rtc.select(value),
             // The date cannot be set.
             0x71 => {}
+            dst::BASE..=dst::LAST => self.dst.write(port, value, self.now_ns),
             port if SERIAL_PORTS.contains(&port) => {
                 self.serial.write(port - SERIAL_PORTS.start(), value);
                 self.pic.set_irq(SERIAL_IRQ, self.serial.interrupt());
@@ -218,6 +586,22 @@ impl Board for PcBoard {
                     }
                     self.schedule_tick();
                 }
+                BoardEvent::DiskAnswer { device, serial } => {
+                    if let (Some(memory), Some(Device::Disk(block))) =
+                        (self.memory.as_ref(), self.devices.get_mut(device))
+                    {
+                        block.complete(serial, &**memory);
+                    }
+                    self.follow_line(device);
+                }
+                BoardEvent::FrameArrives { id } => self.frame_arrives(id),
+            }
+        }
+        // The planted leak: whatever the relay has handed back by now arrives now.
+        if let Some(relay) = &mut self.relay {
+            for id in relay.handed_back() {
+                self.relayed = self.relayed.saturating_sub(1);
+                self.frame_arrives(id);
             }
         }
     }
@@ -229,9 +613,20 @@ impl Board for PcBoard {
         // halted guest runs no code. Without this rule such a guest would be waited on for
         // ever, in silence. With it the run ends, and says how.
         //
-        // The queue holds nothing but that tick today. When it holds more, each kind of
-        // event will have to say whether it can wake the guest.
-        if self.pic.can_deliver(TIMER_IRQ) { self.events.next_ns() } else { None }
+        // A device's event is always a deadline. It happens once, at its time, whether or
+        // not its interrupt can get through: the answer has to be in the guest's memory
+        // then. After it nothing of it is left to wait for.
+        let tick_counts = self.pic.can_deliver(TIMER_IRQ);
+        let next = self
+            .events
+            .next_ns_where(|event| tick_counts || !matches!(event, BoardEvent::TimerTick));
+        // The planted leak: frames are somewhere the board cannot see, so it keeps
+        // looking.
+        if self.relayed > 0 {
+            let poll = self.now_ns + RELAY_POLL_NS;
+            return Some(next.map_or(poll, |next| next.min(poll)));
+        }
+        next
     }
 
     fn interrupt_pending(&self) -> bool {
@@ -247,13 +642,40 @@ impl Board for PcBoard {
     }
 
     fn memory_read(&mut self, addr: u64, data: &mut [u8]) -> bool {
+        if let Some((device, offset)) = self.device_at(addr) {
+            let found = &self.devices[device];
+            if offset >= virtio::CONFIG {
+                found.config(offset - virtio::CONFIG, data);
+            } else {
+                // A register is 32 bits wide. A narrower read gets the bytes it covers.
+                let value = found.transport().read(offset & !3).to_le_bytes();
+                for (at, byte) in ((offset & 3) as usize..).zip(data.iter_mut()) {
+                    *byte = value.get(at).copied().unwrap_or(0);
+                }
+            }
+            return true;
+        }
         // Nothing drives the bus, so every line reads as one, as with a port. A kernel that
         // probes for hardware takes all ones to mean "not there".
         data.fill(0xff);
         self.touch_empty_address(addr)
     }
 
-    fn memory_write(&mut self, addr: u64, _data: &[u8]) -> bool {
+    fn memory_write(&mut self, addr: u64, data: &[u8]) -> bool {
+        if let Some((device, offset)) = self.device_at(addr) {
+            // A register takes a whole 32-bit write. Anything else is dropped, and so is
+            // a write to a device's configuration: none of these devices has a setting.
+            if offset < virtio::CONFIG
+                && offset.is_multiple_of(4)
+                && let Ok(bytes) = <[u8; 4]>::try_from(data)
+            {
+                let wrote =
+                    self.devices[device].transport_mut().write(offset, u32::from_le_bytes(bytes));
+                self.device_wrote(device, wrote);
+            }
+            self.follow_line(device);
+            return true;
+        }
         // A write to an address nothing listens on is dropped, as on a real PC.
         self.touch_empty_address(addr)
     }
@@ -273,20 +695,60 @@ impl Board for PcBoard {
         ok
     }
 
+    fn exit_code(&self) -> Option<u8> {
+        self.dst.exit_code()
+    }
+
     fn console(&self) -> &[u8] {
         self.serial.output()
     }
 
+    fn journals(&self) -> Vec<Journal> {
+        let mut journals = Vec::new();
+        if !self.dst.journal().is_empty() {
+            journals.push(Journal {
+                name: "what the guest told the monitor",
+                lines: self.dst.journal().to_vec(),
+            });
+        }
+        if self.switch.ports() > 0 {
+            journals.push(Journal {
+                name: "packets through the switch",
+                lines: self.switch.journal().to_vec(),
+            });
+        }
+        journals
+    }
+
     fn state(&self) -> Vec<StatePart> {
-        vec![
+        let mut parts = vec![
             // What time the board thinks it is: the virtual clock, as of the last exit.
             StateBytes::new().name("the time in nanoseconds").u64(self.now_ns).part("board clock"),
-            self.events.state(|BoardEvent::TimerTick| ("timer tick", 0)).part("event queue"),
+            self.events.state(BoardEvent::describe).part("event queue"),
             self.pit.state().part("timer chip"),
             self.pic.state().part("interrupt controller"),
             self.serial.state().part("serial port"),
             self.rtc.state().part("date clock"),
-        ]
+            self.dst.state().part("channel to the monitor"),
+        ];
+        let (mut disks, mut cards) = (0, 0);
+        for device in &self.devices {
+            parts.push(match device {
+                Device::Disk(block) => {
+                    disks += 1;
+                    block.state().part(DISK_NAMES[disks - 1])
+                }
+                Device::Card(card, _) => {
+                    cards += 1;
+                    card.state().part(CARD_NAMES[cards - 1])
+                }
+                Device::Entropy(entropy) => entropy.state().part("entropy device"),
+            });
+        }
+        if self.switch.ports() > 0 {
+            parts.push(self.switch.state().part("switch"));
+        }
+        parts
     }
 }
 
@@ -514,7 +976,8 @@ mod tests {
                 "timer chip",
                 "interrupt controller",
                 "serial port",
-                "date clock"
+                "date clock",
+                "channel to the monitor"
             ]
         );
 
@@ -628,5 +1091,370 @@ mod tests {
         let next = board.next_deadline_ns().expect("periodic");
         assert!(next > 10 * period + 5 && next <= 11 * period + 5);
         assert_eq!(board.events.len(), 1);
+    }
+
+    // ---- The devices of milestone M6, reached the way a guest reaches them -----------------
+
+    use std::cell::RefCell;
+
+    use detvm_core::VecMemory;
+
+    use crate::virtio::queue::driver::Driver;
+    use crate::virtio::{INTERRUPT_ACK, NOTIFY, bring_up_through};
+
+    /// How much memory the test guests have: room for four queues and their buffers.
+    const MEMORY_LEN: usize = 0x80000;
+    const DISK_LEN: u64 = 64 * 1024;
+
+    /// A board with these devices, its interrupt controller set up the way Linux does it
+    /// and every line open, and no timer running: what it waits for is its devices.
+    fn machine(disks: usize, cards: usize, entropy: bool, timing: u64) -> (PcBoard, Rc<VecMemory>) {
+        let memory = Rc::new(VecMemory::new(MEMORY_LEN));
+        let disks = (0..disks).map(|_| Disk::blank(DISK_LEN).expect("whole sectors")).collect();
+        let devices = Devices { seed: Seed(3), timing: Seed(timing), disks, cards, entropy };
+        let mut board = PcBoard::with_devices(memory.clone(), devices);
+        for (port, value) in [
+            (0x21, 0xff),
+            (0x20, 0x11),
+            (0x21, 0x30),
+            (0x21, 0x04),
+            (0x21, 0x01),
+            (0xa0, 0x11),
+            (0xa1, 0x38),
+            (0xa1, 0x02),
+            (0xa1, 0x01),
+            (0x21, 0x00),
+            (0xa1, 0x00),
+        ] {
+            out(&mut board, port, value);
+        }
+        (board, memory)
+    }
+
+    /// Reads register `offset` of device `device`, at the address a guest would use.
+    fn register(board: &mut PcBoard, device: usize, offset: u64) -> u32 {
+        let mut data = [0; 4];
+        assert!(board.memory_read(virtio::BASE + device as u64 * virtio::SPAN + offset, &mut data));
+        u32::from_le_bytes(data)
+    }
+
+    /// Writes register `offset` of device `device`.
+    fn set_register(board: &mut PcBoard, device: usize, offset: u64, value: u32) {
+        let addr = virtio::BASE + device as u64 * virtio::SPAN + offset;
+        assert!(board.memory_write(addr, &value.to_le_bytes()));
+    }
+
+    /// Brings device `device` up with one queue per driver, each with its tables at the
+    /// next free stretch of memory. Returns the drivers.
+    fn bring_up(board: &mut PcBoard, device: usize, queues: usize) -> Vec<Driver> {
+        let drivers: Vec<Driver> = (0..queues)
+            .map(|queue| Driver::new(0x10000 * (1 + 2 * device as u64 + queue as u64), 16))
+            .collect();
+        bring_up_through(
+            &mut |offset, value| match value {
+                Some(value) => {
+                    set_register(board, device, offset, value);
+                    0
+                }
+                None => register(board, device, offset),
+            },
+            &drivers,
+        );
+        drivers
+    }
+
+    /// The header of a request to a disk: what to do, and at which sector.
+    fn disk_request(kind: u32, sector: u64) -> Vec<u8> {
+        let mut header = vec![0; 16];
+        header[..4].copy_from_slice(&kind.to_le_bytes());
+        header[8..].copy_from_slice(&sector.to_le_bytes());
+        header
+    }
+
+    /// An Ethernet frame from card `from` to everybody, behind the header a virtio card's
+    /// driver puts in front.
+    fn broadcast(from: usize, payload: &[u8]) -> Vec<u8> {
+        let mut bytes = vec![0; 12];
+        bytes.extend_from_slice(&[0xff; 6]);
+        bytes.extend_from_slice(&crate::virtio::net::address(from));
+        bytes.extend_from_slice(&[0x08, 0x06]);
+        bytes.extend_from_slice(payload);
+        bytes
+    }
+
+    /// Asks disk 0 of a new board with timing seed `timing` to read its first sector at
+    /// `now_ns`, and returns the board, the driver, the memory and when the answer is due.
+    fn one_read(timing: u64, now_ns: u64) -> (PcBoard, Driver, Rc<VecMemory>, u64) {
+        let (mut board, memory) = machine(1, 0, false, timing);
+        let mut driver = bring_up(&mut board, 0, 1)[0];
+        board.advance(now_ns);
+        driver.offer(&*memory, &[&disk_request(0, 0)], &[512, 1]);
+        set_register(&mut board, 0, NOTIFY, 0);
+        let due = board.next_deadline_ns().expect("the answer is on its way");
+        (board, driver, memory, due)
+    }
+
+    #[test]
+    fn a_disk_answers_at_the_time_the_seed_draws_and_then_raises_its_line() {
+        use crate::virtio::block::TRANSFER_NS;
+        let (mut board, mut driver, memory, due) = one_read(7, 1_000);
+        let took = due - 1_000;
+        assert!((TRANSFER_NS.0..TRANSFER_NS.0 + TRANSFER_NS.1).contains(&took), "{took}");
+
+        // Until that moment the guest has no answer and no interrupt.
+        board.advance(due - 1);
+        assert!(driver.handed_back(&*memory).is_empty());
+        assert!(!board.interrupt_pending());
+
+        // At that moment it has both: 512 bytes and the verdict, on line 5.
+        board.advance(due);
+        assert_eq!(driver.handed_back(&*memory), [(0, 513)]);
+        assert_eq!(board.acknowledge_interrupt(), Some(0x35));
+        assert_eq!(board.next_deadline_ns(), None, "nothing else is coming");
+
+        // The driver says it has seen the interrupt, and the line drops.
+        assert_eq!(register(&mut board, 0, 0x060), 1);
+        set_register(&mut board, 0, INTERRUPT_ACK, 1);
+        out(&mut board, 0x20, 0x65);
+        assert!(!board.interrupt_pending());
+        assert_eq!(board.failed_devices(), 0);
+    }
+
+    #[test]
+    fn how_long_a_disk_takes_follows_the_timing_seed_and_nothing_else() {
+        let (.., first) = one_read(1, 5_000);
+        let (.., again) = one_read(1, 5_000);
+        let (.., other) = one_read(2, 5_000);
+        assert_eq!(first, again);
+        assert_ne!(first, other);
+        // The same request later takes as long: the duration is drawn, not the moment.
+        let (.., later) = one_read(1, 9_000);
+        assert_eq!(later - 9_000, first - 5_000);
+    }
+
+    #[test]
+    fn a_planted_disk_delay_moves_the_answer() {
+        let (.., honest) = one_read(1, 5_000);
+
+        let (mut board, memory) = machine(1, 0, false, 1);
+        board.plant_disk_delay(Box::new(|| 1_000_000));
+        let mut driver = bring_up(&mut board, 0, 1)[0];
+        board.advance(5_000);
+        driver.offer(&*memory, &[&disk_request(0, 0)], &[512, 1]);
+        set_register(&mut board, 0, NOTIFY, 0);
+        assert_eq!(board.next_deadline_ns(), Some(honest + 1_000_000));
+    }
+
+    /// Two cards, both up, and card 1 with one buffer to receive into. Returns the board,
+    /// the memory, card 0's transmit driver, card 1's receive driver and the address of
+    /// its buffer.
+    fn two_cards(timing: u64) -> (PcBoard, Rc<VecMemory>, Driver, Driver, u64) {
+        use crate::virtio::net::{RECEIVE, TRANSMIT};
+        let (mut board, memory) = machine(0, 2, false, timing);
+        let sender = bring_up(&mut board, 0, 2)[TRANSMIT];
+        let mut receiver = bring_up(&mut board, 1, 2)[RECEIVE];
+        // The sender polls for its sent frames, so the only interrupt is the receiver's.
+        sender.want_interrupts(&*memory, false);
+        let (_, buffers) = receiver.offer(&*memory, &[], &[1526]);
+        set_register(&mut board, 1, NOTIFY, RECEIVE as u32);
+        (board, memory, sender, receiver, buffers[0])
+    }
+
+    #[test]
+    fn a_frame_goes_from_one_card_through_the_switch_to_the_other() {
+        use crate::virtio::net::TRANSMIT;
+        let (mut board, memory, mut sender, mut receiver, buffer) = two_cards(4);
+        let sent = broadcast(0, b"who has 10.0.0.2? tell 10.0.0.1 ....");
+
+        board.advance(5_000);
+        sender.offer(&*memory, &[&sent], &[]);
+        set_register(&mut board, 0, NOTIFY, TRANSMIT as u32);
+        // The card has taken the frame: its driver gets the buffer back at once.
+        assert_eq!(sender.handed_back(&*memory), [(0, 0)]);
+
+        let due = board.next_deadline_ns().expect("the frame is on its way");
+        let took = due - 5_000;
+        assert!(
+            (detvm_net::DELAY_NS.0..detvm_net::DELAY_NS.0 + detvm_net::DELAY_NS.1).contains(&took)
+        );
+        board.advance(due - 1);
+        assert!(receiver.handed_back(&*memory).is_empty());
+        assert!(!board.interrupt_pending());
+
+        // It arrives whole, behind an empty header, with an interrupt on card 1's line.
+        board.advance(due);
+        assert_eq!(receiver.handed_back(&*memory), [(0, sent.len() as u32)]);
+        let mut arrived = vec![0; sent.len()];
+        assert!(memory.read(buffer, &mut arrived));
+        assert_eq!(arrived[12..], sent[12..]);
+        assert_eq!(board.acknowledge_interrupt(), Some(0x3a));
+        assert_eq!(board.next_deadline_ns(), None);
+
+        // The switch wrote both moments down.
+        let journals = board.journals();
+        let packets =
+            journals.iter().find(|j| j.name == "packets through the switch").expect("kept");
+        assert_eq!(packets.lines.len(), 2);
+        assert!(
+            packets.lines[0].starts_with("t=5000 port 0 sends 50 bytes"),
+            "{}",
+            packets.lines[0]
+        );
+        assert_eq!(packets.lines[1], format!("t={due} packet 0 arrives at port 1"));
+        assert_eq!(board.switch().traffic().arrived, 1);
+        assert_eq!(board.cards().map(|card| card.traffic().received).collect::<Vec<_>>(), [0, 1]);
+    }
+
+    #[test]
+    fn how_long_a_frame_takes_follows_the_timing_seed() {
+        use crate::virtio::net::TRANSMIT;
+        let due = |timing: u64| {
+            let (mut board, memory, mut sender, ..) = two_cards(timing);
+            board.advance(5_000);
+            sender.offer(&*memory, &[&broadcast(0, &[0; 30])], &[]);
+            set_register(&mut board, 0, NOTIFY, TRANSMIT as u32);
+            board.next_deadline_ns().expect("on its way")
+        };
+        assert_eq!(due(1), due(1));
+        assert_ne!(due(1), due(2));
+    }
+
+    /// A relay that keeps what it is given until a test lets it go.
+    #[derive(Default)]
+    struct HeldRelay {
+        held: Rc<RefCell<Vec<u64>>>,
+        let_go: Rc<RefCell<bool>>,
+    }
+
+    impl PacketRelay for HeldRelay {
+        fn hand_over(&mut self, id: u64) {
+            self.held.borrow_mut().push(id);
+        }
+
+        fn handed_back(&mut self) -> Vec<u64> {
+            if *self.let_go.borrow() {
+                std::mem::take(&mut *self.held.borrow_mut())
+            } else {
+                Vec::new()
+            }
+        }
+    }
+
+    #[test]
+    fn a_planted_packet_relay_decides_when_a_frame_arrives() {
+        use crate::virtio::net::TRANSMIT;
+        let (mut board, memory, mut sender, mut receiver, _) = two_cards(4);
+        let relay = HeldRelay::default();
+        let let_go = Rc::clone(&relay.let_go);
+        board.plant_packet_relay(Box::new(relay));
+
+        board.advance(5_000);
+        sender.offer(&*memory, &[&broadcast(0, &[0; 30])], &[]);
+        set_register(&mut board, 0, NOTIFY, TRANSMIT as u32);
+
+        // The board does not know when the frame comes back, so it keeps looking.
+        assert_eq!(board.next_deadline_ns(), Some(5_000 + RELAY_POLL_NS));
+        // Long after the switch's own time for it, the frame is still not there.
+        board.advance(10_000_000);
+        assert!(receiver.handed_back(&*memory).is_empty());
+        assert_eq!(board.next_deadline_ns(), Some(10_000_000 + RELAY_POLL_NS));
+
+        // It arrives when the relay says so, which is whenever the host got to it.
+        *let_go.borrow_mut() = true;
+        board.advance(10_000_001);
+        assert_eq!(receiver.handed_back(&*memory).len(), 1);
+        assert_eq!(board.next_deadline_ns(), None);
+    }
+
+    #[test]
+    fn the_entropy_device_fills_a_buffer_at_once_on_its_own_line() {
+        // One disk, two cards, then the entropy device: the fourth page, and line 9.
+        let (mut board, memory) = machine(1, 2, true, 1);
+        let mut driver = bring_up(&mut board, 3, 1)[0];
+        let (_, buffers) = driver.offer(&*memory, &[], &[32]);
+        set_register(&mut board, 3, NOTIFY, 0);
+        assert_eq!(driver.handed_back(&*memory), [(0, 32)]);
+        let mut bytes = [0; 32];
+        assert!(memory.read(buffers[0], &mut bytes));
+        assert_ne!(bytes, [0; 32]);
+        assert_eq!(board.entropy().map(Entropy::given), Some(32));
+        assert_eq!(board.acknowledge_interrupt(), Some(0x39));
+        // Nothing was scheduled for it: the answer took no time.
+        assert_eq!(board.next_deadline_ns(), None);
+    }
+
+    #[test]
+    fn a_board_reads_as_empty_where_it_has_no_device() {
+        let (mut board, _) = machine(1, 0, false, 1);
+        // The first page is the disk: the magic number of a virtio device.
+        assert_eq!(register(&mut board, 0, 0), 0x7472_6976);
+        // The second page has nothing behind it: all ones, like any empty place on the bus,
+        // which a kernel that looks for a device takes to mean "not there".
+        let mut data = [0; 4];
+        assert!(board.memory_read(virtio::BASE + virtio::SPAN, &mut data));
+        assert_eq!(data, [0xff; 4]);
+        // And a board without devices says nothing for the kernel's command line.
+        assert_eq!(Devices::none(Seed(0)).kernel_words(), "");
+        let three = Devices { cards: 2, entropy: true, ..Devices::none(Seed(0)) };
+        assert_eq!(three.count(), 3);
+        assert_eq!(three.kernel_words().split_whitespace().count(), 3);
+    }
+
+    #[test]
+    fn the_guest_ends_the_run_through_the_channel_to_the_monitor() {
+        let mut board = PcBoard::new();
+        assert_eq!(inb(&mut board, dst::COMMAND), dst::MAGIC);
+        assert_eq!(board.exit_code(), None);
+
+        board.advance(1_000);
+        for byte in b"ready" {
+            out(&mut board, dst::DATA, *byte);
+        }
+        out(&mut board, dst::COMMAND, dst::command::LOG);
+        assert_eq!(board.exit_code(), None, "a line for the log ends nothing");
+
+        board.advance(2_000);
+        out(&mut board, dst::DATA, 3);
+        out(&mut board, dst::COMMAND, dst::command::EXIT);
+        assert_eq!(board.exit_code(), Some(3));
+
+        let journals = board.journals();
+        let said =
+            journals.iter().find(|j| j.name == "what the guest told the monitor").expect("kept");
+        assert_eq!(said.lines, ["t=1000 log ready", "t=2000 exit 3"]);
+    }
+
+    #[test]
+    fn every_device_has_its_piece_of_the_state_and_the_piece_moves_with_it() {
+        let (mut board, memory) = machine(1, 2, true, 1);
+        let names: Vec<&str> = board.state().iter().map(|part| part.name).collect();
+        for name in [
+            "channel to the monitor",
+            "disk 0",
+            "network card 0",
+            "network card 1",
+            "entropy device",
+            "switch",
+        ] {
+            assert!(names.contains(&name), "no piece called `{name}` in {names:?}");
+        }
+        let piece = |board: &PcBoard, name: &str| -> Vec<u8> {
+            let state = board.state();
+            let part = state.iter().find(|part| part.name == name).expect("named above");
+            part.bytes.clone()
+        };
+
+        // A request to the disk moves the disk's piece, and no card's.
+        let (disk, card) = (piece(&board, "disk 0"), piece(&board, "network card 0"));
+        let mut driver = bring_up(&mut board, 0, 1)[0];
+        driver.offer(&*memory, &[&disk_request(0, 0)], &[512, 1]);
+        set_register(&mut board, 0, NOTIFY, 0);
+        assert_ne!(piece(&board, "disk 0"), disk);
+        assert_eq!(piece(&board, "network card 0"), card);
+
+        // A word to the monitor moves the channel's piece.
+        let channel = piece(&board, "channel to the monitor");
+        out(&mut board, dst::COMMAND, dst::command::SETUP_COMPLETE);
+        assert_ne!(piece(&board, "channel to the monitor"), channel);
     }
 }

@@ -86,9 +86,22 @@ pub trait Board: PortIo {
         msr::write(index)
     }
 
+    /// The exit code the guest ended the run with, once it has: a guest says so through
+    /// the board's channel to the monitor (the DST port), and the run ends at that exit.
+    fn exit_code(&self) -> Option<u8> {
+        None
+    }
+
     /// What the guest has sent to the console so far.
     fn console(&self) -> &[u8] {
         &[]
+    }
+
+    /// The lists a board keeps of what went through it, each under a name: every packet
+    /// through its switch, every message the guest sent the monitor. They are part of a
+    /// run's record, and two runs of a deterministic machine give the same lists.
+    fn journals(&self) -> Vec<Journal> {
+        Vec::new()
     }
 
     /// The state of every device, in named pieces, for the state hash.
@@ -98,6 +111,15 @@ pub trait Board: PortIo {
     fn state(&self) -> Vec<StatePart> {
         Vec::new()
     }
+}
+
+/// One list a board keeps of what went through it: see [`Board::journals`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Journal {
+    /// What the list is of, in words a person can read.
+    pub name: &'static str,
+    /// Its lines, in the order things happened.
+    pub lines: Vec<String>,
 }
 
 /// The whole "computer" of milestone M0: a CPU, some memory and one output port.

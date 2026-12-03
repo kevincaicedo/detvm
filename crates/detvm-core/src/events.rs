@@ -70,6 +70,14 @@ impl<E> EventQueue<E> {
         self.events.keys().next().map(|id| id.at_ns)
     }
 
+    /// The time of the earliest event that `wanted` accepts, or `None` when there is none.
+    /// For a caller that must leave some kinds of event out of the question "what is the
+    /// next thing to wait for?".
+    #[must_use]
+    pub fn next_ns_where(&self, mut wanted: impl FnMut(&E) -> bool) -> Option<u64> {
+        self.events.iter().find(|(_, event)| wanted(event)).map(|(id, _)| id.at_ns)
+    }
+
     /// Takes out the earliest event if its time has come, with the time it was scheduled
     /// for. Call it until it returns `None` to deliver everything that is due at `now_ns`.
     pub fn pop_due(&mut self, now_ns: u64) -> Option<(u64, E)> {
@@ -149,6 +157,18 @@ mod tests {
         assert_eq!(queue.len(), 1);
         assert_eq!(queue.pop_due(100), Some((100, "tick")));
         assert_eq!(queue.pop_due(100), None);
+    }
+
+    #[test]
+    fn the_next_event_of_a_kind_skips_the_others() {
+        let mut queue = EventQueue::new();
+        queue.schedule(10, "tick");
+        queue.schedule(30, "disk");
+        queue.schedule(20, "packet");
+        assert_eq!(queue.next_ns_where(|_| true), Some(10));
+        assert_eq!(queue.next_ns_where(|name| *name != "tick"), Some(20));
+        assert_eq!(queue.next_ns_where(|name| *name == "disk"), Some(30));
+        assert_eq!(queue.next_ns_where(|name| *name == "fault"), None);
     }
 
     #[test]

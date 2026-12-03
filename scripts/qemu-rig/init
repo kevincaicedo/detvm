@@ -63,7 +63,9 @@ if [ "$failed" -eq 0 ] && [ "${only:-cli}" = cli ]; then
     # /rig/guest holds the Linux guest, when the rig was built with one.
     guest=""
     [ -d /rig/guest ] && guest=/rig/guest
-    sh /rig/cli-checks.sh /rig/detvm $guest || failed=1
+    # An emulated CPU is slow, and every exit of a guest in it costs many times what it
+    # costs on a real one: the database gets a short workload here.
+    REDIS_OPS="${REDIS_OPS:-40}" sh /rig/cli-checks.sh /rig/detvm $guest || failed=1
 fi
 if [ "$failed" -eq 0 ] && [ "$only" = script ]; then
     echo "RIG: === the given script"

@@ -1,0 +1,19 @@
+[package]
+name = "detvm-guest-uring"
+description = "Runs inside a detvm guest: writes to a disk and reads back through io_uring, several requests at once"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "uring"
+path = "src/main.rs"
+
+# io_uring is Linux's own interface, reached by system call numbers.
+[target.'cfg(target_os = "linux")'.dependencies]
+libc.workspace = true
+
+[lints]
+workspace = true

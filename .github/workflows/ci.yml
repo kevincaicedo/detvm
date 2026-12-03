@@ -40,7 +40,10 @@ jobs:
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
       # The guest kernel is built in a container. The same sources give the same bytes.
+      # So are the Redis server of milestone M6 and the disk a node starts with.
       - run: guest/kernel/build.sh
+      - run: guest/redis/build.sh
+      - run: guest/disk/build.sh
       # The runner's KVM is stock, without the detvm patch. The script finds that out, lets
       # the guests read the host's counter, and leaves out the checks of time. Those run in
       # the job below. The runner is itself a virtual machine and has no hardware counters,
@@ -64,9 +67,14 @@ jobs:
         with:
           path: |
             guest/out/vmlinux
+            guest/out/dst.ko
+            guest/out/redis-server
+            guest/out/disk.img
             host/out/rig-bzImage
-          key: kernels-${{ hashFiles('guest/kernel/**', 'host/rig-kernel/**', 'host/patches/kvm-rdtsc-exit-6.18.patch', 'host/patches/kvm-step-exit-6.18.patch') }}
-      - run: test -f guest/out/vmlinux || guest/kernel/build.sh
+          key: kernels-${{ hashFiles('guest/kernel/**', 'guest/dst-kmod/**', 'guest/redis/Dockerfile', 'guest/redis/build.sh', 'guest/disk/**', 'host/rig-kernel/**', 'host/patches/kvm-rdtsc-exit-6.18.patch', 'host/patches/kvm-step-exit-6.18.patch') }}
+      - run: test -f guest/out/vmlinux -a -f guest/out/dst.ko || guest/kernel/build.sh
+      - run: test -f guest/out/redis-server || guest/redis/build.sh
+      - run: test -f guest/out/disk.img || guest/disk/build.sh
       - run: test -f host/out/rig-bzImage || host/rig-kernel/build.sh
       # A whole PC emulated in software, with the patched kernel in it: the one place where
       # this job can check that two boots of Linux are the same. Slow, and worth it. The

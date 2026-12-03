@@ -1,0 +1,5 @@
+# Two nodes, each in its own network namespace with its own card, and one pings the other
+# through the monitor's switch.
+
+node  a  10.0.0.1  /bin/busybox sleep 1000000
+test  b  10.0.0.2  /bin/busybox ping -c {count:3} 10.0.0.1

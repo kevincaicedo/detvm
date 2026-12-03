@@ -373,6 +373,7 @@ mod tests {
             checkpoints,
             regs: Regs::default(),
             console: text.to_vec(),
+            journals: Vec::new(),
             memory: vec![0; 8192],
         }
     }

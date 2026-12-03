@@ -1,0 +1,4 @@
+# One node writes a file to its disk and makes it durable, or with detvm.file=read shows
+# what an earlier run left there.
+
+test  writer  10.0.0.1  /bin/busybox sh /etc/detvm/file.sh {file:write} {text:kept}
