@@ -6,6 +6,7 @@
 #![forbid(unsafe_code)]
 
 mod report;
+mod saved;
 
 use std::io::{self, Write};
 use std::path::Path;
@@ -13,12 +14,13 @@ use std::process::ExitCode;
 
 use detvm_boot::cpuid::{self, Leak};
 use detvm_core::clock::NS_PER_EXIT;
+use detvm_core::guest::CountWork;
 use detvm_core::guest::{self, Mode};
 use detvm_core::twin::short;
-use detvm_core::{RunRecord, Seed, Stop, first_difference, msr};
+use detvm_core::{Pace, RunRecord, Seed, Stop, WorkUnit, first_difference, msr};
 
 const USAGE: &str = "\
-detvm, a deterministic virtual machine monitor (milestone M3)
+detvm, a deterministic virtual machine monitor (milestone M4)
 
 Usage:
   detvm run <guest> [--trace] [--max-exits N] [--long]
@@ -35,6 +37,24 @@ Usage:
       state every so many exits, the registers, the serial output and all of memory.
       When two runs differ, show where.
 
+  detvm count [--rounds N] [--spins N] [--length BYTES] [--pages N] [--cpu LIST]
+              [--storm CYCLES] [--neighbour HZ] [--forget-every N] [--keep N]
+      Experiment E1: is the count of guest work exact on this CPU? Run the `count`
+      guest for N rounds (default 1000), with a counter of instructions and one of
+      conditional branches, and compare every round with the guest's listing. One
+      guest on the first core of `detvm cores`, or with --cpu one on each CPU of the
+      list, all at once. The other options make the host disturb the guest: a counter
+      interrupt on its CPU every so many cycles, a second thread on its CPU that wakes
+      so many times a second, and the guest's memory handed back to the host every so
+      many rounds. Exit status 0 when every round was exact, 1 when one was not.
+      `scripts/e1.sh` runs the whole experiment.
+
+  detvm replay <dir> [--run N] [--cpu LIST] [--out DIR]
+      Run a recorded run again and compare. <dir> is a directory that --out wrote, and
+      N the number of the run in it (default 1). The record says what was run and how,
+      and on which CPU model with which microcode. On another model, another microcode
+      or another kind of core the replay is refused.
+
   detvm cpu [--host]
       Describe the CPU every guest gets: its CPUID table and what each model-specific
       register answers. With --host, print the table KVM offers on this machine.
@@ -44,8 +64,9 @@ Usage:
 
   detvm host
       Say what this machine can do for a guest: whether its KVM has the detvm patch,
-      which lets the monitor supply the guest's time-stamp counter, and whether its
-      CPU can make RDRAND fault.
+      which lets the monitor supply the guest's time-stamp counter, whether it can
+      count a guest's work and what experiment E1 found about that count on this
+      CPU, and whether its CPU can make RDRAND fault.
 
   detvm guests
       List the built-in flat guests.
@@ -62,12 +83,24 @@ Options for run, boot and twin:
   --cpu LIST            The CPUs to run on, such as 2 or 2,6 or 0-7. Run k of a twin
                         check uses entry k of the list. Default: one CPU per core, the
                         fast cores only on a machine with two kinds.
-  --out DIR             Write each run's trace, console and state hashes to files in DIR.
+  --out DIR             Write each run's record, trace, console and state hashes to
+                        files in DIR. The record names the host's CPU and microcode.
   --trace               Print every exit and every injected interrupt to standard error.
   --checkpoint-every N  For twin: hash the machine's state every N exits (default 100).
   --context N           For twin: show N events before and after the first difference
                         (default 3).
 
+  --clock work|exits    What moves the guest's clock. `work` (the default): the work
+                        the guest has done, W, read from a hardware counter that runs
+                        in guest mode only, and each exit by a fixed step more.
+                        `exits`: the exits alone, as in milestone M3. That clock needs
+                        no counter, and stands still while the guest computes.
+  --work UNIT           What W counts: `instructions` or `branches` (conditional ones).
+                        Default with --clock work: instructions. With --clock exits
+                        nothing is counted unless this is given, and W is then in the
+                        trace without moving the clock.
+  --pace NS/UNITS       What work is worth in guest time, as a fraction (default 1/8
+                        for instructions, 1/1 for branches).
   --ns-per-exit N       How far one exit moves the guest's clock, in nanoseconds
                         (default 1000). Runs with different values are different runs.
   --stall-seconds N     Give up on a guest that executes for N seconds of real time
@@ -80,10 +113,12 @@ can be given more than once:
   --leak host-tsc       Let the guest read the host's time-stamp counter, as stock KVM
                         does. The only way to run on a host without the detvm patch.
   --leak host-time      Add the host's clock to the guest's clock.
+  --leak host-work      Let the counter of guest work run in the host too.
   --no-rng-seed         Boot the kernel without a seed for its random numbers.
 
-Exit status: 0 the guest ran and halted, 1 twin runs differ, 2 detvm could not run
-the guest or gave up on it, 3 the guest ended in another way (reset, fault, exit limit).
+Exit status: 0 the guest ran and halted, 1 twin runs differ (or a replay is not its
+record, or a round of `count` was not exact), 2 detvm could not run the guest, refused
+to, or gave up on it, 3 the guest ended in another way (reset, fault, exit limit).
 ";
 
 /// The command line a kernel gets when none is given.
@@ -146,6 +181,8 @@ fn command(args: &[String]) -> Result<ExitCode, String> {
         "run" => run(&Options::parse(rest)?),
         "boot" => boot(&Options::parse(rest)?),
         "twin" => twin(&Options::parse(rest)?),
+        "count" => count(&Options::parse(rest)?),
+        "replay" => replay(&Options::parse(rest)?),
         "image" => image(&Options::parse(rest)?),
         "cpu" => cpu(&Options::parse(rest)?),
         "cores" => {
@@ -186,16 +223,47 @@ struct Options {
     cpus: Option<Vec<usize>>,
     leaks: Leaks,
     ns_per_exit: u64,
+    /// What moves the clock.
+    clock: ClockKind,
+    /// The unit of W, when the user named one.
+    work: Option<WorkUnit>,
+    /// What a unit of work is worth, when the user said.
+    pace: Option<Pace>,
     stall_seconds: u64,
     out: Option<String>,
     checkpoint_every: u64,
     context: usize,
     host: bool,
+    /// For `count`: the experiment's own numbers.
+    count: CountOptions,
+    /// For `replay`: which run of the directory.
+    run: u64,
+}
+
+/// What moves the guest's clock.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ClockKind {
+    /// The guest's work, and its exits.
+    Work,
+    /// Its exits alone.
+    Exits,
+}
+
+/// What `detvm count` was asked for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CountOptions {
+    rounds: u64,
+    work: CountWork,
+    storm_cycles: u64,
+    neighbour_hz: u64,
+    forget_every: u64,
+    keep: usize,
 }
 
 impl Options {
-    fn parse(args: &[String]) -> Result<Self, String> {
-        let mut options = Self {
+    /// What a command gets when no option is given.
+    fn defaults() -> Self {
+        Self {
             guest: None,
             kernel: None,
             initrd: None,
@@ -210,12 +278,28 @@ impl Options {
             cpus: None,
             leaks: Leaks::default(),
             ns_per_exit: NS_PER_EXIT,
+            clock: ClockKind::Work,
+            work: None,
+            pace: None,
             stall_seconds: DEFAULT_STALL_SECONDS,
             out: None,
             checkpoint_every: DEFAULT_CHECKPOINT_EVERY,
             context: 3,
             host: false,
-        };
+            count: CountOptions {
+                rounds: 1000,
+                work: CountWork { rounds: 0, ..CountWork::DEFAULT },
+                storm_cycles: 0,
+                neighbour_hz: 0,
+                forget_every: 0,
+                keep: 10,
+            },
+            run: 1,
+        }
+    }
+
+    fn parse(args: &[String]) -> Result<Self, String> {
+        let mut options = Self::defaults();
         let mut args = args.iter();
         while let Some(arg) = args.next() {
             match arg.as_str() {
@@ -224,6 +308,7 @@ impl Options {
                 "--host" => options.host = true,
                 "--no-rng-seed" => options.rng_seed = false,
                 "--runs" => options.runs = number(arg, args.next())?,
+                "--run" => options.run = number(arg, args.next())?,
                 "--max-exits" => options.max_exits = Some(number(arg, args.next())?),
                 "--mem-mib" => options.mem_mib = number(arg, args.next())?,
                 "--seed" => options.seed = number(arg, args.next())?,
@@ -238,6 +323,33 @@ impl Options {
                 "--out" => options.out = Some(text(arg, args.next())?),
                 "--cpu" => options.cpus = Some(cpu_list(&text(arg, args.next())?)?),
                 "--ns-per-exit" => options.ns_per_exit = number(arg, args.next())?,
+                "--clock" => {
+                    options.clock = match text(arg, args.next())?.as_str() {
+                        "work" => ClockKind::Work,
+                        "exits" => ClockKind::Exits,
+                        other => {
+                            return Err(format!("--clock takes `work` or `exits`, got `{other}`"));
+                        }
+                    };
+                }
+                "--work" => {
+                    let name = text(arg, args.next())?;
+                    options.work = Some(WorkUnit::by_name(&name).ok_or_else(|| {
+                        format!("--work takes `instructions` or `branches`, got `{name}`")
+                    })?);
+                }
+                "--pace" => options.pace = Some(text(arg, args.next())?.parse()?),
+                "--rounds" => options.count.rounds = number(arg, args.next())?,
+                "--spins" => options.count.work.spins = number(arg, args.next())?,
+                "--length" => options.count.work.length = number(arg, args.next())?,
+                "--pages" => options.count.work.pages = number(arg, args.next())?,
+                "--storm" => options.count.storm_cycles = number(arg, args.next())?,
+                "--neighbour" => options.count.neighbour_hz = number(arg, args.next())?,
+                "--forget-every" => options.count.forget_every = number(arg, args.next())?,
+                "--keep" => {
+                    options.count.keep = usize::try_from(number(arg, args.next())?)
+                        .map_err(|_| "--keep is too large".to_owned())?;
+                }
                 "--stall-seconds" => options.stall_seconds = number(arg, args.next())?,
                 "--leak" => options.leaks.plant(&text(arg, args.next())?)?,
                 flag if flag.starts_with("--") => return Err(format!("unknown option `{flag}`")),
@@ -251,7 +363,81 @@ impl Options {
         if options.checkpoint_every == 0 {
             return Err("--checkpoint-every needs at least 1".to_owned());
         }
+        if options.clock == ClockKind::Exits && options.pace.is_some() {
+            return Err("--pace is what work is worth on the clock, and --clock exits does not \
+                        follow work"
+                .to_owned());
+        }
+        if options.leaks.host_work && options.unit().is_none() {
+            return Err("--leak host-work needs a count of guest work: give --work with \
+                        --clock exits"
+                .to_owned());
+        }
         Ok(options)
+    }
+
+    /// The options a recorded run was made with, and the command that made it.
+    fn from_record(record: &saved::Header) -> Result<(Self, Kind), String> {
+        let mut options = Self::defaults();
+        let command = record.need("command")?;
+        let kind = Kind::by_name(command).ok_or_else(|| {
+            format!("the record's command is `{command}`, which detvm cannot replay")
+        })?;
+
+        let unit = match record.need("work")? {
+            "none" => None,
+            name => Some(WorkUnit::by_name(name).ok_or_else(|| {
+                format!("the record counts work in `{name}`, which this detvm does not know")
+            })?),
+        };
+        options.work = unit;
+        options.clock = match record.need("clock")? {
+            "work" => ClockKind::Work,
+            "exits" => ClockKind::Exits,
+            other => return Err(format!("the record's clock is `{other}`")),
+        };
+        if options.clock == ClockKind::Work {
+            if unit.is_none() {
+                return Err("the record's clock follows work, and it counts none".to_owned());
+            }
+            options.pace = Some(record.need("pace")?.parse()?);
+        }
+        options.ns_per_exit = record.number("ns per exit")?;
+
+        if let Some(kernel) = record.get("kernel") {
+            options.kernel = Some(kernel.to_owned());
+            options.initrd =
+                record.get("initrd").filter(|path| !path.is_empty()).map(str::to_owned);
+            options.cmdline = record.need("cmdline")?.to_owned();
+            options.mem_mib = record.number("memory mib")?;
+            options.rng_seed = record.flag("rng seed")?;
+        } else {
+            options.guest = Some(record.need("guest")?.to_owned());
+            options.long = record.flag("long mode")?;
+        }
+        options.seed = record.number("seed")?;
+        for leak in record.need("leaks")?.split(' ').filter(|name| *name != "none") {
+            options.leaks.plant(leak)?;
+        }
+        options.max_exits = Some(record.number("max exits")?);
+        options.checkpoint_every = record.number("checkpoint every")?;
+        Ok((options, kind))
+    }
+
+    /// What W counts in a run with these options, or `None` when nothing is counted.
+    fn unit(&self) -> Option<WorkUnit> {
+        match self.clock {
+            ClockKind::Work => Some(self.work.unwrap_or(WorkUnit::CHOSEN)),
+            ClockKind::Exits => self.work,
+        }
+    }
+
+    /// What a unit of work is worth on the clock of a run with these options.
+    fn clock_pace(&self) -> Pace {
+        match (self.clock, self.unit()) {
+            (ClockKind::Work, Some(unit)) => self.pace.unwrap_or(unit.pace()),
+            _ => Pace::STILL,
+        }
     }
 
     /// The guest these options describe.
@@ -303,6 +489,8 @@ impl Options {
             checkpoints: kind != Kind::Boot,
             leaks: self.leaks,
             ns_per_exit: self.ns_per_exit,
+            unit: self.unit(),
+            pace: self.clock_pace(),
             stall_seconds: self.stall_seconds,
             cpu: self.cpus.as_ref().map(|cpus| cpus[index % cpus.len()]),
             index,
@@ -319,19 +507,32 @@ struct Leaks {
     host_tsc: bool,
     /// The host's clock is added to the guest's.
     host_time: bool,
+    /// The counter of guest work also runs while the host works for the guest.
+    host_work: bool,
 }
 
 impl Leaks {
+    /// The planted leaks by name, with spaces between, or `none`.
+    fn names(&self) -> String {
+        let mut names: Vec<&str> = Vec::new();
+        names.extend(self.cpu.map(Leak::name));
+        names.extend(self.host_tsc.then_some("host-tsc"));
+        names.extend(self.host_time.then_some("host-time"));
+        names.extend(self.host_work.then_some("host-work"));
+        if names.is_empty() { "none".to_owned() } else { names.join(" ") }
+    }
+
     /// Adds the leak called `name`.
     fn plant(&mut self, name: &str) -> Result<(), String> {
         match name {
             "host-tsc" => self.host_tsc = true,
             "host-time" => self.host_time = true,
+            "host-work" => self.host_work = true,
             _ => {
                 let leak = Leak::by_name(name).ok_or_else(|| {
                     format!(
-                        "--leak takes `rdrand`, `host-cpuid`, `host-tsc` or `host-time`, got \
-                         `{name}`"
+                        "--leak takes `rdrand`, `host-cpuid`, `host-tsc`, `host-time` or \
+                         `host-work`, got `{name}`"
                     )
                 })?;
                 if self.cpu.is_some_and(|planted| planted != leak) {
@@ -352,6 +553,22 @@ enum Kind {
     Run,
     Boot,
     Twin,
+}
+
+impl Kind {
+    const ALL: [Self; 3] = [Self::Run, Self::Boot, Self::Twin];
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Run => "run",
+            Self::Boot => "boot",
+            Self::Twin => "twin",
+        }
+    }
+
+    fn by_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|kind| kind.name() == name)
+    }
 }
 
 /// A number, in decimal or, after `0x`, in hex.
@@ -426,6 +643,10 @@ struct RunMode {
     leaks: Leaks,
     /// How far one exit moves the guest's clock.
     ns_per_exit: u64,
+    /// What W counts. `None`: nothing is counted.
+    unit: Option<WorkUnit>,
+    /// What a unit of work is worth on the clock. [`Pace::STILL`] when work does not move it.
+    pace: Pace,
     /// How long a guest may execute without an exit before detvm gives up, in seconds of
     /// real time. Zero waits for ever.
     stall_seconds: u64,
@@ -446,6 +667,10 @@ struct Ran {
     /// How long the run took on the host. For people only: it reaches no guest and decides
     /// nothing.
     real: std::time::Duration,
+    /// The CPU model, microcode and kind of core the run was made on.
+    host: saved::Host,
+    /// The counter of guest work, in words, or `none`.
+    work_counter: String,
 }
 
 /// A time in nanoseconds, written in seconds.
@@ -543,7 +768,7 @@ fn run(options: &Options) -> Result<ExitCode, String> {
     if options.trace {
         eprint!("{}", record.trace);
     }
-    save(options, 1, record)?;
+    save(options, &guest, Kind::Run, 1, &ran)?;
     write_stdout(&record.console)?;
     eprintln!("detvm: on CPU {}: {}", ran.cpu, summary(record));
     eprintln!("detvm: the guest's clock reads {}", seconds(ran.clock_ns));
@@ -564,10 +789,10 @@ fn boot(options: &Options) -> Result<ExitCode, String> {
     if options.trace {
         eprint!("{}", record.trace);
     }
-    save(options, 1, record)?;
+    save(options, &guest, Kind::Boot, 1, &ran)?;
     eprintln!(
-        "detvm: the guest ended: {} (on CPU {}, after {} exits)",
-        record.stop, ran.cpu, record.exits
+        "detvm: the guest ended: {} (on CPU {}, after {} exits, w={})",
+        record.stop, ran.cpu, record.exits, record.work
     );
     let kinds: Vec<String> =
         record.trace.counts().iter().map(|(kind, count)| format!("{kind} {count}")).collect();
@@ -587,14 +812,14 @@ fn twin(options: &Options) -> Result<ExitCode, String> {
     let guest = options.guest()?;
     let first = run_guest(&guest, options.mode(&guest, 0, Kind::Twin))?;
     eprintln!("detvm: run 1 on CPU {}: {}", first.cpu, summary(&first.record));
-    save(options, 1, &first.record)?;
+    save(options, &guest, Kind::Twin, 1, &first)?;
 
     let mut cpus = vec![first.cpu];
     for index in 2..=options.runs {
         let slot = usize::try_from(index - 1).map_err(|_| "--runs is too large".to_owned())?;
         let again = run_guest(&guest, options.mode(&guest, slot, Kind::Twin))?;
         eprintln!("detvm: run {index} on CPU {}: {}", again.cpu, summary(&again.record));
-        save(options, index, &again.record)?;
+        save(options, &guest, Kind::Twin, index, &again)?;
         cpus.push(again.cpu);
 
         if let Some(difference) = first_difference(&first.record, &again.record) {
@@ -620,21 +845,68 @@ fn twin(options: &Options) -> Result<ExitCode, String> {
     Ok(ExitCode::SUCCESS)
 }
 
-/// Writes one run's evidence to files in the directory `--out` names, if it was given.
-fn save(options: &Options, index: u64, record: &RunRecord) -> Result<(), String> {
+/// What a run was, as its record says it: the machine that made it, what was run and how,
+/// and how it ended.
+fn record_of(options: &Options, guest: &Guest, kind: Kind, ran: &Ran) -> saved::Header {
+    let yes_no = |flag: bool| if flag { "yes" } else { "no" };
+    let mut record = saved::Header::new();
+    record.set("command", kind.name());
+    record.set("host cpu", ran.host.cpu.as_str());
+    record.set("host microcode", ran.host.microcode.as_str());
+    record.set("host core", ran.host.core.as_str());
+    let kernel = std::fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default();
+    record.set("host kernel", kernel.trim());
+    record.set("ran on cpu", ran.cpu.to_string());
+
+    record.set("counter", if options.leaks.host_tsc { "host" } else { "virtual" });
+    record.set("clock", if options.clock == ClockKind::Work { "work" } else { "exits" });
+    record.set("work", options.unit().map_or("none", WorkUnit::name));
+    record.set("work counter", ran.work_counter.as_str());
+    record.set("pace", options.clock_pace().to_string());
+    record.set("ns per exit", options.ns_per_exit.to_string());
+
+    match guest {
+        Guest::Flat { image, mode } => {
+            record.set("guest", options.guest.as_deref().unwrap_or_default());
+            record.set("long mode", yes_no(*mode == Mode::Long));
+            record.set("image hash", saved::hash_hex(image));
+        }
+        Guest::Linux { kernel, initrd, cmdline, rng_seed, .. } => {
+            record.set("kernel", options.kernel.as_deref().unwrap_or_default());
+            record.set("kernel hash", saved::hash_hex(kernel));
+            record.set("initrd", options.initrd.as_deref().unwrap_or_default());
+            record.set("initrd hash", initrd.as_deref().map(saved::hash_hex).unwrap_or_default());
+            record.set("cmdline", cmdline.as_str());
+            record.set("memory mib", options.mem_mib.to_string());
+            record.set("rng seed", yes_no(rng_seed.is_some()));
+        }
+    }
+    record.set("seed", options.seed.to_string());
+    record.set("leaks", options.leaks.names());
+    record.set("max exits", options.max_exits.unwrap_or(guest.default_max_exits()).to_string());
+    record.set("checkpoint every", options.checkpoint_every.to_string());
+
+    record.set("stop", ran.record.stop.to_string());
+    record.set("exits", ran.record.exits.to_string());
+    record.set("work at end", ran.record.work.to_string());
+    record.set("clock at end ns", ran.clock_ns.to_string());
+    record.set("fingerprint", saved::hex(&ran.record.fingerprint()));
+    record
+}
+
+/// Writes one run to files in the directory `--out` names, if it was given: its record and
+/// its evidence.
+fn save(options: &Options, guest: &Guest, kind: Kind, index: u64, ran: &Ran) -> Result<(), String> {
     let Some(dir) = &options.out else { return Ok(()) };
     let dir = Path::new(dir);
     std::fs::create_dir_all(dir)
         .map_err(|error| format!("creating `{}` failed: {error}", dir.display()))?;
-    let mut checkpoints = String::new();
-    for (number, checkpoint) in record.checkpoints.iter().enumerate() {
-        checkpoints.push_str(&format!("{number:>6} {checkpoint}\n"));
-    }
-    checkpoints.push_str(&format!("   end {}\n", record.end));
-    let files: [(&str, Vec<u8>); 3] = [
-        ("trace", record.trace.to_string().into_bytes()),
-        ("console", record.console.clone()),
-        ("checkpoints", checkpoints.into_bytes()),
+    let evidence = saved::Evidence::of(&ran.record);
+    let files: [(&str, Vec<u8>); 4] = [
+        ("record", record_of(options, guest, kind, ran).to_text().into_bytes()),
+        ("trace", evidence.trace.into_bytes()),
+        ("console", evidence.console),
+        ("checkpoints", evidence.checkpoints.into_bytes()),
     ];
     for (kind, bytes) in files {
         let path = dir.join(format!("run-{index}.{kind}"));
@@ -644,15 +916,109 @@ fn save(options: &Options, index: u64, record: &RunRecord) -> Result<(), String>
     Ok(())
 }
 
+/// `detvm replay`: run a recorded run again, on the same kind of CPU, and compare.
+fn replay(own: &Options) -> Result<ExitCode, String> {
+    let dir = own.guest.as_deref().ok_or("which record? Give the directory that --out wrote.")?;
+    let file = |kind: &str| Path::new(dir).join(format!("run-{}.{kind}", own.run));
+    let read = |kind: &str| {
+        let path = file(kind);
+        std::fs::read(&path)
+            .map_err(|error| format!("reading `{}` failed: {error}", path.display()))
+    };
+    let text = |kind: &str| {
+        String::from_utf8(read(kind)?)
+            .map_err(|_| format!("`{}` is not text", file(kind).display()))
+    };
+
+    let recorded = saved::Header::parse(&text("record")?)
+        .map_err(|error| format!("`{}`: {error}", file("record").display()))?;
+    let (mut options, kind) = Options::from_record(&recorded)?;
+
+    // Where the replay runs is this command's choice. What CPU that is decides whether it
+    // runs at all.
+    let cpu = match &own.cpus {
+        Some(cpus) => cpus[0],
+        None => guest_cores()?[0],
+    };
+    if let Some(why) = saved::refusal(&recorded.host()?, &host_on(cpu)?) {
+        return Err(why);
+    }
+    options.cpus = Some(vec![cpu]);
+    options.stall_seconds = own.stall_seconds;
+    options.out.clone_from(&own.out);
+
+    // The guest must be the bytes the record was made with, not only a file of that name.
+    let guest = options.guest()?;
+    let hashes: Vec<(&str, String)> = match &guest {
+        Guest::Flat { image, .. } => vec![("image hash", saved::hash_hex(image))],
+        Guest::Linux { kernel, initrd, .. } => vec![
+            ("kernel hash", saved::hash_hex(kernel)),
+            ("initrd hash", initrd.as_deref().map(saved::hash_hex).unwrap_or_default()),
+        ],
+    };
+    for (name, now) in hashes {
+        let then = recorded.need(name)?;
+        if then != now {
+            return Err(format!(
+                "the guest is not the one the record was made with: `{name}` was {then} and \
+                 is now {now}"
+            ));
+        }
+    }
+
+    let ran = run_guest(&guest, options.mode(&guest, 0, kind))?;
+    eprintln!("detvm: replayed on CPU {}: {}", ran.cpu, summary(&ran.record));
+    save(&options, &guest, kind, 1, &ran)?;
+
+    let fingerprint = saved::hex(&ran.record.fingerprint());
+    if recorded.need("fingerprint")? == fingerprint {
+        println!(
+            "identical: the replay is the recorded run, {} exits, w={}, fingerprint {}",
+            ran.record.exits,
+            ran.record.work,
+            short(&ran.record.fingerprint())
+        );
+        return Ok(ExitCode::SUCCESS);
+    }
+    let then = saved::Evidence {
+        trace: text("trace")?,
+        console: read("console")?,
+        checkpoints: text("checkpoints")?,
+    };
+    let difference =
+        then.first_difference(&saved::Evidence::of(&ran.record)).unwrap_or_else(|| {
+            "nothing in the trace, the state hashes or the serial output. What is left is what \
+         only the fingerprint covers: the guest's memory"
+                .to_owned()
+        });
+    println!("DIFFERENT: the replay is not the recorded run. First difference: {difference}");
+    Ok(ExitCode::from(DIFFERENT))
+}
+
 fn summary(record: &RunRecord) -> String {
     format!(
-        "{} after {} exits, rip={:#x}, {} bytes of serial output, fingerprint {}",
+        "{} after {} exits, w={}, rip={:#x}, {} bytes of serial output, fingerprint {}",
         record.stop,
         record.exits,
+        record.work,
         record.regs.rip,
         record.console.len(),
         short(&record.fingerprint()),
     )
+}
+
+/// A whole number with its thousands set apart, for people.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn grouped(number: u64) -> String {
+    let digits = number.to_string();
+    let mut out = String::new();
+    for (index, digit) in digits.chars().enumerate() {
+        if index > 0 && (digits.len() - index).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(digit);
+    }
+    out
 }
 
 fn write_stdout(bytes: &[u8]) -> Result<(), String> {
@@ -671,6 +1037,30 @@ fn kvm_error(error: &detvm_kvm::Error) -> String {
              the firmware, the kvm_intel or kvm_amd module loaded) and that this user may open \
              it (usually: membership of the `kvm` group)."
         ),
+        detvm_kvm::Error::Counter(detvm_progress::Error::NotExact { .. }) => format!(
+            "{error}\n  A guest's clock must not follow a count the host can change. Run the \
+             guest on a fast core (`detvm cores` lists them), or count with `--work branches`."
+        ),
+        detvm_kvm::Error::Counter(detvm_progress::Error::Lost) => format!(
+            "{error}\n  The run was ended: a clock that followed this count would have followed \
+             the host. `scripts/host-check.sh` says what else on this machine uses the counters."
+        ),
+        detvm_kvm::Error::Counter(detvm_progress::Error::Os { source, .. })
+            if source.kind() == std::io::ErrorKind::PermissionDenied =>
+        {
+            format!(
+                "{error}\n  This user may not open that counter. The setting \
+                 `kernel.perf_event_paranoid` decides it: 1 or lower to count a guest's work, 0 \
+                 or lower for the storm of `detvm count`. `scripts/host-check.sh` says what it \
+                 is set to. `--clock exits` runs a guest on the clock of milestone M3, which \
+                 needs no counter."
+            )
+        }
+        detvm_kvm::Error::Counter(_) => format!(
+            "{error}\n  The guest's clock follows the guest's work, and this host cannot count \
+             it. `--clock exits` runs the guest on the clock of milestone M3, which needs no \
+             counter. `detvm host` says what this machine can do."
+        ),
         _ => error.to_string(),
     }
 }
@@ -685,6 +1075,152 @@ fn guest_cores() -> Result<Vec<usize>, String> {
     detvm_kvm::cores_for_guests().map_err(|error| kvm_error(&error))
 }
 
+/// `detvm count`: experiment E1.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn count(options: &Options) -> Result<ExitCode, String> {
+    let asked = &options.count;
+    let work = asked.work;
+    println!(
+        "count: {} rounds, each {} instructions and {} conditional branches by the guest's \
+         listing ({} spins, {} bytes, {} pages)",
+        grouped(asked.rounds),
+        grouped(work.instructions_per_round()),
+        grouped(work.branches_per_round()),
+        grouped(work.spins),
+        grouped(work.length),
+        grouped(work.pages),
+    );
+    let mut disturbances = Vec::new();
+    if asked.storm_cycles > 0 {
+        disturbances.push(format!(
+            "a counter interrupt on the guest's CPU every {} cycles",
+            grouped(asked.storm_cycles)
+        ));
+    }
+    if asked.neighbour_hz > 0 {
+        disturbances.push(format!(
+            "a second thread on the guest's CPU that wakes {} times a second",
+            grouped(asked.neighbour_hz)
+        ));
+    }
+    if asked.forget_every > 0 {
+        disturbances.push(format!(
+            "the guest's memory handed back to the host every {} rounds",
+            grouped(asked.forget_every)
+        ));
+    }
+    if options.leaks.host_work {
+        disturbances.push("the counters run in the host too (--leak host-work)".to_owned());
+    }
+    if disturbances.is_empty() {
+        println!("count: the host is left as it is");
+    } else {
+        println!("count: {}", disturbances.join("; "));
+    }
+
+    let reports = on_kvm::count(options).map_err(|error| kvm_error(&error))?;
+    let mut exact = true;
+    let mut totals = [0u64; 2];
+    for (report, real) in &reports {
+        let cpu = report.cpu.number;
+        println!("CPU {cpu}: {}", report.cpu);
+        for (tally, total) in report.tallies.iter().zip(&mut totals) {
+            *total += tally.total;
+            // The most common amounts. A leak can be off by another amount in every round.
+            let mut by_times: Vec<(&i64, &u64)> = tally.offsets.iter().collect();
+            by_times.sort_by(|a, b| b.1.cmp(a.1).then(a.0.cmp(b.0)));
+            let mut offsets: Vec<String> = by_times
+                .iter()
+                .take(6)
+                .map(|(offset, times)| format!("{offset:+} in {} rounds", grouped(**times)))
+                .collect();
+            if by_times.len() > 6 {
+                offsets.push(format!("{} other amounts", by_times.len() - 6));
+            }
+            println!(
+                "CPU {cpu}: {}: {} counted, {} of {} rounds wrong{}",
+                tally.counter,
+                grouped(tally.total),
+                grouped(tally.wrong),
+                grouped(report.rounds),
+                if offsets.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({})", offsets.join(", "))
+                },
+            );
+            if tally.wrong > 0 {
+                println!(
+                    "CPU {cpu}:   {} of the {} wrong rounds are over by exactly the number of \
+                     times the guest left guest mode in the round",
+                    grouped(tally.over_by_exits),
+                    grouped(tally.wrong),
+                );
+            }
+            exact &= tally.wrong == 0;
+        }
+        let host = &report.host;
+        println!(
+            "CPU {cpu}: the host took the guest out of guest mode {} times beyond the guest's \
+             own {} calls: interrupts {}, page faults {}, other {}. In {} of {} rounds, at \
+             most {} in one round. The scheduler took the CPU away {} times. Signals {}.",
+            grouped(host.all.saturating_sub(host.ports)),
+            grouped(host.ports),
+            grouped(host.interrupts),
+            grouped(host.page_faults),
+            grouped(host.others()),
+            grouped(report.disturbed_rounds),
+            grouped(report.rounds),
+            grouped(report.most_in_one_round),
+            grouped(host.preemptions),
+            grouped(host.signals),
+        );
+        let smis = report.smis.map_or_else(|| "not reported".to_owned(), grouped);
+        println!(
+            "CPU {cpu}: system-management interrupts {smis}. The run took {:.2} s.",
+            real.as_secs_f64()
+        );
+        for wrong in &report.wrong {
+            println!(
+                "CPU {cpu}:   round {}: {} {}, by the listing {} ({:+}). The host in that \
+                 round: interrupts {}, page faults {}, other {}, scheduler {}",
+                wrong.round,
+                wrong.unit.name(),
+                grouped(wrong.counted),
+                grouped(wrong.expected),
+                i128::from(wrong.counted) - i128::from(wrong.expected),
+                wrong.host.interrupts,
+                wrong.host.page_faults,
+                wrong.host.others(),
+                wrong.host.preemptions,
+            );
+        }
+    }
+    println!(
+        "count: {} instructions and {} conditional branches in all",
+        grouped(totals[0]),
+        grouped(totals[1])
+    );
+    if exact {
+        println!("exact: every round of every counter came to the listing's count");
+        Ok(ExitCode::SUCCESS)
+    } else {
+        println!("NOT EXACT: at least one round came to another count than the listing's");
+        Ok(ExitCode::from(DIFFERENT))
+    }
+}
+
+/// The CPU model, microcode and kind of core of CPU `cpu`, as a record names them.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn host_on(cpu: usize) -> Result<saved::Host, String> {
+    detvm_kvm::on_cpu(cpu, || {
+        detvm_progress::HostCpu::here()
+            .map_err(|source| detvm_kvm::Error::Os { call: "sched_getcpu", source })
+    })
+    .map(|cpu| on_kvm::host_of(&cpu))
+    .map_err(|error| kvm_error(&error))
+}
+
 /// What `detvm host` prints. The first word of each line is fixed, for scripts.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn host_text() -> Result<String, String> {
@@ -694,7 +1230,58 @@ fn host_text() -> Result<String, String> {
         .supported_cpuid()
         .map(|table| cpuid::is_intel(&table))
         .map_err(|error| kvm_error(&error))?;
-    let cores: Vec<String> = guest_cores()?.iter().map(usize::to_string).collect();
+    let cores = guest_cores()?;
+    // The CPU and its counters are asked about on the core a guest would run on.
+    let (cpu, work, exact) = detvm_kvm::on_cpu(cores[0], || {
+        let cpu = detvm_progress::HostCpu::here()
+            .map_err(|source| detvm_kvm::Error::Os { call: "sched_getcpu", source })?;
+        let work: Vec<String> = WorkUnit::ALL
+            .into_iter()
+            .map(|unit| {
+                match detvm_progress::GuestCounter::open(unit, detvm_progress::Scope::Guest) {
+                    Ok(counter) => format!("{} ({})", unit.name(), counter.describe()),
+                    Err(error) => format!("no {} ({error})", unit.name()),
+                }
+            })
+            .collect();
+        // What experiment E1 found on this CPU, counter by counter.
+        let exact: Vec<String> = WorkUnit::ALL
+            .into_iter()
+            .map(|unit| {
+                let found = match detvm_progress::measured(&cpu, unit) {
+                    detvm_progress::Measured::Exact => "exact",
+                    detvm_progress::Measured::NotExact(_) => "not exact",
+                    detvm_progress::Measured::NotMeasured => "not measured",
+                };
+                format!("{} {found}", unit.name())
+            })
+            .collect();
+        Ok((cpu, work, exact))
+    })
+    .map_err(|error| kvm_error(&error))?;
+    let counts = WorkUnit::ALL.into_iter().any(|unit| {
+        detvm_kvm::on_cpu(cores[0], || {
+            Ok(detvm_progress::GuestCounter::open(unit, detvm_progress::Scope::Guest).is_ok())
+        })
+        .unwrap_or(false)
+    });
+    let work = if counts {
+        format!(
+            "work: counted. This machine can count a guest's work: {}. The default is {}.\n\
+             exact: {}. What experiment E1 found on this CPU with this microcode, on the \
+             cores guests run on. `detvm count` measures it.",
+            work.join("; "),
+            WorkUnit::CHOSEN.name(),
+            exact.join(", ")
+        )
+    } else {
+        format!(
+            "work: none. This machine cannot count a guest's work: {}. detvm runs a guest \
+             here only with --clock exits.",
+            work.join("; ")
+        )
+    };
+    let cores: Vec<String> = cores.iter().map(usize::to_string).collect();
     let counter = if patched {
         "counter: virtual. This KVM has the detvm patch: a guest's time-stamp counter is the \
          monitor's clock."
@@ -708,7 +1295,12 @@ fn host_text() -> Result<String, String> {
         "rdrand: hidden. This CPU is not an Intel one: RDRAND and RDSEED are hidden from the \
          guest, and a guest that executes them anyway gets hardware randomness."
     };
-    Ok(format!("{counter}\n{random}\ncores: {}\n", cores.join(" ")))
+    Ok(format!(
+        "{counter}\n{work}\n{random}\ncores: {}\ncpu: {}\nmicrocode: {}\n",
+        cores.join(" "),
+        cpu.model_line(),
+        cpu.microcode_word()
+    ))
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -726,13 +1318,24 @@ mod on_kvm {
 
     use std::time::{Duration, Instant};
 
-    use detvm_core::{Board, Clock, Recording, VirtualClock, msr};
+    use detvm_core::{Board, Clock, Recording, StatePart, VirtualClock, msr};
     use detvm_devices::PcBoard;
     use detvm_kvm::{
-        Counter, Error, HostReport, LeakyClock, LinuxBoot, Machine, Setup, StallGuard,
+        CountPlan, CountReport, Counter, Error, HostReport, LeakyClock, LinuxBoot, Machine, Setup,
+        StallGuard, Work,
     };
+    use detvm_progress::{HostCpu, Scope};
 
-    use super::{Guest, Ran, RunMode, write_stdout};
+    use super::{Guest, Options, Ran, RunMode, saved, write_stdout};
+
+    /// A CPU as a record names it.
+    pub fn host_of(cpu: &HostCpu) -> saved::Host {
+        saved::Host {
+            cpu: cpu.model_line(),
+            microcode: cpu.microcode_word(),
+            core: cpu.core.name().to_owned(),
+        }
+    }
 
     /// The clock a run is on: the virtual one, or the one with the planted leak.
     enum RunClock {
@@ -748,10 +1351,17 @@ mod on_kvm {
             }
         }
 
-        fn exit_taken(&mut self) {
+        fn exit_taken(&mut self, work: u64) {
             match self {
-                Self::Virtual(clock) => clock.exit_taken(),
-                Self::Leaky(clock) => clock.exit_taken(),
+                Self::Virtual(clock) => clock.exit_taken(work),
+                Self::Leaky(clock) => clock.exit_taken(work),
+            }
+        }
+
+        fn state(&self) -> StatePart {
+            match self {
+                Self::Virtual(clock) => clock.state(),
+                Self::Leaky(clock) => clock.state(),
             }
         }
 
@@ -766,12 +1376,29 @@ mod on_kvm {
     /// Whether the note about this host's CPU has been printed. Once is enough, however
     /// many runs a command makes.
     static HOST_NOTED: AtomicBool = AtomicBool::new(false);
+    /// Whether the note about an unmeasured CPU has been printed.
+    static WORK_NOTED: AtomicBool = AtomicBool::new(false);
 
     pub fn run_guest(guest: &Guest, mode: RunMode) -> Result<Ran, Error> {
         // Pin first: the host's own description of the CPU is read on the core the thread is
         // on, and guest memory should be touched from there too.
         let cpu = choose_cpu(mode)?;
         detvm_kvm::pin_to_cpu(cpu)?;
+        let here = HostCpu::here().map_err(|source| Error::Os { call: "sched_getcpu", source })?;
+        let host = host_of(&here);
+        if let Some(unit) = mode.unit
+            && detvm_progress::measured(&here, unit) == detvm_progress::Measured::NotMeasured
+            && !WORK_NOTED.swap(true, Ordering::Relaxed)
+        {
+            eprintln!(
+                "detvm: note: nobody has measured whether this CPU counts {} exactly ({}, \
+                 microcode {}, a core of the {} kind). `detvm count` measures it.",
+                unit.name(),
+                host.cpu,
+                host.microcode,
+                host.core
+            );
+        }
 
         let how = Recording {
             max_exits: mode.max_exits,
@@ -779,11 +1406,13 @@ mod on_kvm {
             trace: mode.trace,
             checkpoints: mode.checkpoints,
         };
+        let scope = if mode.leaks.host_work { Scope::GuestAndHost } else { Scope::Guest };
         let setup = Setup {
             leak: mode.leaks.cpu,
             counter: if mode.leaks.host_tsc { Counter::Host } else { Counter::Virtual },
+            work: mode.unit.map(|unit| Work { unit, scope }),
         };
-        let virtual_clock = VirtualClock::with_step(mode.ns_per_exit);
+        let virtual_clock = VirtualClock::on_work(mode.pace, mode.ns_per_exit);
         let mut clock = if mode.leaks.host_time {
             RunClock::Leaky(LeakyClock::around(virtual_clock))
         } else {
@@ -793,12 +1422,16 @@ mod on_kvm {
         // guest and decides nothing.
         #[allow(clippy::disallowed_methods)]
         let started = Instant::now();
-        let record = match guest {
+        let describe = |machine: &Machine| {
+            machine.vcpu.counter().map_or_else(|| "none".to_owned(), |counter| counter.describe())
+        };
+        let (record, work_counter) = match guest {
             Guest::Flat { image, mode: cpu_mode } => {
                 let mut machine = detvm_kvm::flat_machine(image, *cpu_mode, setup)?;
                 note_host(&machine.host, cpu);
                 let _guard = guard(&machine, mode)?;
-                detvm_kvm::record_flat_on(&mut machine, how, &mut clock)?
+                let work_counter = describe(&machine);
+                (detvm_kvm::record_flat_on(&mut machine, how, &mut clock)?, work_counter)
             }
             Guest::Linux { kernel, initrd, cmdline, ram_len, rng_seed } => {
                 let boot = LinuxBoot {
@@ -812,10 +1445,53 @@ mod on_kvm {
                 let machine = detvm_kvm::linux_machine(&boot)?;
                 note_host(&machine.host, cpu);
                 let _guard = guard(&machine, mode)?;
-                boot_linux(machine, how, mode, &mut clock)?
+                let work_counter = describe(&machine);
+                (boot_linux(machine, how, mode, &mut clock)?, work_counter)
             }
         };
-        Ok(Ran { record, cpu, clock_ns: clock.now_ns(), real: started.elapsed() })
+        let (clock_ns, real) = (clock.now_ns(), started.elapsed());
+        Ok(Ran { record, cpu, clock_ns, real, host, work_counter })
+    }
+
+    /// Experiment E1 on every CPU the options name, all at once: one guest each. Returns
+    /// each CPU's report with how long its run took.
+    pub fn count(options: &Options) -> Result<Vec<(CountReport, Duration)>, Error> {
+        let cpus = match &options.cpus {
+            Some(cpus) => cpus.clone(),
+            None => vec![detvm_kvm::cores_for_guests()?[0]],
+        };
+        let plan = CountPlan {
+            work: options.count.work,
+            rounds: options.count.rounds,
+            scope: if options.leaks.host_work { Scope::GuestAndHost } else { Scope::Guest },
+            counter: if options.leaks.host_tsc { Counter::Host } else { Counter::Virtual },
+            storm_cycles: options.count.storm_cycles,
+            neighbour_hz: options.count.neighbour_hz,
+            forget_every: options.count.forget_every,
+            keep: options.count.keep,
+        };
+        std::thread::scope(|scope| {
+            let threads: Vec<_> = cpus
+                .iter()
+                .map(|&cpu| {
+                    scope.spawn(move || {
+                        detvm_kvm::pin_to_cpu(cpu)?;
+                        // How long the run takes is measured for the person at the
+                        // terminal. It reaches no guest and decides nothing.
+                        #[allow(clippy::disallowed_methods)]
+                        let started = Instant::now();
+                        let report = detvm_kvm::count(&plan)?;
+                        Ok((report, started.elapsed()))
+                    })
+                })
+                .collect();
+            threads
+                .into_iter()
+                .map(|thread| {
+                    thread.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+                })
+                .collect()
+        })
     }
 
     /// The guard against a guest that stops causing exits, unless the user switched it off.
@@ -953,6 +1629,16 @@ fn guest_cores() -> Result<Vec<usize>, String> {
 }
 
 #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+fn count(_options: &Options) -> Result<ExitCode, String> {
+    Err(NO_KVM.to_owned())
+}
+
+#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+fn host_on(_cpu: usize) -> Result<saved::Host, String> {
+    Err(NO_KVM.to_owned())
+}
+
+#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
 fn host_text() -> Result<String, String> {
     Err(NO_KVM.to_owned())
 }
@@ -997,6 +1683,8 @@ fn run_guest(guest: &Guest, mode: RunMode) -> Result<Ran, String> {
         mode.checkpoints,
         mode.leaks,
         mode.ns_per_exit,
+        mode.unit,
+        mode.pace,
         mode.stall_seconds,
         mode.cpu,
         mode.index,

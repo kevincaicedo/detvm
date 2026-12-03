@@ -22,6 +22,7 @@ pub mod seed;
 pub mod state;
 pub mod trace;
 pub mod twin;
+pub mod work;
 
 pub use clock::{Clock, ManualClock, VirtualClock};
 pub use devices::{Board, FirstBoard, PortIo};
@@ -32,3 +33,4 @@ pub use seed::Seed;
 pub use state::StateBytes;
 pub use trace::{ExitKind, Trace, TraceEvent};
 pub use twin::{Checkpoint, Difference, Recording, RunRecord, first_difference, record};
+pub use work::{Pace, WorkUnit};

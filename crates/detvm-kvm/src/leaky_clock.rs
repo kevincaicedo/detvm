@@ -9,7 +9,7 @@
 
 use std::time::Instant;
 
-use detvm_core::{Clock, VirtualClock};
+use detvm_core::{Clock, StatePart, VirtualClock};
 
 /// The virtual clock, plus the real time that has passed since it was created.
 ///
@@ -54,8 +54,8 @@ impl Clock for LeakyClock {
         self.last_ns
     }
 
-    fn exit_taken(&mut self) {
-        self.inner.exit_taken();
+    fn exit_taken(&mut self, work: u64) {
+        self.inner.exit_taken(work);
     }
 
     fn wait_until(&mut self, deadline_ns: u64) {
@@ -65,6 +65,11 @@ impl Clock for LeakyClock {
             let inner_now = self.inner.now_ns();
             self.inner.wait_until(inner_now + (deadline_ns - now_ns));
         }
+    }
+
+    fn state(&self) -> StatePart {
+        // The clean part only. The leak is what the guest reads, and it shows there.
+        self.inner.state()
     }
 }
 
@@ -77,7 +82,7 @@ mod tests {
         let mut first = LeakyClock::new();
         let mut readings = Vec::new();
         for _ in 0..1_000 {
-            first.exit_taken();
+            first.exit_taken(0);
             readings.push(first.now_ns());
         }
         assert!(readings.windows(2).all(|pair| pair[0] <= pair[1]));
@@ -86,7 +91,7 @@ mod tests {
         // ahead of that by the real time the loop took, which is never nothing.
         let mut clean = VirtualClock::new();
         for _ in 0..1_000 {
-            clean.exit_taken();
+            clean.exit_taken(0);
         }
         assert!(first.now_ns() > clean.now_ns());
     }

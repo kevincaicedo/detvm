@@ -9,7 +9,7 @@ use detvm_core::clock::NS_PER_EXIT;
 use detvm_core::devices::COM1;
 use detvm_core::guest::{FlatImage, HELLO, HELLO_TEXT, LOAD_ADDR, MMIO, MMIO_ADDR, MMIO_BYTE, TSC};
 use detvm_core::{Difference, ExitKind, RunRecord, Stop, TraceEvent, first_difference};
-use detvm_kvm::{Counter, FLAT_RAM_LEN, run_flat};
+use detvm_kvm::{Counter, FLAT_RAM_LEN, Work, run_flat};
 
 /// Far more exits than any M0 guest causes.
 const BUDGET: u64 = 10_000;
@@ -31,13 +31,24 @@ fn hello_prints_its_text_and_halts() {
     assert_eq!(record.stop, Stop::Halted);
     assert_eq!(record.console, HELLO_TEXT);
 
+    // On a host that counts the guest's work, every exit comes with W, in instructions. The
+    // listing says what it must be: five instructions up to the first `out`, and four from
+    // one `out` to the next exit. The `out` itself is never in it, because the host finishes
+    // that instruction. On a host that cannot count, W reads zero.
+    let counting = Work::best_here().is_some();
+    if !counting {
+        eprintln!("note: this host cannot count a guest's work. W is checked to read zero.");
+    }
+    let work_at = |exit: usize| if counting { 5 + 4 * exit as u64 } else { 0 };
+
     // One exit for every byte, and one for the halt.
     let events = record.trace.events();
     assert_eq!(events.len(), HELLO_TEXT.len() + 1);
-    for (event, &byte) in events.iter().zip(HELLO_TEXT) {
+    for (exit, (event, &byte)) in events.iter().zip(HELLO_TEXT).enumerate() {
         // The instruction pointer still names the `out` instruction: KVM finishes it on the
         // next run.
         let expected = TraceEvent {
+            work: work_at(exit),
             rip: LOAD_ADDR + 0xb,
             kind: ExitKind::PortOut { port: COM1, size: 1, data: vec![byte] },
         };
@@ -45,7 +56,9 @@ fn hello_prints_its_text_and_halts() {
     }
     // After a halt it names the instruction that follows.
     let after_hlt = LOAD_ADDR + HELLO.code.len() as u64;
-    assert_eq!(events.last(), Some(&TraceEvent { rip: after_hlt, kind: ExitKind::Hlt }));
+    let last = TraceEvent { work: work_at(HELLO_TEXT.len()), rip: after_hlt, kind: ExitKind::Hlt };
+    assert_eq!(events.last(), Some(&last));
+    assert_eq!(record.work, work_at(HELLO_TEXT.len()));
 
     assert_eq!(record.regs.rip, after_hlt);
     assert_eq!(record.regs.rdx, u64::from(COM1));

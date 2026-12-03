@@ -85,14 +85,22 @@ pub const KVM_GET_XCRS: u32 = ior::<kvm_xcrs>(0xa6);
 /// Like [`KVM_GET_XSAVE`], for a state larger than 4096 bytes: the kernel writes as many
 /// bytes as [`KVM_CAP_XSAVE2`] reports, whatever size the request number encodes.
 pub const KVM_GET_XSAVE2: u32 = ior::<kvm_xsave>(0xcf);
+/// Returns a descriptor from which the CPU's statistics can be read: how often the guest
+/// was left, and why. See [`kvm_stats_header`].
+pub const KVM_GET_STATS_FD: u32 = io(0xce);
 
 // ---- Capabilities ---------------------------------------------------------------------------
 //
 // A capability is a number. `KVM_CHECK_EXTENSION` says whether this kernel has it, and
 // `KVM_ENABLE_CAP` switches on the ones that are off by default.
 
+/// Exits that KVM takes for its own purposes can be switched off for a VM. Checked, the
+/// answer is the set of exits that can be: see the `KVM_X86_DISABLE_EXITS_` constants.
+pub const KVM_CAP_X86_DISABLE_EXITS: u32 = 143;
 /// A register access that KVM will not finish alone can be handed to us as an exit.
 pub const KVM_CAP_X86_USER_SPACE_MSR: u32 = 188;
+/// [`KVM_GET_STATS_FD`] exists.
+pub const KVM_CAP_BINARY_STATS_FD: u32 = 203;
 /// The VM can be told which model-specific registers its guest may reach.
 pub const KVM_CAP_X86_MSR_FILTER: u32 = 189;
 /// `KVM_GET_XSAVE2` exists. Checked on a VM, the answer is the size of the state in bytes.
@@ -107,6 +115,11 @@ pub const KVM_CAP_X86_RDTSC_EXIT: u32 = 0x6476_0001;
 
 /// For [`KVM_CAP_PMU_CAPABILITY`]: no performance counters for this VM.
 pub const KVM_PMU_CAP_DISABLE: u64 = 1 << 0;
+
+/// For [`KVM_CAP_X86_DISABLE_EXITS`]: the guest's `pause` instruction never exits. Without
+/// this KVM watches for a guest that executes `pause` in a tight loop, a sign that it waits
+/// for a lock another virtual CPU holds, and takes the guest out to run that other CPU.
+pub const KVM_X86_DISABLE_EXITS_PAUSE: u64 = 1 << 2;
 
 /// For [`KVM_CAP_X86_USER_SPACE_MSR`]: exit when the register number or the value is not valid.
 pub const KVM_MSR_EXIT_REASON_INVAL: u32 = 1 << 0;
@@ -514,7 +527,48 @@ pub struct kvm_run_rdtsc {
 
 // ---- Checks against the kernel's values -----------------------------------------------------
 
+/// The start of a statistics file: where its two tables are.
+///
+/// The file has four parts. This header. A name for the VM or CPU. A table of descriptors,
+/// one per statistic, each [`kvm_stats_desc`] followed by the statistic's name in
+/// `name_size` bytes. And the data: the statistics themselves, each one or more `u64`.
+/// The header and the descriptors never change, so they are read once. The data is read
+/// again whenever fresh numbers are wanted.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct kvm_stats_header {
+    pub flags: u32,
+    /// How many bytes every name takes, ending zero included.
+    pub name_size: u32,
+    /// How many statistics there are.
+    pub num_desc: u32,
+    pub id_offset: u32,
+    /// Where the table of descriptors starts in the file.
+    pub desc_offset: u32,
+    /// Where the data starts in the file.
+    pub data_offset: u32,
+}
+
+/// One statistic: where its data is, and how many numbers it has. Its name follows.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct kvm_stats_desc {
+    pub flags: u32,
+    pub exponent: i16,
+    /// How many `u64` the statistic has.
+    pub size: u16,
+    /// Where they are, counted from the start of the data.
+    pub offset: u32,
+    pub bucket_size: u32,
+}
+
 const _: () = {
+    assert!(size_of::<kvm_stats_header>() == 24);
+    assert!(size_of::<kvm_stats_desc>() == 16);
+    assert!(offset_of!(kvm_stats_desc, size) == 6);
+    assert!(offset_of!(kvm_stats_desc, offset) == 8);
+    assert!(KVM_GET_STATS_FD == 0xAECE);
+
     assert!(size_of::<kvm_userspace_memory_region>() == 32);
     assert!(size_of::<kvm_regs>() == 144);
     assert!(size_of::<kvm_segment>() == 24);

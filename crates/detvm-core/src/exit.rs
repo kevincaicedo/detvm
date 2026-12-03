@@ -255,13 +255,25 @@ pub trait Vcpu {
     /// What can go wrong on the host side while running the guest.
     type Error;
 
-    /// Runs guest code until the next exit.
+    /// Runs guest code until the next exit. Returns W, the work the guest has done since
+    /// the CPU was created, and the exit.
+    ///
+    /// W is what a hardware counter counted while the CPU was in guest mode: instructions
+    /// or conditional branches, whichever the CPU was set up to count. A CPU that counts
+    /// nothing answers zero every time.
+    ///
+    /// **With [`Exit::Interrupted`] the number is the one of the exit before.** How far the
+    /// guest had got when the host interrupted it is the host's timing, and must not reach
+    /// the monitor: a CPU does not read its counter there.
     ///
     /// # Errors
     ///
-    /// Fails when the host cannot run the CPU. A fault inside the guest is not an error: it
-    /// arrives as an [`Exit`].
-    fn run(&mut self) -> Result<Exit<'_>, Self::Error>;
+    /// Fails when the host cannot run the CPU, or cannot count. A fault inside the guest is
+    /// not an error: it arrives as an [`Exit`].
+    fn run(&mut self) -> Result<(u64, Exit<'_>), Self::Error>;
+
+    /// W as the last [`Vcpu::run`] reported it. Zero before the first run.
+    fn work(&self) -> u64;
 
     /// Reads the general registers.
     ///

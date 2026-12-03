@@ -15,6 +15,7 @@ detvm-boot.workspace = true
 # crate still builds, and holds only the interface definitions in `sys`.
 [target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dependencies]
 libc.workspace = true
+detvm-progress.workspace = true
 
 [lints]
 workspace = true

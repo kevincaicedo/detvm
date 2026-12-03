@@ -15,8 +15,10 @@ use detvm_boot::linux::BootError;
 use detvm_boot::long_mode::{LongMode, Segment};
 use detvm_boot::{GuestMemory, OutOfRange};
 use detvm_core::{Exit, MsrReply, Regs, StateBytes, StatePart, Vcpu, msr};
+use detvm_progress::GuestCounter;
 
 use crate::stall::{Progress, StallGuard};
+use crate::stats::VcpuStats;
 use crate::sys;
 
 /// The bit of the APIC base register that switches the local interrupt controller on.
@@ -87,6 +89,8 @@ pub enum Error {
     NoCounterExit,
     /// The kernel to boot could not be loaded into guest memory.
     Boot(BootError),
+    /// The hardware counter of guest work could not be opened or read.
+    Counter(detvm_progress::Error),
     /// The guest ran for a long time without causing one exit, and its guard stopped it.
     /// See [`KvmVcpu::guard_against_stall`].
     Stalled {
@@ -121,6 +125,7 @@ impl fmt::Display for Error {
                  be repeated. Load the patched KVM modules (host/README.md)",
             ),
             Self::Boot(error) => write!(f, "{error}"),
+            Self::Counter(error) => write!(f, "counting the guest's work: {error}"),
             Self::Stalled { seconds, rip } => write!(
                 f,
                 "the guest ran for {seconds} s of real time without one exit, and was stopped \
@@ -136,6 +141,7 @@ impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Os { source, .. } => Some(source),
+            Self::Counter(error) => Some(error),
             _ => None,
         }
     }
@@ -144,6 +150,12 @@ impl std::error::Error for Error {
 impl From<BootError> for Error {
     fn from(error: BootError) -> Self {
         Self::Boot(error)
+    }
+}
+
+impl From<detvm_progress::Error> for Error {
+    fn from(error: detvm_progress::Error) -> Self {
+        Self::Counter(error)
     }
 }
 
@@ -386,6 +398,30 @@ impl GuestRam {
         Ok(())
     }
 
+    /// Hands the pages of a range of guest memory back to the host. The guest's next access
+    /// to one of them leaves the guest, the host finds a fresh page of zeroes for it, and
+    /// the guest carries on. To the guest the range now reads as zeroes.
+    ///
+    /// Experiment E1 uses this to make the host take page faults for a guest on purpose.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the range does not lie inside guest memory or does not start and end on a
+    /// page, or when the kernel refuses.
+    pub fn forget(&self, addr: u64, len: usize) -> Result<(), Error> {
+        let offset = self.offset(addr, len)?;
+        if !offset.is_multiple_of(PAGE_LEN) || !len.is_multiple_of(PAGE_LEN) {
+            return Err(Error::OutOfRam { addr, len });
+        }
+        // SAFETY: the range lies inside our own mapping (checked by `offset`), and no
+        // reference into the mapping ever exists, so no Rust value is changed behind its
+        // owner's back. The guest sees its memory change, which is the point.
+        let ret = unsafe {
+            libc::madvise(self.start.as_ptr().add(offset).cast(), len, libc::MADV_DONTNEED)
+        };
+        if ret != 0 { Err(os_error("madvise guest memory")) } else { Ok(()) }
+    }
+
     /// A copy of all of guest memory.
     #[must_use]
     pub fn to_vec(&self) -> Vec<u8> {
@@ -499,6 +535,34 @@ impl Vm {
         self.enable_cap("KVM_ENABLE_CAP(X86_RDTSC_EXIT)", sys::KVM_CAP_X86_RDTSC_EXIT, 1)
     }
 
+    /// Makes the guest's `pause` instruction stay in the guest, always.
+    ///
+    /// KVM otherwise watches for a guest that executes `pause` in a tight loop, and takes
+    /// it out of guest mode when the loop has lasted long enough. That helps a guest with
+    /// several CPUs, and detvm's guests have one. What it costs here: whether a loop "lasted
+    /// long enough" is measured in real time, so the host would decide, differently on every
+    /// run, whether a given `pause` is finished by the guest or by KVM. A count of the
+    /// instructions the guest finished would then differ by one. Call this before the CPU is
+    /// created.
+    ///
+    /// Returns whether this host could do it.
+    ///
+    /// # Errors
+    ///
+    /// Fails when KVM refuses the call.
+    pub fn keep_pause_in_guest(&self) -> Result<bool, Error> {
+        let can = check_extension(&self.fd, sys::KVM_CAP_X86_DISABLE_EXITS)?;
+        if u64::try_from(can).is_ok_and(|can| can & sys::KVM_X86_DISABLE_EXITS_PAUSE != 0) {
+            self.enable_cap(
+                "KVM_ENABLE_CAP(X86_DISABLE_EXITS)",
+                sys::KVM_CAP_X86_DISABLE_EXITS,
+                sys::KVM_X86_DISABLE_EXITS_PAUSE,
+            )?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
     /// Makes sure the guest gets no performance counters.
     ///
     /// A counter counts real events on the real CPU: cache misses, branches, cycles. What it
@@ -605,7 +669,7 @@ impl Vm {
         let run = NonNull::new(run.cast::<sys::kvm_run>())
             .ok_or(Error::BadRunPage("mmap returned a null address for the run page"))?;
 
-        Ok(KvmVcpu { fd, run, vm: self, progress: Arc::default() })
+        Ok(KvmVcpu { fd, run, vm: self, progress: Arc::default(), counter: None, work: 0 })
     }
 }
 
@@ -622,6 +686,10 @@ pub struct KvmVcpu {
     vm: Vm,
     /// What this CPU tells a guard against a guest that never exits.
     progress: Arc<Progress>,
+    /// The hardware counter of the guest's work, when this CPU counts it.
+    counter: Option<GuestCounter>,
+    /// W at the last exit the guest caused.
+    work: u64,
 }
 
 impl KvmVcpu {
@@ -629,6 +697,23 @@ impl KvmVcpu {
     #[must_use]
     pub fn vm(&self) -> &Vm {
         &self.vm
+    }
+
+    /// Makes this CPU count its guest's work with `counter`: from here on [`Vcpu::run`]
+    /// reports W. The counter must have been opened on the thread that runs this CPU,
+    /// and no other guest may run on that thread while the counter is open: it counts
+    /// whatever guest the thread is in.
+    ///
+    /// Call it before the guest first runs, so that W counts from the guest's first
+    /// instruction.
+    pub fn count_work(&mut self, counter: GuestCounter) {
+        self.counter = Some(counter);
+    }
+
+    /// The counter of this CPU's guest work, when it has one.
+    #[must_use]
+    pub fn counter(&self) -> Option<&GuestCounter> {
+        self.counter.as_ref()
     }
 
     /// Starts a guard that ends the run when the guest executes for `limit` of real time
@@ -645,6 +730,20 @@ impl KvmVcpu {
     /// Fails when the host refuses the signal handler or the thread.
     pub fn guard_against_stall(&self, limit: Duration) -> Result<StallGuard, Error> {
         StallGuard::start(Arc::clone(&self.progress), limit)
+    }
+
+    /// Opens KVM's own statistics of this CPU: how often the guest was left, and why.
+    ///
+    /// # Errors
+    ///
+    /// Fails when this kernel has no such statistics (before Linux 5.14), or refuses.
+    pub fn stats(&self) -> Result<VcpuStats, Error> {
+        if check_extension(&self.vm.fd, sys::KVM_CAP_BINARY_STATS_FD)? == 0 {
+            return Err(Error::Missing("report its statistics (needs Linux 5.14)"));
+        }
+        let raw = ioctl(&self.fd, "KVM_GET_STATS_FD", sys::KVM_GET_STATS_FD, 0)?;
+        // SAFETY: the kernel just returned this descriptor to us, and nothing else owns it.
+        VcpuStats::open(unsafe { OwnedFd::from_raw_fd(raw) })
     }
 
     /// The error for a guest its guard gave up on.
@@ -860,7 +959,7 @@ impl KvmVcpu {
 impl Vcpu for KvmVcpu {
     type Error = Error;
 
-    fn run(&mut self) -> Result<Exit<'_>, Error> {
+    fn run(&mut self) -> Result<(u64, Exit<'_>), Error> {
         // A guard gave up on this guest. It stays stopped.
         if self.progress.stalled.load(Ordering::Relaxed) {
             return Err(self.stalled());
@@ -878,7 +977,7 @@ impl Vcpu for KvmVcpu {
                 if self.progress.stalled.load(Ordering::Relaxed) {
                     return Err(self.stalled());
                 }
-                return Ok(Exit::Interrupted);
+                return Ok((self.work, Exit::Interrupted));
             }
             return Err(Error::Os { call: "KVM_RUN", source });
         }
@@ -887,7 +986,17 @@ impl Vcpu for KvmVcpu {
         // SAFETY: `run` points at the shared page, which is at least as long as the header
         // (checked in `Vm::new`), and KVM_RUN has returned, so the kernel is not writing it.
         let reason = unsafe { (*run).exit_reason };
-        Ok(match reason {
+        if reason == sys::KVM_EXIT_INTR {
+            return Ok((self.work, Exit::Interrupted));
+        }
+        // The guest caused this exit, at a point its own instructions chose. This is the
+        // one place the counter is read. It is not read above, where the host interrupted
+        // the guest: how far the guest had got by then is the host's timing.
+        if let Some(counter) = &mut self.counter {
+            self.work = counter.read()?;
+        }
+        let work = self.work;
+        let exit = match reason {
             sys::KVM_EXIT_IO => {
                 // SAFETY: as above. The exit reason says that `io` is the member the kernel
                 // filled in.
@@ -945,7 +1054,6 @@ impl Vcpu for KvmVcpu {
             sys::KVM_EXIT_HLT => Exit::Hlt,
             sys::KVM_EXIT_IRQ_WINDOW_OPEN => Exit::InterruptWindow,
             sys::KVM_EXIT_SHUTDOWN => Exit::Shutdown,
-            sys::KVM_EXIT_INTR => Exit::Interrupted,
             sys::KVM_EXIT_FAIL_ENTRY => {
                 // SAFETY: as above, with `fail_entry` the member the kernel filled in.
                 let fail = unsafe { (*run).exit.fail_entry };
@@ -957,7 +1065,12 @@ impl Vcpu for KvmVcpu {
                 Exit::InternalError { suberror: internal.suberror }
             }
             reason => Exit::Unhandled { reason },
-        })
+        };
+        Ok((work, exit))
+    }
+
+    fn work(&self) -> u64 {
+        self.work
     }
 
     fn regs(&self) -> Result<Regs, Error> {

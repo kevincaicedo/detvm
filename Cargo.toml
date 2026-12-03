@@ -16,6 +16,7 @@ detvm-core = { path = "crates/detvm-core" }
 detvm-boot = { path = "crates/detvm-boot" }
 detvm-devices = { path = "crates/detvm-devices" }
 detvm-kvm = { path = "crates/detvm-kvm" }
+detvm-progress = { path = "crates/detvm-progress" }
 
 # System calls for the KVM crate. detvm talks to KVM by hand.
 libc = "0.2"

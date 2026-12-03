@@ -126,3 +126,26 @@ this is. On a stock host `detvm run`, `boot` and `twin` refuse with a message th
 patch. With `--leak host-tsc` they run, the guest reads the host's counter, and the run
 cannot be repeated. The tests and `scripts/cli-checks.sh` find out which kind of host they
 are on, run what can be run there, and say what they left out.
+
+## What else the host has to offer since M4: counters
+
+From milestone M4 the guest's clock follows the guest's work, which the CPU counts in one of
+its performance counters while it is in guest mode. That needs nothing in the kernel beyond
+what Linux has. It does need a real machine:
+
+- **Hardware counters.** A virtual machine usually has none, and neither has the test rig.
+  `detvm host` says `work: counted` or `work: none`. Where it says `none`, a guest runs only
+  with `--clock exits`, the clock of M3.
+- **Leave to use them.** `kernel.perf_event_paranoid` at 1 or lower lets a plain user count
+  a guest's work. Experiment E1 also disturbs a whole core, which needs 0 or lower.
+- **A count that was measured.** Whether a counter is exact belongs to a CPU model, its
+  microcode and the kind of core. `detvm host` says what experiment E1 found on this one, or
+  that nobody has run it. `scripts/e1.sh` runs it.
+
+`scripts/host-check.sh target/release/detvm` reads all of this, and the settings the
+design asks for (the NMI watchdog, `freeze_on_smi`, cores kept free, swap), and says what
+it found. It changes nothing: every line about a setting ends with the command that would.
+
+After a reboot both halves have to be looked at again: the patched modules are gone until
+`host/modules/load.sh` has run, and a microcode update that came with the reboot makes the
+count "not measured" until E1 has run again.

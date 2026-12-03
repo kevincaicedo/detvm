@@ -62,7 +62,8 @@ fn cores() -> Vec<usize> {
 fn run_on(cpu: usize, code: &[u8], counter: Counter, clock: &mut (impl Clock + Send)) -> RunRecord {
     let how = Recording { max_exits: 2_000_000, burst: 1_000, trace: true, checkpoints: true };
     on_cpu(cpu, || {
-        let mut machine = flat_machine(code, Mode::Real, Setup { leak: None, counter })?;
+        let mut machine =
+            flat_machine(code, Mode::Real, Setup { leak: None, counter, work: None })?;
         record_flat_on(&mut machine, how, clock)
     })
     .expect("the guest ran under KVM")
@@ -125,7 +126,7 @@ fn the_guest_gets_all_64_bits_and_rdtscp_gives_the_cpu_number_too() {
         cores()[0],
         &[0x0F, 0x31, 0xF4],
         Counter::Virtual,
-        &mut VirtualClock::with_step(STEP),
+        &mut VirtualClock::on_exits(STEP),
     );
     assert_eq!(record.regs.rax, 0x5678_9abc);
     assert_eq!(record.regs.rdx, 0x1234);
@@ -146,7 +147,7 @@ fn the_guest_gets_all_64_bits_and_rdtscp_gives_the_cpu_number_too() {
         0x0F, 0x01, 0xF9,
         0xF4,
     ];
-    let record = run_on(cores()[0], &code, Counter::Virtual, &mut VirtualClock::with_step(STEP));
+    let record = run_on(cores()[0], &code, Counter::Virtual, &mut VirtualClock::on_exits(STEP));
     assert_eq!(record.stop, Stop::Halted);
     // The write to the guest's own register never came to the monitor: the read of the
     // counter is the first exit.
@@ -222,7 +223,8 @@ fn the_hosts_counter_makes_twin_runs_differ_and_cannot_be_had_by_accident() {
         return;
     }
     let refused = on_cpu(cpu, || {
-        flat_machine(&code, Mode::Real, Setup { leak: None, counter: Counter::Virtual }).map(|_| ())
+        flat_machine(&code, Mode::Real, Setup { leak: None, counter: Counter::Virtual, work: None })
+            .map(|_| ())
     });
     let error = refused.expect_err("stock KVM cannot give the monitor the counter");
     assert!(matches!(error, Error::NoCounterExit), "got: {error}");
@@ -284,7 +286,8 @@ fn e4_what_a_read_of_the_counter_costs() {
     let how = Recording { max_exits: u64::MAX, burst: u64::MAX, trace: false, checkpoints: false };
     let time = |code: &[u8], counter: Counter| {
         on_cpu(cpu, || {
-            let mut machine = flat_machine(code, Mode::Real, Setup { leak: None, counter })?;
+            let mut machine =
+                flat_machine(code, Mode::Real, Setup { leak: None, counter, work: None })?;
             #[allow(clippy::disallowed_methods)] // A measurement, printed and never used.
             let started = Instant::now();
             let record = record_flat_on(&mut machine, how, &mut VirtualClock::new())?;

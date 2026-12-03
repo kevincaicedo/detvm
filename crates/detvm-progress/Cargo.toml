@@ -1,0 +1,19 @@
+[package]
+name = "detvm-progress"
+description = "Counting the work a guest has done, with a hardware counter that runs in guest mode only"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+detvm-core.workspace = true
+
+# The counter is a Linux interface to an x86 CPU. On any other machine the crate still builds,
+# and holds only the interface definitions in `sys`.
+[target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dependencies]
+libc.workspace = true
+
+[lints]
+workspace = true

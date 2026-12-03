@@ -564,8 +564,144 @@ pub const MSR: FlatImage = FlatImage {
     ],
 };
 
+/// The port the [`COUNT`] guest writes to after every round. Nothing listens there. It
+/// stands in for the port a guest will call the monitor on from milestone M6.
+pub const COUNT_PORT: u16 = 0x80;
+
+/// Where the [`COUNT`] guest keeps the buffer of its string instructions: at 2 MiB. The
+/// copy follows the buffer, and the pages it touches follow the copy.
+pub const COUNT_BUFFER: u64 = 0x20_0000;
+
+/// The four numbers the [`COUNT`] guest works by. They follow its code, eight bytes each.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CountWork {
+    /// How many rounds before the guest halts. Zero means: for ever.
+    pub rounds: u64,
+    /// How often the compute loop goes round, per round.
+    pub spins: u64,
+    /// How many bytes the two string instructions each handle. Zero leaves them out.
+    pub length: u64,
+    /// How many pages the guest writes one byte to. Zero leaves the part out.
+    pub pages: u64,
+}
+
+impl CountWork {
+    /// The numbers built into [`COUNT`]: small enough for the 4 MiB a flat guest gets.
+    pub const DEFAULT: Self = Self { rounds: 8, spins: 1000, length: 65536, pages: 64 };
+
+    /// The guest's image with these numbers in place of the built-in ones.
+    #[must_use]
+    pub fn image(&self) -> Vec<u8> {
+        let mut image = COUNT.code.to_vec();
+        for number in [self.rounds, self.spins, self.length, self.pages] {
+            image.extend(number.to_le_bytes());
+        }
+        image
+    }
+
+    /// How many instructions the guest finishes between two calls to the monitor, and
+    /// before the first. Read off the listing: see `guests/count.s`.
+    ///
+    /// The instruction that makes the call is not one of them. The host finishes it, and a
+    /// counter that runs in guest mode only never sees it finish.
+    #[must_use]
+    pub fn instructions_per_round(&self) -> u64 {
+        let strings = if self.length > 0 { 4 } else { 0 };
+        let memory = if self.pages > 0 { 2 + 4 * self.pages } else { 0 };
+        13 + 15 * self.spins + strings + memory
+    }
+
+    /// How many conditional branches the guest finishes between two calls to the monitor.
+    /// Before the first call it is one fewer: the branch that closes a round has not
+    /// happened yet.
+    #[must_use]
+    pub fn branches_per_round(&self) -> u64 {
+        4 + 2 * self.spins + self.pages
+    }
+
+    /// The first address past everything the guest touches: its buffer, the copy, and the
+    /// pages. Guest memory must reach at least this far.
+    #[must_use]
+    pub fn memory_end(&self) -> u64 {
+        (COUNT_BUFFER + 2 * self.length).next_multiple_of(4096) + 4096 * self.pages
+    }
+}
+
+/// The guest of experiment E1: it does the same work round after round, and calls the
+/// monitor on [`COUNT_PORT`] after each. See [`CountWork`] for what a round is and how much
+/// work it comes to, and `guests/count.s` for why each part is there.
+pub const COUNT: FlatImage = FlatImage {
+    name: "count",
+    about: "does the same work round after round and calls the monitor after each (E1)",
+    mode: Mode::Long,
+    #[rustfmt::skip]
+    code: &[
+        0x48, 0x8D, 0x2D, 0x96, 0x00, 0x00, 0x00, // 100000  lea  rbp, [rip + 0x96]    the four numbers
+        0x48, 0xB8, 0x15, 0x7C, 0x4A, 0x7F, 0xB9, // 100007  mov  rax, 0x9e3779b97f4a7c15
+        0x79, 0x37, 0x9E,
+        0x45, 0x31, 0xC9,                         // 100011  xor  r9d, r9d             rounds done
+        // round:
+        0x48, 0x8B, 0x4D, 0x08,                   // 100014  mov  rcx, [rbp + 8]       spins
+        0x48, 0x85, 0xC9,                         // 100018  test rcx, rcx
+        0x74, 0x30,                               // 10001b  jz   0x10004d
+        // spin:
+        0x48, 0x89, 0xC2,                         // 10001d  mov  rdx, rax
+        0x48, 0xC1, 0xE2, 0x0D,                   // 100020  shl  rdx, 13
+        0x48, 0x31, 0xD0,                         // 100024  xor  rax, rdx
+        0x48, 0x89, 0xC2,                         // 100027  mov  rdx, rax
+        0x48, 0xC1, 0xEA, 0x07,                   // 10002a  shr  rdx, 7
+        0x48, 0x31, 0xD0,                         // 10002e  xor  rax, rdx
+        0x48, 0x89, 0xC2,                         // 100031  mov  rdx, rax
+        0x48, 0xC1, 0xE2, 0x11,                   // 100034  shl  rdx, 17
+        0x48, 0x31, 0xD0,                         // 100038  xor  rax, rdx
+        0xA8, 0x01,                               // 10003b  test al, 1
+        0x74, 0x05,                               // 10003d  jz   0x100044
+        0x49, 0x01, 0xC2,                         // 10003f  add  r10, rax
+        0xEB, 0x04,                               // 100042  jmp  0x100048
+        // even:
+        0x49, 0x29, 0xC2,                         // 100044  sub  r10, rax
+        0x90,                                     // 100047  nop
+        // joined:
+        0x48, 0xFF, 0xC9,                         // 100048  dec  rcx
+        0x75, 0xD0,                               // 10004b  jnz  0x10001d
+        // strings:
+        0xBF, 0x00, 0x00, 0x20, 0x00,             // 10004d  mov  edi, 0x200000        the buffer
+        0x48, 0x8B, 0x4D, 0x10,                   // 100052  mov  rcx, [rbp + 16]      length
+        0x48, 0x85, 0xC9,                         // 100056  test rcx, rcx
+        0x74, 0x0D,                               // 100059  jz   0x100068
+        0xF3, 0xAA,                               // 10005b  rep stosb                 fill
+        0x48, 0x8B, 0x4D, 0x10,                   // 10005d  mov  rcx, [rbp + 16]
+        0xBE, 0x00, 0x00, 0x20, 0x00,             // 100061  mov  esi, 0x200000
+        0xF3, 0xA4,                               // 100066  rep movsb                 copy
+        // memory:
+        0x48, 0x8B, 0x4D, 0x18,                   // 100068  mov  rcx, [rbp + 24]      pages
+        0x48, 0x85, 0xC9,                         // 10006c  test rcx, rcx
+        0x74, 0x1C,                               // 10006f  jz   0x10008d
+        0x48, 0x81, 0xC7, 0xFF, 0x0F, 0x00, 0x00, // 100071  add  rdi, 4095
+        0x48, 0x81, 0xE7, 0x00, 0xF0, 0xFF, 0xFF, // 100078  and  rdi, -4096
+        // touch:
+        0x88, 0x07,                               // 10007f  mov  [rdi], al
+        0x48, 0x81, 0xC7, 0x00, 0x10, 0x00, 0x00, // 100081  add  rdi, 4096
+        0x48, 0xFF, 0xC9,                         // 100088  dec  rcx
+        0x75, 0xF2,                               // 10008b  jnz  0x10007f
+        // call:
+        0xE6, 0x80,                               // 10008d  out  0x80, al             exit to the monitor
+        0x49, 0xFF, 0xC1,                         // 10008f  inc  r9
+        0x4C, 0x3B, 0x4D, 0x00,                   // 100092  cmp  r9, [rbp]            rounds
+        0x0F, 0x85, 0x78, 0xFF, 0xFF, 0xFF,       // 100096  jne  0x100014
+        0xF4,                                     // 10009c  hlt
+    ],
+    #[rustfmt::skip]
+    data: &[
+        0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // rounds: 8
+        0xE8, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // spins: 1000
+        0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, // length: 65536
+        0x40, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // pages: 64
+    ],
+};
+
 /// The built-in guests.
-pub const ALL: &[FlatImage] = &[HELLO, TSC, MMIO, HELLO64, CPUID, RAND, MSR];
+pub const ALL: &[FlatImage] = &[HELLO, TSC, MMIO, HELLO64, CPUID, RAND, MSR, COUNT];
 
 /// Looks a built-in guest up by name.
 #[must_use]
@@ -724,6 +860,45 @@ mod tests {
         assert_eq!(msr_read_line(0x10, None), "msr 00000010 fault\n");
         assert_eq!(msr_write_line(0x8b, true), "wrmsr 0000008b ok\n");
         assert_eq!(msr_write_line(0x10, false), "wrmsr 00000010 fault\n");
+    }
+
+    #[test]
+    fn the_count_guest_carries_its_numbers_and_points_at_them() {
+        // `lea rbp, [rip + disp]` counts from the end of the instruction, 7 bytes in, and
+        // must land on the first byte after the code.
+        let code = COUNT.code;
+        let displacement = u32::from_le_bytes([code[3], code[4], code[5], code[6]]) as usize;
+        assert_eq!(7 + displacement, code.len());
+        // The built-in numbers are the ones `CountWork::DEFAULT` names.
+        assert_eq!(CountWork::DEFAULT.image(), COUNT.image());
+        // The call to the monitor, and the halt that ends the last round.
+        assert_eq!(code[0x8d..0x8f], [0xE6, COUNT_PORT as u8]);
+        assert_eq!(code.last(), Some(&0xF4));
+        // The buffer's address is the operand of both `mov`s that load it.
+        let buffer = (COUNT_BUFFER as u32).to_le_bytes();
+        assert_eq!(code[0x4e..0x52], buffer);
+        assert_eq!(code[0x62..0x66], buffer);
+    }
+
+    #[test]
+    fn a_round_of_the_count_guest_is_as_much_work_as_the_listing_says() {
+        let work = CountWork { rounds: 0, spins: 0, length: 0, pages: 0 };
+        // With every part left out a round is the thirteen instructions around the parts,
+        // and four of them are conditional branches.
+        assert_eq!((work.instructions_per_round(), work.branches_per_round()), (13, 4));
+        // One spin is fifteen instructions, and two of them are conditional branches.
+        let work = CountWork { spins: 1, ..work };
+        assert_eq!((work.instructions_per_round(), work.branches_per_round()), (28, 6));
+        // The string part is four instructions whatever its length, and no branch.
+        let work = CountWork { length: 1 << 20, ..work };
+        assert_eq!((work.instructions_per_round(), work.branches_per_round()), (32, 6));
+        // A page is four instructions and one branch, after two instructions of set-up.
+        let work = CountWork { pages: 3, ..work };
+        assert_eq!((work.instructions_per_round(), work.branches_per_round()), (46, 9));
+
+        // The built-in numbers fit in the memory a flat 64-bit guest gets.
+        assert!(CountWork::DEFAULT.memory_end() <= 4 << 20);
+        assert_eq!(CountWork { length: 1, pages: 1, ..work }.memory_end(), COUNT_BUFFER + 8192);
     }
 
     #[test]

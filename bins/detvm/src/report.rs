@@ -63,6 +63,23 @@ fn traces(
             let _ = writeln!(out, "    {name:<6}{mark}{position:>7}  {event}");
         }
     }
+    // The same exit at the same place, after another amount of work: the guest did the same
+    // thing, and the count of its work differs. That is a counter that is not exact, or one
+    // that counts more than the guest.
+    if let (Some(mine), Some(theirs)) =
+        (first.trace.events().get(at), second.trace.events().get(at))
+        && mine.rip == theirs.rip
+        && mine.kind == theirs.kind
+    {
+        let _ = writeln!(
+            out,
+            "  The same exit in both runs, after different amounts of work: w={} and w={}, {} \
+             apart.",
+            mine.work,
+            theirs.work,
+            mine.work.abs_diff(theirs.work)
+        );
+    }
     let _ = writeln!(out, "  Events by kind, run 1 and run {index}:");
     let (mine, theirs) = (kinds(&first.trace), kinds(&second.trace));
     let names: Vec<&str> = mine.keys().chain(theirs.keys()).copied().collect::<Vec<_>>();
@@ -305,6 +322,7 @@ mod tests {
 
     fn out(byte: u8) -> TraceEvent {
         TraceEvent {
+            work: 0,
             rip: 0x100b,
             kind: ExitKind::PortOut { port: 0x3f8, size: 1, data: vec![byte] },
         }
@@ -314,6 +332,7 @@ mod tests {
         Checkpoint {
             exits,
             events,
+            work: 0,
             parts: parts.iter().map(|(name, bytes)| PartHash::of(name, bytes)).collect(),
         }
     }
@@ -335,10 +354,11 @@ mod tests {
                 ));
             }
         }
-        trace.push(TraceEvent { rip: 0x100f, kind: ExitKind::Hlt });
+        trace.push(TraceEvent { work: 0, rip: 0x100f, kind: ExitKind::Hlt });
         RunRecord {
             stop: Stop::Halted,
             exits: text.len() as u64 + 1,
+            work: 0,
             end: checkpoint(text.len() as u64 + 1, trace.len(), &[("cpu", text), ("clock", clock)]),
             end_state: vec![
                 StateBytes::new()
@@ -374,19 +394,19 @@ mod tests {
         assert!(text.contains("The runs agree for their first 4 events, of 7 and 7."), "{text}");
         // Two shared events before, then each run's own from the difference on.
         assert!(
-            text.contains("    both         2  rip=0x100b out port=0x3f8 size=1 data=63"),
+            text.contains("    both         2  w=0 rip=0x100b out port=0x3f8 size=1 data=63"),
             "{text}"
         );
         assert!(
-            text.contains("    both         3  rip=0x100b out port=0x3f8 size=1 data=64"),
+            text.contains("    both         3  w=0 rip=0x100b out port=0x3f8 size=1 data=64"),
             "{text}"
         );
         assert!(
-            text.contains("    run 1 >      4  rip=0x100b out port=0x3f8 size=1 data=58"),
+            text.contains("    run 1 >      4  w=0 rip=0x100b out port=0x3f8 size=1 data=58"),
             "{text}"
         );
         assert!(
-            text.contains("    run 2 >      4  rip=0x100b out port=0x3f8 size=1 data=59"),
+            text.contains("    run 2 >      4  w=0 rip=0x100b out port=0x3f8 size=1 data=59"),
             "{text}"
         );
         assert!(!text.contains("data=62\n"), "an event outside the context was shown: {text}");

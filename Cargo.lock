@@ -63,6 +63,7 @@ dependencies = [
  "detvm-core",
  "detvm-devices",
  "detvm-kvm",
+ "detvm-progress",
 ]
 
 [[package]]
@@ -98,6 +99,15 @@ name = "detvm-kvm"
 version = "0.0.0"
 dependencies = [
  "detvm-boot",
+ "detvm-core",
+ "detvm-progress",
+ "libc",
+]
+
+[[package]]
+name = "detvm-progress"
+version = "0.0.0"
+dependencies = [
  "detvm-core",
  "libc",
 ]

@@ -55,9 +55,14 @@ impl From<&StatePart> for PartHash {
     }
 }
 
-/// Every piece of the machine's state: the CPU's first, then the devices'.
-fn machine_state<V: Vcpu, B: Board>(vcpu: &V, board: &B) -> Result<Vec<StatePart>, V::Error> {
+/// Every piece of the machine's state: the CPU's first, then the clock, then the devices'.
+fn machine_state<V: Vcpu, B: Board, C: Clock>(
+    vcpu: &V,
+    board: &B,
+    clock: &C,
+) -> Result<Vec<StatePart>, V::Error> {
     let mut parts = vcpu.state()?;
+    parts.push(clock.state());
     parts.extend(board.state());
     Ok(parts)
 }
@@ -70,29 +75,32 @@ pub struct Checkpoint {
     /// How many trace events had been recorded: the exits, plus the injected interrupts.
     /// Zero when the run keeps no trace.
     pub events: usize,
-    /// The pieces: the CPU's first, then the devices'.
+    /// W: how much work the guest had done. Zero on a CPU that does not count.
+    pub work: u64,
+    /// The pieces: the CPU's first, then the clock, then the devices'.
     pub parts: Vec<PartHash>,
 }
 
 impl Checkpoint {
-    /// Reads and hashes the state of `vcpu` and `board`.
+    /// Reads and hashes the state of `vcpu`, `clock` and `board`.
     ///
     /// # Errors
     ///
     /// Fails when the host cannot read the CPU's state.
-    pub fn take<V: Vcpu, B: Board>(
+    pub fn take<V: Vcpu, B: Board, C: Clock>(
         vcpu: &V,
         board: &B,
+        clock: &C,
         exits: u64,
         events: usize,
     ) -> Result<Self, V::Error> {
-        Ok(Self::of(&machine_state(vcpu, board)?, exits, events))
+        Ok(Self::of(&machine_state(vcpu, board, clock)?, exits, events, vcpu.work()))
     }
 
     /// The hashes of `parts`, the pieces of a machine's state.
     #[must_use]
-    pub fn of(parts: &[StatePart], exits: u64, events: usize) -> Self {
-        Self { exits, events, parts: parts.iter().map(PartHash::from).collect() }
+    pub fn of(parts: &[StatePart], exits: u64, events: usize, work: u64) -> Self {
+        Self { exits, events, work, parts: parts.iter().map(PartHash::from).collect() }
     }
 
     /// The names of the pieces whose hash is not the same in `other`. A piece that only one
@@ -116,7 +124,7 @@ impl Checkpoint {
 
 impl fmt::Display for Checkpoint {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "exits={} events={}", self.exits, self.events)?;
+        write!(f, "exits={} events={} w={}", self.exits, self.events, self.work)?;
         for part in &self.parts {
             write!(f, "  {}={}", part.name.replace(' ', "-"), short(&part.hash))?;
         }
@@ -131,6 +139,8 @@ pub struct RunRecord {
     pub stop: Stop,
     /// How many exits the guest caused.
     pub exits: u64,
+    /// W at the end: how much work the guest did. Zero on a CPU that does not count.
+    pub work: u64,
     /// Every exit, in order.
     pub trace: Trace,
     /// The state hashes taken along the way.
@@ -167,9 +177,11 @@ impl RunRecord {
         };
         field("stop", self.stop.to_string().as_bytes());
         field("exits", &self.exits.to_le_bytes());
+        field("work", &self.work.to_le_bytes());
         field("trace", self.trace.to_string().as_bytes());
         for checkpoint in self.checkpoints.iter().chain([&self.end]) {
             field("checkpoint", &checkpoint.exits.to_le_bytes());
+            field("checkpoint work", &checkpoint.work.to_le_bytes());
             for part in &checkpoint.parts {
                 field(part.name, &part.hash);
             }
@@ -224,14 +236,15 @@ pub fn record<V: Vcpu, B: Board, C: Clock>(
             break stop;
         }
         if how.checkpoints {
-            checkpoints.push(Checkpoint::take(vcpu, board, exits, trace.len())?);
+            checkpoints.push(Checkpoint::take(vcpu, board, clock, exits, trace.len())?);
         }
     };
-    let end_state = machine_state(vcpu, board)?;
+    let end_state = machine_state(vcpu, board, clock)?;
     Ok(RunRecord {
         stop,
         exits,
-        end: Checkpoint::of(&end_state, exits, trace.len()),
+        work: vcpu.work(),
+        end: Checkpoint::of(&end_state, exits, trace.len(), vcpu.work()),
         end_state,
         checkpoints,
         regs: vcpu.regs()?,
@@ -276,6 +289,16 @@ pub enum Difference {
         /// The second run's count.
         second: u64,
     },
+    /// The guests did different amounts of work, at a checkpoint or at the end, while
+    /// everything else still agreed. The count of guest work is not exact.
+    Work {
+        /// How many exits the guest had caused by then.
+        exits: u64,
+        /// W in the first run.
+        first: u64,
+        /// W in the second run.
+        second: u64,
+    },
     /// A register ended with different values.
     Register {
         /// The register's name.
@@ -317,6 +340,9 @@ impl fmt::Display for Difference {
             }
             Self::Stop { first, second } => write!(f, "stop reason: {first}  vs  {second}"),
             Self::Exits { first, second } => write!(f, "number of exits: {first}  vs  {second}"),
+            Self::Work { exits, first, second } => {
+                write!(f, "guest work after {exits} exits: w={first}  vs  w={second}")
+            }
             Self::Register { name, first, second } => {
                 write!(f, "register {name}: {first:#x}  vs  {second:#x}")
             }
@@ -354,6 +380,8 @@ pub struct CheckpointComparison {
     pub exits: u64,
     /// How many trace events the first run had recorded by then.
     pub events: usize,
+    /// W by then, in the first run and in the second.
+    pub work: (u64, u64),
     /// The pieces of state that differ. Empty when the two machines were in the same state.
     pub differing: Vec<&'static str>,
 }
@@ -370,6 +398,7 @@ pub fn compare_checkpoints(first: &RunRecord, second: &RunRecord) -> Vec<Checkpo
             checkpoint,
             exits: a.exits,
             events: a.events,
+            work: (a.work, b.work),
             differing: a.differing_parts(b),
         })
         .collect()
@@ -382,7 +411,9 @@ pub fn compare_checkpoints(first: &RunRecord, second: &RunRecord) -> Vec<Checkpo
 #[must_use]
 pub fn first_difference(first: &RunRecord, second: &RunRecord) -> Option<Difference> {
     let trace = trace_difference(first, second);
-    let state = compare_checkpoints(first, second).into_iter().find(|c| !c.differing.is_empty());
+    let state = compare_checkpoints(first, second)
+        .into_iter()
+        .find(|c| !c.differing.is_empty() || c.work.0 != c.work.1);
     let traces_part_at = match &trace {
         Some(Difference::Trace { index, .. }) => *index,
         _ => usize::MAX,
@@ -391,6 +422,15 @@ pub fn first_difference(first: &RunRecord, second: &RunRecord) -> Option<Differe
     if let Some(state) = state
         && state.events <= traces_part_at
     {
+        // The work alone, with every piece of state the same: possible only on a clock that
+        // work does not move, and then it is the counter that is off, not the guest.
+        if state.differing.is_empty() {
+            return Some(Difference::Work {
+                exits: state.exits,
+                first: state.work.0,
+                second: state.work.1,
+            });
+        }
         return Some(Difference::State {
             checkpoint: state.checkpoint,
             exits: state.exits,
@@ -406,6 +446,13 @@ pub fn first_difference(first: &RunRecord, second: &RunRecord) -> Option<Differe
     }
     if first.exits != second.exits {
         return Some(Difference::Exits { first: first.exits, second: second.exits });
+    }
+    if first.work != second.work {
+        return Some(Difference::Work {
+            exits: first.exits,
+            first: first.work,
+            second: second.work,
+        });
     }
     for ((name, a), (_, b)) in first.regs.named().into_iter().zip(second.regs.named()) {
         if a != b {
@@ -503,6 +550,7 @@ mod tests {
         Checkpoint {
             exits,
             events,
+            work: 0,
             parts: parts.iter().map(|(name, bytes)| PartHash::of(name, bytes)).collect(),
         }
     }
@@ -510,13 +558,15 @@ mod tests {
     fn a_record() -> RunRecord {
         let mut trace = Trace::new();
         trace.push(TraceEvent {
+            work: 0,
             rip: 0x100b,
             kind: ExitKind::PortOut { port: 0x3f8, size: 1, data: vec![b'a'] },
         });
-        trace.push(TraceEvent { rip: 0x100f, kind: ExitKind::Hlt });
+        trace.push(TraceEvent { work: 0, rip: 0x100f, kind: ExitKind::Hlt });
         RunRecord {
             stop: Stop::Halted,
             exits: 2,
+            work: 0,
             trace,
             checkpoints: vec![checkpoint(1, 1, &[("cpu", b"one"), ("devices", b"a")])],
             end: checkpoint(2, 2, &[("cpu", b"two"), ("devices", b"a")]),
@@ -550,10 +600,11 @@ mod tests {
         let mut b = a_record();
         let mut trace = Trace::new();
         trace.push(TraceEvent {
+            work: 0,
             rip: 0x100b,
             kind: ExitKind::PortOut { port: 0x3f8, size: 1, data: vec![b'b'] },
         });
-        trace.push(TraceEvent { rip: 0x100f, kind: ExitKind::Hlt });
+        trace.push(TraceEvent { work: 0, rip: 0x100f, kind: ExitKind::Hlt });
         b.trace = trace;
         b.console = b"b".to_vec();
         b.regs.rax = 7;
@@ -604,7 +655,7 @@ mod tests {
         b.trace = {
             let mut trace = Trace::new();
             trace.push(a.trace.events()[0].clone());
-            trace.push(TraceEvent { rip: 0x2000, kind: ExitKind::Hlt });
+            trace.push(TraceEvent { work: 0, rip: 0x2000, kind: ExitKind::Hlt });
             trace
         };
         assert!(matches!(first_difference(&a, &b), Some(Difference::State { .. })));
@@ -612,7 +663,7 @@ mod tests {
         // The trace parts at event 0, before the checkpoint: the trace first.
         b.trace = {
             let mut trace = Trace::new();
-            trace.push(TraceEvent { rip: 0x2000, kind: ExitKind::Hlt });
+            trace.push(TraceEvent { work: 0, rip: 0x2000, kind: ExitKind::Hlt });
             trace
         };
         assert!(matches!(first_difference(&a, &b), Some(Difference::Trace { index: 0, .. })));
@@ -749,5 +800,79 @@ mod tests {
             line_diff(&first, &second),
             Some(vec![LineChange::OnlyFirst("moved"), LineChange::OnlySecond("moved")])
         );
+    }
+
+    #[test]
+    fn two_runs_that_differ_in_work_alone_are_told_apart() {
+        // The same exits and the same state, after another amount of work: what a counter
+        // that is not exact looks like on a clock that work does not move.
+        let a = a_record();
+
+        let mut b = a_record();
+        b.checkpoints[0].work = 1;
+        assert_eq!(
+            first_difference(&a, &b),
+            Some(Difference::Work { exits: 1, first: 0, second: 1 })
+        );
+        assert_ne!(a.fingerprint(), b.fingerprint());
+
+        let mut b = a_record();
+        b.work = 7;
+        let difference = first_difference(&a, &b).expect("the runs differ");
+        assert_eq!(difference, Difference::Work { exits: 2, first: 0, second: 7 });
+        assert_eq!(difference.to_string(), "guest work after 2 exits: w=0  vs  w=7");
+        assert_ne!(a.fingerprint(), b.fingerprint());
+
+        // In a trace, W is part of the line.
+        let mut b = a_record();
+        b.trace = {
+            let mut trace = Trace::new();
+            trace.push(TraceEvent { work: 3, ..a.trace.events()[0].clone() });
+            trace.push(a.trace.events()[1].clone());
+            trace
+        };
+        assert!(matches!(first_difference(&a, &b), Some(Difference::Trace { index: 0, .. })));
+    }
+
+    #[test]
+    fn a_recording_carries_the_work_and_the_clock() {
+        use crate::clock::VirtualClock;
+        use crate::work::Pace;
+
+        let steps = vec![
+            Step::Work(8),
+            Step::exit(0x100b, ExitKind::PortOut { port: COM1, size: 1, data: vec![b'a'] }),
+            Step::Work(8),
+            Step::exit(0x100b, ExitKind::PortOut { port: COM1, size: 1, data: vec![b'b'] }),
+            Step::Work(4),
+            Step::exit(0x100f, ExitKind::Hlt),
+        ];
+        let how = Recording { max_exits: 100, burst: 1, trace: true, checkpoints: true };
+        let run = |steps: Vec<Step>| {
+            let mut clock = VirtualClock::on_work(Pace::new(1, 4), 100);
+            record(&mut ScriptedVcpu::new(steps), &mut FirstBoard::new(), &mut clock, how, |_| {})
+                .expect("the script is long enough")
+        };
+        let first = run(steps.clone());
+        assert_eq!(first.work, 20);
+        assert_eq!(first.checkpoints.iter().map(|c| c.work).collect::<Vec<_>>(), [8, 16]);
+        assert_eq!(first.end.work, 20);
+        assert!(first.end.parts.iter().any(|part| part.name == "virtual clock"));
+        assert_eq!(
+            first.checkpoints[0].to_string().split("  ").next(),
+            Some("exits=1 events=1 w=8")
+        );
+
+        // One unit of work more before the second exit: too little to move the clock's
+        // time, and still another state.
+        let mut other = steps;
+        other[2] = Step::Work(9);
+        let second = run(other);
+        let difference = first_difference(&first, &second).expect("the runs differ");
+        assert!(
+            matches!(difference, Difference::Trace { index: 1, .. }),
+            "the first event after the extra work should differ, got: {difference}"
+        );
+        assert_eq!(first.checkpoints[1].differing_parts(&second.checkpoints[1]), ["virtual clock"]);
     }
 }

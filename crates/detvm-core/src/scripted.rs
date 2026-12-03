@@ -16,6 +16,8 @@ pub enum Step {
     Exit(TraceEvent),
     /// The host interrupts the run. Nothing happens in the guest.
     Interrupted,
+    /// The guest does this much work before its next exit. This is not an exit.
+    Work(u64),
     /// The guest turns its interrupts on or off before its next exit. This is not an exit:
     /// the CPU goes straight on to the next step.
     Interrupts {
@@ -25,10 +27,11 @@ pub enum Step {
 }
 
 impl Step {
-    /// The guest causes `kind` with the instruction pointer at `rip`.
+    /// The guest causes `kind` with the instruction pointer at `rip`, having done no work
+    /// since its last exit unless a [`Step::Work`] comes before.
     #[must_use]
     pub fn exit(rip: u64, kind: ExitKind) -> Self {
-        Self::Exit(TraceEvent { rip, kind })
+        Self::Exit(TraceEvent { work: 0, rip, kind })
     }
 }
 
@@ -43,6 +46,11 @@ pub struct ScriptEnded;
 pub struct ScriptedVcpu {
     steps: VecDeque<Step>,
     rip: u64,
+    /// W at the last exit.
+    work: u64,
+    /// Work the guest has done since, which the monitor learns of at the next exit and not
+    /// before.
+    work_since: u64,
     /// Plays the part of the memory a real CPU shares with the monitor.
     shared: Vec<u8>,
     /// The same, for the answer to a register access.
@@ -77,6 +85,8 @@ impl ScriptedVcpu {
         Self {
             steps: steps.into_iter().collect(),
             rip: 0,
+            work: 0,
+            work_since: 0,
             shared: Vec::new(),
             msr_value: 0,
             msr_fault: 0,
@@ -97,7 +107,8 @@ impl ScriptedVcpu {
     ///
     /// Injections are left out, because they are the monitor's doing and it does them again.
     /// The answers the devices gave to port reads are not replayed either: the devices
-    /// answer again, and a deterministic device gives the same answer.
+    /// answer again, and a deterministic device gives the same answer. Each exit comes after
+    /// the work the trace records for it.
     #[must_use]
     pub fn replay(trace: &Trace) -> Self {
         let exits = trace
@@ -174,20 +185,27 @@ impl ScriptedVcpu {
 impl Vcpu for ScriptedVcpu {
     type Error = ScriptEnded;
 
-    fn run(&mut self) -> Result<Exit<'_>, ScriptEnded> {
+    fn run(&mut self) -> Result<(u64, Exit<'_>), ScriptEnded> {
         self.note_msr_answer();
         self.note_tsc_answer();
         let event = loop {
             match self.steps.pop_front().ok_or(ScriptEnded)? {
-                Step::Interrupted => return Ok(Exit::Interrupted),
+                // The guest may have worked since its last exit. The monitor is not told
+                // how much: that would be the host's timing.
+                Step::Interrupted => return Ok((self.work, Exit::Interrupted)),
                 Step::Interrupts { on } => self.interrupts_on = on,
+                Step::Work(amount) => self.work_since += amount,
                 Step::Exit(event) => break event,
             }
         };
         // The guest ran, so it took whatever interrupt it was holding.
         self.holding_interrupt = false;
         self.rip = event.rip;
-        Ok(match event.kind {
+        // A replayed trace says where W stood at each exit. A script written by hand says
+        // how much was added.
+        self.work = (self.work + self.work_since).max(event.work);
+        self.work_since = 0;
+        let exit = match event.kind {
             ExitKind::PortOut { port, size, data } => {
                 self.shared = data;
                 Exit::PortOut { port, size, data: &self.shared }
@@ -226,7 +244,12 @@ impl Vcpu for ScriptedVcpu {
             ExitKind::Unhandled { reason } => Exit::Unhandled { reason },
             // Not an exit, so it cannot be scripted as one. A script that tries is wrong.
             ExitKind::Injected { .. } => return Err(ScriptEnded),
-        })
+        };
+        Ok((self.work, exit))
+    }
+
+    fn work(&self) -> u64 {
+        self.work
     }
 
     fn regs(&self) -> Result<Regs, ScriptEnded> {

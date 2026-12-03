@@ -38,6 +38,22 @@ if [ "$virtual" -eq 0 ]; then
     echo "      and the checks that need the monitor's clock in the guest are left out."
 fi
 
+# Whether this host can count a guest's work (milestone M4): a real CPU with hardware
+# counters. A virtual machine has none, and neither has the test rig. There every guest runs
+# on the clock of milestone M3, which is moved by exits alone, and the checks of W are left
+# out.
+counted=0
+grep -q '^work: counted' "$work/host" && counted=1
+# Left unquoted where it is used: no words on a host that counts, two on one that cannot.
+clock=""
+if [ "$counted" -eq 0 ]; then
+    clock="--clock exits"
+    echo "note: this host cannot count a guest's work. Every guest here runs with --clock exits,"
+    echo "      and the checks of milestone M4 that need a count are left out."
+fi
+# The clock of milestone M3, asked for by name where a check is about its arithmetic.
+exits="--clock exits"
+
 # check <name> <expected exit status> <command...>
 # Runs the command with its output on the terminal, and also kept in $output.
 check() {
@@ -80,8 +96,8 @@ unsaid() {
 
 # ---- Milestone M0: flat guests ---------------------------------------------------------------
 
-check "hello runs, with its trace" 0 "$detvm" run hello --trace $tsc $cpus
-check "hello is identical over 10 runs" 0 "$detvm" twin hello --runs 10 $tsc $cpus
+check "hello runs, with its trace" 0 "$detvm" run hello --trace $tsc $clock $cpus
+check "hello is identical over 10 runs" 0 "$detvm" twin hello --runs 10 $tsc $clock $cpus
 # Whether the twin runs really were on different cores decides what one later check can show.
 one_core=0
 grep -q 'the only one on offer' "$output" && one_core=1
@@ -90,48 +106,122 @@ grep -q 'the only one on offer' "$output" && one_core=1
 
 if [ "$virtual" -eq 1 ]; then
     # Milestone M0's planted leak, closed: the guest reads the counter and prints it. The
-    # read is the guest's first exit, so the clock stands at one step of 1000.
-    check "the tsc guest reads the monitor's clock" 0 "$detvm" run tsc --trace $cpus
+    # read is the guest's first exit, so the clock stands at one step of 1000. The numbers
+    # of these checks are the exit clock's: on it the guest's own work moves nothing.
+    check "the tsc guest reads the monitor's clock" 0 "$detvm" run tsc --trace $exits $cpus
     said  "the read came to the monitor, and got the clock" 'rip=0x1000 rdtsc value=1000$'
     said  "the run says what its clock read at the end" "^detvm: the guest's clock reads 0\.000006000 s"
-    check "tsc is identical over 10 runs" 0 "$detvm" twin tsc --runs 10 $cpus
+    check "tsc is identical over 10 runs" 0 "$detvm" twin tsc --runs 10 $clock $cpus
     # Two planted leaks. Each must turn the twin check red (status 1).
     check "planted leak: with the host's counter, runs differ" 1 \
-        "$detvm" twin tsc --runs 10 --leak host-tsc $cpus
+        "$detvm" twin tsc --runs 10 --leak host-tsc $clock $cpus
     check "planted leak: with host time in the clock, runs differ" 1 \
-        "$detvm" twin tsc --runs 10 --leak host-time $cpus
+        "$detvm" twin tsc --runs 10 --leak host-time $clock $cpus
     # One more exit before the read, and the guest reads another time: the clock is a count
     # of the guest's own exits.
-    check "another step makes another clock" 0 "$detvm" run tsc --trace --ns-per-exit 250 $cpus
+    check "another step makes another clock" 0 "$detvm" run tsc --trace --ns-per-exit 250 $exits $cpus
     said  "the read got the other clock" 'rip=0x1000 rdtsc value=250$'
 else
     # The same guest shows that the leak is real where nothing closes it.
-    check "with the host's counter, tsc differs between runs" 1 "$detvm" twin tsc --runs 10 $tsc $cpus
+    check "with the host's counter, tsc differs between runs" 1 "$detvm" twin tsc --runs 10 $tsc $clock $cpus
     # And detvm does not pretend: asked for a run it cannot repeat, it refuses (status 2).
-    check "without the patch detvm refuses a run" 2 "$detvm" run tsc $cpus
+    check "without the patch detvm refuses a run" 2 "$detvm" run tsc $clock $cpus
     said  "the refusal names the patch" 'the patch is missing'
-    check "without the patch detvm refuses a twin run" 2 "$detvm" twin hello $cpus
+    check "without the patch detvm refuses a twin run" 2 "$detvm" twin hello $clock $cpus
 fi
-check "a write above memory ends the run" 0 "$detvm" run mmio --trace $tsc $cpus
-check "the mmio guest is identical over 10 runs" 0 "$detvm" twin mmio --runs 10 $tsc $cpus
-check "hello64 runs in long mode" 0 "$detvm" run hello64 --trace $tsc $cpus
+check "a write above memory ends the run" 0 "$detvm" run mmio --trace $tsc $clock $cpus
+check "the mmio guest is identical over 10 runs" 0 "$detvm" twin mmio --runs 10 $tsc $clock $cpus
+check "hello64 runs in long mode" 0 "$detvm" run hello64 --trace $tsc $clock $cpus
 said  "hello64 printed its line" '^hello from long mode$'
-check "hello64 is identical over 10 runs" 0 "$detvm" twin hello64 --runs 10 $tsc $cpus
+check "hello64 is identical over 10 runs" 0 "$detvm" twin hello64 --runs 10 $tsc $clock $cpus
 
 # A guest that never exits cannot be given an interrupt, and until milestone M5 it cannot be
 # stopped at a chosen instruction either. detvm gives up on it after a while of real time
 # and says why (status 2). The guest here is two bytes: a jump to itself.
 printf '\353\376' > "$work/spin"
 check "a guest that spins without an exit is given up on" 2 \
-    "$detvm" run "$work/spin" --stall-seconds 2 $tsc $cpus
+    "$detvm" run "$work/spin" --stall-seconds 2 $tsc $clock $cpus
 said  "detvm says where the guest was spinning" 'without one exit, and was stopped at rip=0x1000'
+
+# ---- Milestone M4: the guest's work, and time that follows it -------------------------------
+
+if [ "$counted" -eq 1 ]; then
+    # W stands in front of every event of a trace. For hello it can be checked by hand against
+    # the listing: five instructions before the first `out`, four from each exit to the next.
+    # The instruction that causes an exit is finished by the host, and is not in the count.
+    check "hello's trace says how much work came before each exit" 0 "$detvm" run hello --trace $tsc $cpus
+    said  "five instructions before the first exit" '^ +0 w=5 rip=0x100b out port=0x3f8 size=1 data=68$'
+    said  "four more before the second" '^ +1 w=9 rip=0x100b out '
+    said  "eighty-nine in all" '^ +21 w=89 rip=0x100f hlt$'
+    # 89 instructions at eight to the nanosecond, and 22 exits at 1000 ns each.
+    said  "the clock is the work at its pace and the exits at theirs" \
+        "^detvm: the guest's clock reads 0\.000022011 s"
+    check "hello counted in conditional branches" 0 "$detvm" run hello --trace --work branches $tsc $cpus
+    said  "one branch before each exit" '^ +21 w=22 rip=0x100f hlt$'
+    check "on the clock of M3 nothing is counted" 0 "$detvm" run hello --trace $exits $tsc $cpus
+    said  "W reads zero" '^ +21 w=0 rip=0x100f hlt$'
+    said  "the clock is the exits alone" "^detvm: the guest's clock reads 0\.000022000 s"
+    check "another pace makes another clock" 0 "$detvm" run hello --pace 1/1 $tsc $cpus
+    said  "a nanosecond an instruction" "^detvm: the guest's clock reads 0\.000022089 s"
+
+    # The guest of experiment E1: a loop around a branch nobody can predict, two long string
+    # instructions, and first writes to pages the host has not handed out yet.
+    check "the count guest is identical over 10 runs" 0 "$detvm" twin count --runs 10 $tsc $cpus
+
+    # The planted leak of M4: the counter also runs while the host works for the guest. It
+    # must turn the twin check red (status 1), and E1 too.
+    check "planted leak: with the host's work in the count, runs differ" 1 \
+        "$detvm" twin hello --leak host-work $tsc $cpus
+    said  "the report says the runs did the same after different work" \
+        '^  The same exit in both runs, after different amounts of work'
+    check "experiment E1 in the small: every round comes to the listing's count" 0 \
+        "$detvm" count --rounds 300 --storm 100000 --neighbour 2000 --forget-every 5 $cpus
+    said  "both counters were exact" '^exact: every round'
+    check "planted leak: E1 with the host's work in the count is not exact" 1 \
+        "$detvm" count --rounds 20 --leak host-work --keep 1 $cpus
+    said  "the experiment says so" '^NOT EXACT'
+else
+    # detvm does not pick another clock by itself: a run that was asked to follow the guest's
+    # work and cannot is refused (status 2), and the refusal names the way out.
+    check "without a counter detvm refuses the clock that needs one" 2 "$detvm" run hello $tsc $cpus
+    said  "the refusal names the other clock" '--clock exits'
+fi
+
+# A run is written down with the machine that made it, and replayed from what was written.
+check "a run is recorded" 0 "$detvm" run hello --out "$work/rec" $tsc $clock $cpus
+if grep -q '^host cpu: .' "$work/rec/run-1.record" && grep -q '^host microcode: .' "$work/rec/run-1.record"; then
+    echo "ok: the record names the CPU and its microcode ($(grep '^host microcode: ' "$work/rec/run-1.record"))"
+else
+    echo "FAILED: the record does not name the CPU and its microcode"
+    failed=1
+fi
+check "the record replays to the same run" 0 "$detvm" replay "$work/rec" $cpus
+said  "the replay says so" '^identical: the replay is the recorded run'
+# A replay on another CPU model or another microcode is refused (status 2). Here the record is
+# edited to say that it came from one.
+for what in microcode cpu; do
+    mkdir "$work/rec-$what"
+    cp "$work/rec"/run-1.* "$work/rec-$what/"
+    sed "s/^host $what: .*/host $what: another/" "$work/rec/run-1.record" > "$work/rec-$what/run-1.record"
+done
+check "a record made with another microcode is refused" 2 "$detvm" replay "$work/rec-microcode" $cpus
+said  "the refusal says why" 'another microcode'
+check "a record made on another CPU model is refused" 2 "$detvm" replay "$work/rec-cpu" $cpus
+said  "the refusal says why" 'another CPU model'
+# And a record that was changed is found out: one W in its trace is not the one that was run.
+mkdir "$work/rec-changed"
+cp "$work/rec"/run-1.* "$work/rec-changed/"
+sed '3s/ w=[0-9]*/ w=123456/' "$work/rec/run-1.trace" > "$work/rec-changed/run-1.trace"
+sed 's/^fingerprint: ..../fingerprint: 0000/' "$work/rec/run-1.record" > "$work/rec-changed/run-1.record"
+check "a replay that differs from its record says where" 1 "$detvm" replay "$work/rec-changed" $cpus
+said  "the first difference is the changed line" '^DIFFERENT: .*the trace, line 2:'
 
 # ---- Milestone M2: the fixed CPU, seen by flat guests ---------------------------------------
 
 check "detvm describes the fixed CPU" 0 "$detvm" cpu
 said  "the description names the microcode register" 'IA32_BIOS_SIGN_ID'
 
-check "the cpuid guest prints what the CPU says about itself" 0 "$detvm" run cpuid $tsc $cpus
+check "the cpuid guest prints what the CPU says about itself" 0 "$detvm" run cpuid $tsc $clock $cpus
 said  "the guest reads the fixed CPU's name" '^80000002 0: 68743331 6e654720 746e4920 52286c65$'
 said  "the clock leaf says 1 GHz" '^00000015 0: 00000001 00000001 3b9aca00 00000000$'
 # An Intel CPU answers a leaf it does not have as its last basic leaf. The fixed CPU's last
@@ -139,9 +229,9 @@ said  "the clock leaf says 1 GHz" '^00000015 0: 00000001 00000001 3b9aca00 00000
 said  "the guest finds no hypervisor" '^40000000 0: 00000000 00000000 00000000 00000000$'
 said  "the leaf for two kinds of core reads zero" '^0000001a 0: 00000000 00000000 00000000 00000000$'
 said  "the last basic leaf is 0x20, as on the real CPU" '^00000000 0: 00000020 756e6547 6c65746e 49656e69$'
-check "the CPU is the same over 4 runs on different cores" 0 "$detvm" twin cpuid --runs 4 $tsc $cpus
+check "the CPU is the same over 4 runs on different cores" 0 "$detvm" twin cpuid --runs 4 $tsc $clock $cpus
 
-check "the msr guest reads the registers" 0 "$detvm" run msr $tsc $cpus
+check "the msr guest reads the registers" 0 "$detvm" run msr $tsc $clock $cpus
 said  "the microcode version is the fixed one" '^msr 0000008b = 0000013300000000$'
 # Read as a register, the counter is the same clock: a small number, since this guest has
 # caused a few dozen exits and no more.
@@ -152,37 +242,37 @@ said  "the clock KVM offers its guests cannot be read" '^msr 4b564d01 fault$'
 said  "a register the guest owns reads without the monitor" '^msr c0000080 = 0000000000000000$'
 said  "the time-stamp counter cannot be written as a register" '^wrmsr 00000010 fault$'
 said  "there is no performance counter" '^rdpmc fault$'
-check "the registers answer the same over 4 runs" 0 "$detvm" twin msr --runs 4 $tsc $cpus
+check "the registers answer the same over 4 runs" 0 "$detvm" twin msr --runs 4 $tsc $clock $cpus
 
-check "the rand guest asks for hardware randomness" 0 "$detvm" run rand $tsc $cpus
+check "the rand guest asks for hardware randomness" 0 "$detvm" run rand $tsc $clock $cpus
 if grep -q 'not an Intel one' "$output"; then
     # AMD's virtualization cannot intercept the two instructions. detvm says so itself.
     echo "note: this host cannot make RDRAND and RDSEED fault. Three checks are left out."
 else
     said  "RDRAND faults" '^rdrand: fault$'
     said  "RDSEED faults" '^rdseed: fault$'
-    check "with no randomness the runs are identical" 0 "$detvm" twin rand --runs 4 $tsc $cpus
+    check "with no randomness the runs are identical" 0 "$detvm" twin rand --runs 4 $tsc $clock $cpus
 fi
 
 # The two planted leaks of M2. Each must turn the twin check red (status 1).
-check "planted leak: with RDRAND back, runs differ" 1 "$detvm" twin rand --leak rdrand $tsc $cpus
+check "planted leak: with RDRAND back, runs differ" 1 "$detvm" twin rand --leak rdrand $tsc $clock $cpus
 said  "the leaking guest printed a random number" 'only: rdrand: [0-9a-f]{8}$'
 if [ "$one_core" -eq 0 ]; then
     check "planted leak: with the host's CPUID, runs on two cores differ" 1 \
-        "$detvm" twin cpuid --leak host-cpuid $tsc $cpus
+        "$detvm" twin cpuid --leak host-cpuid $tsc $clock $cpus
 else
     echo "note: one core on offer. The host's CPUID is the same in every run, so that leak"
     echo "      cannot be shown here. One check is left out."
 fi
 
-# ---- Milestones M1 to M3: Linux -----------------------------------------------------------------
+# ---- Milestones M1 to M4: Linux -----------------------------------------------------------------
 
 if [ -n "$guest" ]; then
     kernel="$guest/vmlinux"
     initrd="$guest/initramfs.cpio"
 
     check "Linux boots, runs a program and halts" 0 \
-        "$detvm" boot --kernel "$kernel" --initrd "$initrd" $tsc $cpus
+        "$detvm" boot --kernel "$kernel" --initrd "$initrd" $tsc $clock $cpus
     said "the kernel printed its banner" 'Linux version [0-9]'
     said "the kernel found no local interrupt controller" 'No local APIC present'
     said "init ran" '^DETVM-GUEST: init is running'
@@ -232,7 +322,7 @@ if [ -n "$guest" ]; then
 
     # With no initramfs the kernel has nothing to run. It panics, and panic=-1 on the command
     # line turns that into a reset. Status 3: the guest ran, and did not end by halting.
-    check "a kernel with no file system panics and resets" 3 "$detvm" boot --kernel "$kernel" $tsc $cpus
+    check "a kernel with no file system panics and resets" 3 "$detvm" boot --kernel "$kernel" $tsc $clock $cpus
     said "the kernel panicked" 'Kernel panic'
     said "detvm saw the reset" '^detvm: the guest ended: reset requested by the guest'
 
@@ -241,7 +331,7 @@ if [ -n "$guest" ]; then
         # line comes late: the kernel has to collect its own randomness first, which it does
         # by reading the counter in a loop until a few ticks have passed.
         check "a kernel given no seed still boots" 0 \
-            "$detvm" boot --kernel "$kernel" --initrd "$initrd" --no-rng-seed $cpus
+            "$detvm" boot --kernel "$kernel" --initrd "$initrd" --no-rng-seed $clock $cpus
         unsaid "without the seed the kernel's random numbers are not ready at the start" \
             '^\[ +0\.000000\] random: crng init done'
     else
@@ -254,7 +344,7 @@ if [ -n "$guest" ]; then
         # An idle guest costs no real time: the clock jumps to the next tick. Ten minutes of
         # sleep are 150,000 ticks, and nothing in between.
         check "a guest that sleeps ten minutes" 0 "$detvm" boot --kernel "$kernel" --initrd "$initrd" \
-            --cmdline "console=ttyS0 noapic tsc=reliable random.trust_cpu=off panic=-1 detvm.sleep=600" $cpus
+            --cmdline "console=ttyS0 noapic tsc=reliable random.trust_cpu=off panic=-1 detvm.sleep=600" $clock $cpus
         said "the guest's clock moved ten minutes" "^detvm: the guest's clock reads 60[0-9]\\.[0-9]* s"
         grep -E '^detvm: the guest.s clock reads' "$output"
 
@@ -262,7 +352,7 @@ if [ -n "$guest" ]; then
         # injected interrupt, the state hash every 100 exits, the registers, the console and
         # all of memory must be the same.
         check "three boots of Linux are identical" 0 \
-            "$detvm" twin --kernel "$kernel" --initrd "$initrd" --runs 3 --out "$work/twin" $cpus
+            "$detvm" twin --kernel "$kernel" --initrd "$initrd" --runs 3 --out "$work/twin" $clock $cpus
         said "the twin check says so" '^identical: 3 runs'
         said "the boots were compared at many points" '^identical: .* [0-9]{3,} state hashes each'
 
@@ -270,7 +360,7 @@ if [ -n "$guest" ]; then
         # a look takes time, and time was the host's.
         check "two boots hashed every 7 exits are identical" 0 \
             "$detvm" twin --kernel "$kernel" --initrd "$initrd" --checkpoint-every 7 \
-            --out "$work/often" $cpus
+            --out "$work/often" $clock $cpus
         if cmp -s "$work/twin/run-1.trace" "$work/often/run-1.trace" \
             && cmp -s "$work/twin/run-1.console" "$work/often/run-1.console"; then
             echo "ok: hashing 14 times as often changed no exit and no byte of the console ($(wc -l < "$work/twin/run-1.trace") events)"
@@ -281,7 +371,7 @@ if [ -n "$guest" ]; then
 
         # The seed decides the kernel's random numbers, and nothing else does.
         check "a boot with another seed" 0 \
-            "$detvm" boot --kernel "$kernel" --initrd "$initrd" --seed 1 --out "$work/seed1" $cpus
+            "$detvm" boot --kernel "$kernel" --initrd "$initrd" --seed 1 --out "$work/seed1" $clock $cpus
         for what in boot_id urandom; do
             for run in twin/run-1 twin/run-2 seed1/run-1; do
                 grep "^DETVM-GUEST: $what " "$work/$run.console" > "$work/$what-$(basename "$(dirname "$run")")-$(basename "$run")"
@@ -299,10 +389,10 @@ if [ -n "$guest" ]; then
 
         # The planted leaks, on the whole kernel. Each must turn the twin check red.
         check "planted leak: with host time in the clock, two boots differ" 1 \
-            "$detvm" twin --kernel "$kernel" --initrd "$initrd" --leak host-time $cpus
+            "$detvm" twin --kernel "$kernel" --initrd "$initrd" --leak host-time $clock $cpus
         said "the report says where the boots part" '^The runs agree for their first [0-9]+ events'
         check "planted leak: with the host's counter, two boots differ" 1 \
-            "$detvm" twin --kernel "$kernel" --initrd "$initrd" --leak host-tsc $cpus
+            "$detvm" twin --kernel "$kernel" --initrd "$initrd" --leak host-tsc $clock $cpus
 
         # Both boots, on their two cores, saw the same CPU: /proc/cpuinfo and every CPUID leaf.
         for run in 1 2; do
@@ -316,10 +406,42 @@ if [ -n "$guest" ]; then
             diff "$work/cpu-1" "$work/cpu-2" | head -20
             failed=1
         fi
+
+        # A boot is replayed from its record: the kernel, the initramfs, the seed and the
+        # clock are the ones the record names.
+        check "a boot replays from its record" 0 "$detvm" replay "$work/twin" --run 2 $cpus
+        said  "the replay is the recorded boot" '^identical: the replay is the recorded run'
+
+        if [ "$counted" -eq 1 ]; then
+            # The goal of milestone M4. The three boots above ran on the clock that follows
+            # the guest's work. Every event of their traces carries W, and the traces are
+            # the same: W was the same at every exit.
+            unmarked="$(grep -c -v -E '^ *[0-9]+ w=[0-9]+ rip=' "$work/twin/run-1.trace")"
+            last="$(tail -n 1 "$work/twin/run-1.trace" | sed 's/.* w=\([0-9]*\) .*/\1/')"
+            if [ "$unmarked" -eq 0 ] && [ "${last:-0}" -gt 1000000 ] \
+                && cmp -s "$work/twin/run-1.trace" "$work/twin/run-2.trace" \
+                && cmp -s "$work/twin/run-1.trace" "$work/twin/run-3.trace"; then
+                echo "ok: W is the same at every exit of three boots (w=$last at the end, $(wc -l < "$work/twin/run-1.trace") events)"
+            else
+                echo "FAILED: the boots do not agree on W at every exit"
+                failed=1
+            fi
+            # The same on the clock of M3, with W recorded and not used. There time does not
+            # depend on W, so a count that differed would show as itself: the same exits
+            # after different work.
+            check "three boots on the exit clock agree on W at every exit" 0 \
+                "$detvm" twin --kernel "$kernel" --initrd "$initrd" --runs 3 \
+                $exits --work instructions $cpus
+            check "three boots counted in conditional branches are identical" 0 \
+                "$detvm" twin --kernel "$kernel" --initrd "$initrd" --runs 3 --work branches $cpus
+            check "planted leak: with the host's work in the count, two boots differ" 1 \
+                "$detvm" twin --kernel "$kernel" --initrd "$initrd" --leak host-work $cpus
+            said "the boots part at the first exit" '^The runs agree for their first 0 events'
+        fi
     else
         # On the host's counter two boots differ, as they did before M3.
         check "with the host's counter, two boots differ" 1 \
-            "$detvm" twin --kernel "$kernel" --initrd "$initrd" --out "$work/twin" $tsc $cpus
+            "$detvm" twin --kernel "$kernel" --initrd "$initrd" --out "$work/twin" $tsc $clock $cpus
         said "the report counts the events the boots share" '^The runs agree for their first [0-9]+ events'
         # Both boots still saw the same CPU: /proc/cpuinfo and every CPUID leaf.
         for run in 1 2; do

@@ -20,6 +20,8 @@
 
 pub mod sys;
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod count;
 mod leaky_clock;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod linux;
@@ -27,7 +29,11 @@ mod linux;
 mod machines;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod stall;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod stats;
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub use count::{CountPlan, CountReport, Tally, WrongRound, count};
 pub use leaky_clock::LeakyClock;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub use linux::{
@@ -36,8 +42,10 @@ pub use linux::{
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub use machines::{
     CHECKPOINT_EVERY, Counter, FLAT_RAM_LEN, FLAT64_RAM_LEN, HostReport, LinuxBoot, Machine, Setup,
-    flat_machine, linux_machine, on_cpu, record_flat, record_flat_on, run_flat, run_flat64,
-    with_memory,
+    Work, flat_machine, flat_machine_with_ram, linux_machine, on_cpu, record_flat, record_flat_on,
+    run_flat, run_flat64, with_memory,
 };
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub use stall::StallGuard;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub use stats::{HostExits, VcpuStats};

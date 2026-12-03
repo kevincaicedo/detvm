@@ -86,9 +86,10 @@ enum Next {
 ///    CPU and the guest can take an interrupt, the interrupt is injected. If the guest cannot,
 ///    the CPU is asked to exit as soon as it can.
 /// 2. **Run.** The guest executes until its next exit.
-/// 3. **Count.** The clock is told of the exit, and the board catches up again. With a
-///    virtual clock this is the only way time moves while the guest is busy, so the time at
-///    every exit follows from the exits before it.
+/// 3. **Count.** The CPU says how much work the guest has done, and the clock is told of
+///    that and of the exit. Then the board catches up again. With a virtual clock this is
+///    the only way time moves while the guest is busy, so the time at every exit follows
+///    from the guest's own past.
 /// 4. **Handle.** Port accesses go to the board, and so do accesses to addresses that no
 ///    memory backs and to model-specific registers the host leaves to us. A read of the
 ///    time-stamp counter is answered from the clock. A halt jumps to the next thing that can
@@ -97,7 +98,8 @@ enum Next {
 /// Every exit and every injection is added to `trace`.
 ///
 /// The loop reads no clock but `clock`, and decides nothing by anything else. A host signal
-/// that interrupts the CPU is not counted and changes nothing.
+/// that interrupts the CPU is not counted and changes nothing: the clock is not told, and the
+/// work the guest did up to that moment is not looked at before its next exit.
 ///
 /// The budget counts exits, which the guest's own instructions decide. Returning
 /// [`Stop::ExitLimit`] loses nothing: call `run` again to go on. A guest that spins without
@@ -140,13 +142,13 @@ pub fn run_counted<V: Vcpu, B: Board, C: Clock>(
         board.advance(clock.now_ns());
         deliver_interrupt(vcpu, board, trace)?;
 
-        let exit = vcpu.run()?;
+        let (work, exit) = vcpu.run()?;
         // The time at which this exit is handled. A host interruption is no exit of the
         // guest's, so it does not move the clock.
         let now_ns = if matches!(exit, Exit::Interrupted) {
             clock.now_ns()
         } else {
-            clock.exit_taken();
+            clock.exit_taken(work);
             let now_ns = clock.now_ns();
             board.advance(now_ns);
             now_ns
@@ -288,7 +290,7 @@ fn tsc(now_ns: u64) -> u64 {
 fn record<V: Vcpu>(vcpu: &V, trace: &mut Trace, kind: ExitKind) -> Result<(), V::Error> {
     if trace.is_recording() {
         let rip = vcpu.regs()?.rip;
-        trace.push(TraceEvent { rip, kind });
+        trace.push(TraceEvent { work: vcpu.work(), rip, kind });
     } else {
         trace.count(&kind);
     }
@@ -308,6 +310,7 @@ mod tests {
     use crate::devices::{COM1, FirstBoard, PortIo};
     use crate::msr;
     use crate::scripted::{ScriptEnded, ScriptedVcpu, Step};
+    use crate::work::Pace;
 
     fn out(rip: u64, port: u16, data: &[u8]) -> Step {
         Step::exit(rip, ExitKind::PortOut { port, size: 1, data: data.to_vec() })
@@ -335,7 +338,7 @@ mod tests {
         assert_eq!(stop, Ok(Stop::Halted));
         assert_eq!(board.console(), b"hi");
         assert_eq!(trace.len(), 3);
-        assert_eq!(trace.events()[2], TraceEvent { rip: 0x100f, kind: ExitKind::Hlt });
+        assert_eq!(trace.events()[2], TraceEvent { work: 0, rip: 0x100f, kind: ExitKind::Hlt });
     }
 
     #[test]
@@ -381,10 +384,13 @@ mod tests {
         );
         assert_eq!(
             trace.events()[1].to_string(),
-            "rip=0x2002 rdmsr index=0x8b value=0x13300000000"
+            "w=0 rip=0x2002 rdmsr index=0x8b value=0x13300000000"
         );
-        assert_eq!(trace.events()[2].to_string(), "rip=0x2004 rdmsr index=0xe7 fault");
-        assert_eq!(trace.events()[3].to_string(), "rip=0x2006 wrmsr index=0xe7 value=0x5 fault");
+        assert_eq!(trace.events()[2].to_string(), "w=0 rip=0x2004 rdmsr index=0xe7 fault");
+        assert_eq!(
+            trace.events()[3].to_string(),
+            "w=0 rip=0x2006 wrmsr index=0xe7 value=0x5 fault"
+        );
     }
 
     #[test]
@@ -814,7 +820,7 @@ mod tests {
         let mut vcpu =
             ScriptedVcpu::new(vec![Step::Interrupts { on: true }, faulting_read(0x2000)]);
         match vcpu.run() {
-            Ok(Exit::MsrRead { mut reply, .. }) => reply.fault(),
+            Ok((_, Exit::MsrRead { mut reply, .. })) => reply.fault(),
             other => panic!("expected a register read, got {other:?}"),
         }
         assert!(!vcpu.ready_for_interrupt());
@@ -826,7 +832,7 @@ mod tests {
         let read = Step::exit(0x2000, ExitKind::MsrRead { index: 0x8b, value: None });
         let mut vcpu = ScriptedVcpu::new(vec![Step::Interrupts { on: true }, read]);
         match vcpu.run() {
-            Ok(Exit::MsrRead { mut reply, .. }) => reply.value(7),
+            Ok((_, Exit::MsrRead { mut reply, .. })) => reply.value(7),
             other => panic!("expected a register read, got {other:?}"),
         }
         assert!(vcpu.ready_for_interrupt());
@@ -880,8 +886,8 @@ mod tests {
             kinds[3],
             ExitKind::MsrRead { index: msr::TIME_STAMP_COUNTER, value: Some(4 * NS_PER_EXIT) }
         );
-        assert_eq!(trace.events()[0].to_string(), "rip=0x1000 rdtsc value=1000");
-        assert_eq!(trace.events()[2].to_string(), "rip=0x1004 rdtscp value=3000");
+        assert_eq!(trace.events()[0].to_string(), "w=0 rip=0x1000 rdtsc value=1000");
+        assert_eq!(trace.events()[2].to_string(), "w=0 rip=0x1004 rdtscp value=3000");
     }
 
     #[test]
@@ -907,7 +913,7 @@ mod tests {
         }
         let mut vcpu = ScriptedVcpu::new(steps);
         let mut board = TimerBoard::new();
-        let mut clock = VirtualClock::with_step(PERIOD / 4);
+        let mut clock = VirtualClock::on_exits(PERIOD / 4);
         let mut trace = Trace::new();
         let stop = run(&mut vcpu, &mut board, &mut clock, &mut trace, 100);
         assert_eq!(stop, Ok(Stop::Halted));
@@ -957,9 +963,9 @@ mod tests {
         assert_eq!(injections(&trace), [1, 4]);
         // Five exits, and two jumps: each from one exit past a tick to the next tick.
         assert_eq!(clock.exits(), 5);
-        assert_eq!(clock.skipped_ns(), (PERIOD - NS_PER_EXIT) + (PERIOD - 2 * NS_PER_EXIT));
+        assert_eq!(clock.warp_ns(), (PERIOD - NS_PER_EXIT) + (PERIOD - 2 * NS_PER_EXIT));
         assert_eq!(clock.now_ns(), 2 * PERIOD + 2 * NS_PER_EXIT);
-        assert_eq!(clock.now_ns(), clock.exits() * NS_PER_EXIT + clock.skipped_ns());
+        assert_eq!(clock.now_ns(), clock.exits() * NS_PER_EXIT + clock.warp_ns());
     }
 
     #[test]
@@ -989,5 +995,167 @@ mod tests {
         assert_eq!(first_trace.events(), second_trace.events());
         // Before the first halt, one tick later, two ticks later.
         assert_eq!(first_times, [NS_PER_EXIT, PERIOD + NS_PER_EXIT, 2 * PERIOD + NS_PER_EXIT]);
+    }
+
+    // ---- Time from W ------------------------------------------------------------------------
+
+    #[test]
+    fn every_event_of_the_trace_says_how_much_work_came_before_it() {
+        let steps = vec![
+            Step::Interrupts { on: true },
+            Step::Work(5),
+            out(0x100b, COM1, b"h"),
+            Step::Work(4),
+            out(0x100b, COM1, b"i"),
+            // Nothing between these two exits: the second comes after the same work.
+            read_tsc(0x100c),
+            Step::Work(4),
+            Step::Interrupts { on: false },
+            hlt(0x100f),
+        ];
+        let mut vcpu = ScriptedVcpu::new(steps);
+        let mut board = TimerBoard::new();
+        board.pending = true;
+        board.next_ns = None;
+        let mut trace = Trace::new();
+        let stop = run(&mut vcpu, &mut board, &mut ManualClock::new(), &mut trace, 100);
+        assert_eq!(stop, Ok(Stop::Halted));
+
+        let lines: Vec<String> = trace.events().iter().map(ToString::to_string).collect();
+        assert_eq!(
+            lines,
+            [
+                "w=5 rip=0x100b out port=0x3f8 size=1 data=68",
+                // An injection is not an exit. The guest has not run since the exit before
+                // it, so it comes after the same work.
+                "w=5 rip=0x100b inject vector=0x30",
+                "w=9 rip=0x100b out port=0x3f8 size=1 data=69",
+                "w=9 rip=0x100c rdtsc value=0",
+                "w=13 rip=0x100f hlt",
+            ]
+        );
+        assert_eq!(vcpu.work(), 13);
+    }
+
+    #[test]
+    fn the_guests_counter_reads_its_work_and_its_exits() {
+        // A nanosecond for every four instructions, and 1,000 for an exit.
+        let steps = vec![
+            Step::Work(4_000),
+            read_tsc(0x1000),
+            read_tsc(0x1002),
+            Step::Work(8_000),
+            Step::exit(0x1004, ExitKind::MsrRead { index: msr::TIME_STAMP_COUNTER, value: None }),
+            hlt(0x1006),
+        ];
+        let mut vcpu = ScriptedVcpu::new(steps);
+        let mut clock = VirtualClock::on_work(Pace::new(1, 4), 1_000);
+        let stop = run(&mut vcpu, &mut FirstBoard::new(), &mut clock, &mut Trace::off(), 100);
+        assert_eq!(stop, Ok(Stop::Halted));
+        // The first read: 1,000 ns of work and one exit. The second follows with no work
+        // between, and still reads later. The third: 3,000 ns of work and three exits.
+        assert_eq!(vcpu.tsc_answers(), [2_000, 3_000]);
+        assert_eq!(vcpu.msr_answers(), [Some(6_000)]);
+        assert_eq!((clock.work(), clock.exits()), (12_000, 4));
+    }
+
+    /// Runs a guest that computes between its exits on a clock that only work moves, where
+    /// `PERIOD` units of work make one timer period. Returns the trace.
+    fn working_guest_trace(steps: Vec<Step>) -> Trace {
+        let mut vcpu = ScriptedVcpu::new(steps);
+        let mut board = TimerBoard::new();
+        let mut clock = VirtualClock::on_work(Pace::new(1, 1), 0);
+        let mut trace = Trace::new();
+        let stop = run(&mut vcpu, &mut board, &mut clock, &mut trace, 100);
+        assert_eq!(stop, Ok(Stop::Halted));
+        trace
+    }
+
+    #[test]
+    fn a_guest_that_computes_gets_its_tick_at_the_first_exit_after_the_work_is_done() {
+        let trace = working_guest_trace(vec![
+            Step::Interrupts { on: true },
+            Step::Work(PERIOD / 2),
+            out(0x1000, COM1, b"a"),
+            // The tick comes due somewhere in this stretch. Nobody is there to see it: the
+            // guest is delivered its tick at its next exit, late, and at the same exit in
+            // every run. Stopping the guest at the exact point is milestone M5.
+            Step::Work(PERIOD),
+            out(0x1001, COM1, b"b"),
+            Step::Work(10),
+            out(0x1002, COM1, b"c"),
+            Step::Interrupts { on: false },
+            hlt(0x3000),
+        ]);
+        // out a, out b, INJECT, out c, hlt
+        assert_eq!(injections(&trace), [2]);
+        let injected = &trace.events()[2];
+        assert_eq!(injected.work, PERIOD / 2 + PERIOD);
+    }
+
+    #[test]
+    fn exits_alone_bring_no_tick_on_a_clock_that_only_work_moves() {
+        let mut steps = vec![Step::Interrupts { on: true }];
+        steps.extend((0..20).map(|n| out(0x1000 + n, COM1, b".")));
+        steps.extend([Step::Interrupts { on: false }, hlt(0x3000)]);
+        assert_eq!(injections(&working_guest_trace(steps)), [0usize; 0]);
+    }
+
+    #[test]
+    fn a_host_interruption_in_the_middle_of_the_work_changes_nothing() {
+        // The host interrupts the guest halfway through a stretch of work. The guest has
+        // done half the work by then, and the monitor must not learn of it: if it did, the
+        // tick below would be delivered at a point the host chose.
+        let quiet = working_guest_trace(vec![
+            Step::Interrupts { on: true },
+            Step::Work(2 * PERIOD),
+            out(0x1000, COM1, b"a"),
+            Step::Work(10),
+            out(0x1001, COM1, b"b"),
+            Step::Interrupts { on: false },
+            hlt(0x3000),
+        ]);
+        let noisy = working_guest_trace(vec![
+            Step::Interrupts { on: true },
+            Step::Work(PERIOD + 1),
+            Step::Interrupted,
+            Step::Interrupted,
+            Step::Work(PERIOD - 1),
+            out(0x1000, COM1, b"a"),
+            Step::Work(3),
+            Step::Interrupted,
+            Step::Work(7),
+            out(0x1001, COM1, b"b"),
+            Step::Interrupts { on: false },
+            hlt(0x3000),
+        ]);
+        assert_eq!(noisy.events(), quiet.events());
+        // out a, INJECT, out b, hlt: the tick went in at the first exit, in both.
+        assert_eq!(injections(&quiet), [1]);
+    }
+
+    #[test]
+    fn a_replayed_trace_comes_with_the_work_it_was_recorded_with() {
+        let steps = vec![
+            Step::Work(5),
+            out(0x100b, COM1, b"o"),
+            Step::Interrupted,
+            Step::Work(4),
+            out(0x100b, COM1, b"k"),
+            Step::Work(4),
+            hlt(0x100f),
+        ];
+        let record = |mut vcpu: ScriptedVcpu| {
+            let mut clock = VirtualClock::on_work(Pace::new(1, 4), 1_000);
+            let mut trace = Trace::new();
+            let stop = run(&mut vcpu, &mut FirstBoard::new(), &mut clock, &mut trace, 100);
+            assert_eq!(stop, Ok(Stop::Halted));
+            (trace, clock.now_ns())
+        };
+        let (trace, ended_at) = record(ScriptedVcpu::new(steps));
+        let (replayed, replay_ended_at) = record(ScriptedVcpu::replay(&trace));
+        assert_eq!(replayed, trace);
+        assert_eq!(replay_ended_at, ended_at);
+        assert_eq!(trace.events().iter().map(|event| event.work).collect::<Vec<_>>(), [5, 9, 13]);
     }
 }

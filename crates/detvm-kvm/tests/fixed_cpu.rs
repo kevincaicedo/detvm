@@ -35,7 +35,9 @@ fn run_image(
 ) -> (RunRecord, HostReport, Vec<CpuidEntry>) {
     on_cpu(cpu, || {
         let offered = Kvm::open()?.supported_cpuid()?;
-        let setup = Setup { leak, counter: Counter::best_here()? };
+        // These tests are about what the CPU is, not about how far the guest got: nothing
+        // is counted, and the clock is the one that only exits move.
+        let setup = Setup { leak, counter: Counter::best_here()?, work: None };
         let mut machine = flat_machine(&image, mode, setup)?;
         let how = Recording { max_exits: BUDGET, burst: BURST, trace: true, checkpoints: true };
         let record = record_flat(&mut machine, how)?;
@@ -334,6 +336,7 @@ fn a_checkpoint_holds_every_piece_of_the_machine() {
         "floating-point and vector registers",
         "model-specific registers",
         "pending events",
+        "virtual clock",
         "serial port",
     ];
     for checkpoint in &record.checkpoints {
@@ -344,7 +347,10 @@ fn a_checkpoint_holds_every_piece_of_the_machine() {
 
     // The CPU moved on between two checkpoints, and no interrupt was pending at either.
     let (first, second) = (&record.checkpoints[0], &record.checkpoints[1]);
-    assert_eq!(first.differing_parts(second), ["general registers", "serial port"]);
+    assert_eq!(
+        first.differing_parts(second),
+        ["general registers", "virtual clock", "serial port"]
+    );
 }
 
 /// Runs a few bytes of 16-bit code up to their first exit, which must be a read of a
@@ -357,8 +363,8 @@ fn ready_after_a_register_read(code: &[u8], fault: bool) -> bool {
     on_cpu(cores()[0], move || {
         let mut machine = flat_machine(&code, Mode::Real, Setup::best_here()?)?;
         match machine.vcpu.run()? {
-            Exit::MsrRead { mut reply, .. } if fault => reply.fault(),
-            Exit::MsrRead { mut reply, .. } => reply.value(0),
+            (_, Exit::MsrRead { mut reply, .. }) if fault => reply.fault(),
+            (_, Exit::MsrRead { mut reply, .. }) => reply.value(0),
             other => panic!("expected a read of a register, got {other:?}"),
         }
         assert!(machine.vcpu.interrupts_enabled(), "the guest turned interrupts on");

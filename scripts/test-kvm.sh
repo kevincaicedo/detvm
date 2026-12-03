@@ -26,7 +26,7 @@ grep -m1 -o -w -E 'vmx|svm' /proc/cpuinfo
 echo "=== tests"
 cargo test --workspace --release --locked
 
-echo "=== the detvm command"
+echo "=== building the detvm command and the guest"
 cargo build --release --locked -p detvm
 if [ ! -f guest/out/vmlinux ]; then
     echo "guest/out/vmlinux is missing. Build it once with guest/kernel/build.sh (needs Docker)." >&2
@@ -37,13 +37,27 @@ sh guest/initramfs/build.sh
 # checks below still run, and leave out everything that needs the monitor's clock in a guest.
 patched=0
 target/release/detvm host | grep -q '^counter: virtual' && patched=1
+# Whether this machine can count a guest's work: a real CPU with hardware counters. Without
+# them every guest runs on the clock that exits move, and the checks of W are left out.
+counted=0
+target/release/detvm host | grep -q '^work: counted' && counted=1
+
+echo "=== the host's settings"
+# For the record of the run. What the host is set to does not decide whether the checks pass.
+sh scripts/host-check.sh target/release/detvm || true
+
+echo "=== the detvm command"
 sh scripts/cli-checks.sh target/release/detvm guest/out
 
 echo "=== the hostile twin: other cores, and the host under load"
 sh scripts/hostile-twin.sh target/release/detvm guest/out
 
-if [ "$patched" -eq 1 ]; then
+if [ "$patched" -eq 1 ] && [ "$counted" -eq 1 ]; then
     echo "=== all checks passed"
+elif [ "$patched" -eq 1 ]; then
+    echo "=== all checks passed that a host without hardware counters can run."
+    echo "    Guests ran on the clock that exits move, and the checks of the guest's work were"
+    echo "    left out, so this run does not count for a milestone from M4 on."
 else
     echo "=== all checks passed that a host without the detvm patch can run."
     echo "    The checks of time were left out, so this run does not count for a milestone."

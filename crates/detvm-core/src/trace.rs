@@ -122,9 +122,16 @@ impl ExitKind {
     }
 }
 
-/// One exit: where the guest was, and what it did.
+/// One exit: how far the guest had got, where it was, and what it did.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TraceEvent {
+    /// W at the exit: the work the guest had done since the machine was created. The
+    /// instruction that caused the exit is not in it, because the host finishes that one.
+    /// Zero on a CPU that does not count.
+    ///
+    /// It is the first column of a trace. Two runs that do the same things after different
+    /// amounts of work are not the same run, and this is where it shows.
+    pub work: u64,
     /// The instruction pointer the CPU reported at the exit.
     ///
     /// For port I/O this is still the address of the `in` or `out` instruction: the host
@@ -258,7 +265,7 @@ impl fmt::Display for ExitKind {
 
 impl fmt::Display for TraceEvent {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "rip={:#x} {}", self.rip, self.kind)
+        write!(f, "w={} rip={:#x} {}", self.work, self.rip, self.kind)
     }
 }
 

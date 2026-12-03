@@ -5,12 +5,17 @@
 //! model-specific register beyond the allow list, no performance counters, and a time-stamp
 //! counter that reads the monitor's clock. A flat guest of twenty bytes gets it as much as a
 //! kernel does, which is what lets small guests test it.
+//!
+//! A machine can also count its guest's work, W, with a hardware counter of the host. That
+//! counter belongs to the monitor. The guest still has none.
 
 use detvm_boot::cpuid::{self, Leak, Shortfall};
 use detvm_boot::{layout, linux, long_mode};
+use detvm_core::clock::NS_PER_EXIT;
 use detvm_core::guest::{LOAD_ADDR, Mode};
 use detvm_core::twin::PartHash;
-use detvm_core::{FirstBoard, Recording, Regs, RunRecord, VirtualClock, msr};
+use detvm_core::{FirstBoard, Recording, Regs, RunRecord, VirtualClock, WorkUnit, msr};
+use detvm_progress::{GuestCounter, HostCpu, Measured, Scope, measured};
 
 use crate::linux::{Error, Kvm, KvmVcpu, Pmu, Vm, cores_for_guests, pin_to_cpu};
 
@@ -55,6 +60,49 @@ impl Counter {
     }
 }
 
+/// What a machine counts of its guest's work.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Work {
+    /// What is counted.
+    pub unit: WorkUnit,
+    /// Where: in the guest only, or, as a planted leak, in the host too.
+    pub scope: Scope,
+}
+
+impl Work {
+    /// The chosen unit, counted in the guest only.
+    pub const CHOSEN: Self = Self { unit: WorkUnit::CHOSEN, scope: Scope::Guest };
+
+    /// [`Work::CHOSEN`] on a host that can count it, and `None` on one that cannot: a
+    /// virtual machine or an emulator without hardware counters, a CPU whose events detvm
+    /// does not know, or a core that was measured and does not count exactly. For tests,
+    /// which have to run on both kinds of host and say which they found. Call it on the
+    /// thread the guest will run on.
+    #[must_use]
+    pub fn best_here() -> Option<Self> {
+        Self::CHOSEN.counter().ok().map(|_| Self::CHOSEN)
+    }
+
+    /// Opens the counter for the calling thread, on the CPU it is pinned to.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the host cannot count, and when experiment E1 measured this counter on
+    /// this CPU and found it wrong ([`detvm_progress::Error::NotExact`]): a clock that
+    /// follows a count the host can change is the leak this crate exists to close.
+    pub fn counter(self) -> Result<GuestCounter, Error> {
+        let cpu = HostCpu::here().map_err(|source| Error::Os { call: "sched_getcpu", source })?;
+        if let Measured::NotExact(why) = measured(&cpu, self.unit) {
+            return Err(Error::Counter(detvm_progress::Error::NotExact {
+                unit: self.unit.about(),
+                cpu: format!("{}, a core of the {} kind", cpu.model_line(), cpu.core.name()),
+                why,
+            }));
+        }
+        Ok(GuestCounter::open(self.unit, self.scope)?)
+    }
+}
+
 /// What a machine is built with, beyond its guest.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Setup {
@@ -62,16 +110,21 @@ pub struct Setup {
     pub leak: Option<Leak>,
     /// Where the time-stamp counter comes from.
     pub counter: Counter,
+    /// What to count of the guest's work. `None` counts nothing: W then reads zero, and
+    /// only a clock that needs no W can run the guest.
+    pub work: Option<Work>,
 }
 
 impl Setup {
-    /// No planted leak, and the best counter this host can give. See [`Counter::best_here`].
+    /// No planted leak, and the best this host can give: its time-stamp counter from the
+    /// monitor where KVM has the patch, and a count of guest work where the host has
+    /// hardware counters. See [`Counter::best_here`] and [`Work::best_here`].
     ///
     /// # Errors
     ///
     /// As for [`Counter::best_here`].
     pub fn best_here() -> Result<Self, Error> {
-        Ok(Self { leak: None, counter: Counter::best_here()? })
+        Ok(Self { leak: None, counter: Counter::best_here()?, work: Work::best_here() })
     }
 }
 
@@ -100,6 +153,29 @@ pub struct Machine {
     pub host: HostReport,
 }
 
+impl Machine {
+    /// The clock for this machine when nothing else is asked for. On a machine that counts
+    /// its guest's work, the guest's work moves it, at the unit's own pace. On one that
+    /// does not, only exits do: the clock of milestone M3.
+    #[must_use]
+    pub fn clock(&self) -> VirtualClock {
+        match self.vcpu.counter() {
+            Some(counter) => VirtualClock::on_work(counter.unit().pace(), NS_PER_EXIT),
+            None => VirtualClock::on_exits(NS_PER_EXIT),
+        }
+    }
+
+    /// Puts the CPU and its report together, and starts the count of guest work if the
+    /// set-up asks for one. The counter belongs to the calling thread, which is why a
+    /// machine must run on the thread that made it.
+    fn assemble(mut vcpu: KvmVcpu, host: HostReport, setup: Setup) -> Result<Self, Error> {
+        if let Some(work) = setup.work {
+            vcpu.count_work(work.counter()?);
+        }
+        Ok(Self { vcpu, host })
+    }
+}
+
 /// A VM with nothing in it yet, and the rules every detvm machine has: no performance
 /// counters, no model-specific register beyond the allow list, and a time-stamp counter
 /// that the monitor supplies, unless the host's is asked for.
@@ -109,6 +185,9 @@ fn new_vm(kvm: &Kvm, ram_len: usize, counter: Counter) -> Result<(Vm, Pmu), Erro
         vm.take_over_counter()?;
     }
     let pmu = vm.switch_off_pmu()?;
+    // A host that cannot do this still runs guests. Its count of guest work is then open
+    // to the one-instruction difference the call exists to close.
+    vm.keep_pause_in_guest()?;
     let allowed: Vec<u32> = msr::IN_KERNEL.iter().map(|register| register.index).collect();
     vm.deny_msrs_except(&allowed)?;
     Ok((vm, pmu))
@@ -143,6 +222,22 @@ fn describe_cpu(kvm: &Kvm, vcpu: &KvmVcpu, setup: Setup, pmu: Pmu) -> Result<Hos
 /// Fails when the image does not fit, or when KVM fails. [`Error::NoCounterExit`] when the
 /// set-up asks for the virtual counter and the host's KVM has no patch.
 pub fn flat_machine(image: &[u8], mode: Mode, setup: Setup) -> Result<Machine, Error> {
+    flat_machine_with_ram(image, mode, setup, 0)
+}
+
+/// [`flat_machine`] for a 64-bit guest that needs more than [`FLAT64_RAM_LEN`] bytes of
+/// memory: it gets `ram_len`, which the boot page tables must be able to reach (1 GiB). A
+/// 16-bit guest gets [`FLAT_RAM_LEN`] whatever is asked: it cannot address more.
+///
+/// # Errors
+///
+/// As for [`flat_machine`].
+pub fn flat_machine_with_ram(
+    image: &[u8],
+    mode: Mode,
+    setup: Setup,
+    ram_len: usize,
+) -> Result<Machine, Error> {
     let kvm = Kvm::open()?;
     match mode {
         Mode::Real => {
@@ -156,10 +251,10 @@ pub fn flat_machine(image: &[u8], mode: Mode, setup: Setup) -> Result<Machine, E
             let vcpu = vm.into_vcpu()?;
             let host = describe_cpu(&kvm, &vcpu, setup, pmu)?;
             vcpu.start_in_real_mode(LOAD_ADDR)?;
-            Ok(Machine { vcpu, host })
+            Machine::assemble(vcpu, host, setup)
         }
         Mode::Long => {
-            let (vm, pmu) = new_vm(&kvm, FLAT64_RAM_LEN, setup.counter)?;
+            let (vm, pmu) = new_vm(&kvm, ram_len.max(FLAT64_RAM_LEN), setup.counter)?;
             vm.ram().write(layout::HIGH_MEMORY_START, image)?;
             let state = long_mode::set_up(&mut vm.ram()).map_err(linux::BootError::from)?;
             let vcpu = vm.into_vcpu()?;
@@ -171,19 +266,20 @@ pub fn flat_machine(image: &[u8], mode: Mode, setup: Setup) -> Result<Machine, E
                 ..Regs::default()
             };
             vcpu.enter_long_mode(&state, &regs)?;
-            Ok(Machine { vcpu, host })
+            Machine::assemble(vcpu, host, setup)
         }
     }
 }
 
-/// Runs a flat guest's machine on M0's board and the virtual clock, and collects the record,
-/// memory included.
+/// Runs a flat guest's machine on M0's board and the machine's own clock (see
+/// [`Machine::clock`]), and collects the record, memory included.
 ///
 /// # Errors
 ///
 /// Fails when KVM fails.
 pub fn record_flat(machine: &mut Machine, how: Recording) -> Result<RunRecord, Error> {
-    record_flat_on(machine, how, &mut VirtualClock::new())
+    let mut clock = machine.clock();
+    record_flat_on(machine, how, &mut clock)
 }
 
 /// [`record_flat`] on a clock of the caller's choice. A test that plants a leak in the clock
@@ -304,5 +400,5 @@ pub fn linux_machine(boot: &LinuxBoot<'_>) -> Result<Machine, Error> {
     let vcpu = vm.into_vcpu()?;
     let host = describe_cpu(&kvm, &vcpu, boot.setup, pmu)?;
     vcpu.enter_long_mode(&loaded.long_mode, &loaded.regs)?;
-    Ok(Machine { vcpu, host })
+    Machine::assemble(vcpu, host, boot.setup)
 }

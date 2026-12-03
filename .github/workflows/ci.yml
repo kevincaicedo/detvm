@@ -43,7 +43,9 @@ jobs:
       - run: guest/kernel/build.sh
       # The runner's KVM is stock, without the detvm patch. The script finds that out, lets
       # the guests read the host's counter, and leaves out the checks of time. Those run in
-      # the job below.
+      # the job below. The runner is itself a virtual machine and has no hardware counters,
+      # so nothing here counts a guest's work: every guest runs on the clock that exits
+      # move, and the checks of milestone M4 are left out. Those run on the reference box.
       - run: scripts/test-kvm.sh
 
   rig:
@@ -66,7 +68,8 @@ jobs:
       - run: test -f guest/out/vmlinux || guest/kernel/build.sh
       - run: test -f host/out/rig-bzImage || host/rig-kernel/build.sh
       # A whole PC emulated in software, with the patched kernel in it: the one place where
-      # this job can check that two boots of Linux are the same. Slow, and worth it.
+      # this job can check that two boots of Linux are the same. Slow, and worth it. The
+      # emulator has no hardware counters either, so here too the clock is the one of M3.
       - run: scripts/qemu-rig/run.sh
         env:
           RIG_TIMEOUT: 7200
