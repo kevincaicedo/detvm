@@ -1,6 +1,5 @@
 //! The three KVM objects (system, VM, vCPU), guest memory, and the loader for flat guests.
 
-use std::cell::RefCell;
 use std::fmt;
 use std::fs::OpenOptions;
 use std::io;
@@ -15,19 +14,16 @@ use std::time::Duration;
 use detvm_boot::cpuid::CpuidEntry;
 use detvm_boot::linux::BootError;
 use detvm_boot::long_mode::{LongMode, Segment};
-use detvm_boot::{GuestMemory, OutOfRange};
-use detvm_core::{Exit, Memory, MsrReply, Regs, StateBytes, StatePart, Vcpu, msr};
+use detvm_core::{Exit, MsrReply, Regs, StateBytes, StatePart, Vcpu, msr};
 use detvm_progress::{Alarm, Approach, GuestCounter, StopStats, approach};
 
+use crate::ram::{GuestRam, MemoryTracker, SealedMemory};
 use crate::stall::{Progress, StallGuard};
 use crate::stats::VcpuStats;
 use crate::sys;
 
 /// The bit of the APIC base register that switches the local interrupt controller on.
 const APIC_BASE_ENABLE: u64 = 1 << 11;
-
-/// Guest memory is handed to KVM in whole pages.
-const PAGE_LEN: usize = 4096;
 
 /// Three pages of guest address space that Intel CPUs need set aside for KVM's own use. They
 /// must lie below 4 GiB and must not overlap guest memory. This is the address Firecracker
@@ -117,6 +113,12 @@ pub enum Error {
         /// The count it had when the monitor got it back.
         at: u64,
     },
+    /// A CPU's state was asked for, or handed back, at a point where that cannot be done.
+    /// The words say which and why.
+    Unsettled(&'static str),
+    /// The hash of guest memory that is kept up to date page by page is not the hash of
+    /// guest memory: a write went unnoted. See [`crate::with_memory`].
+    StaleMemoryHash,
 }
 
 impl fmt::Display for Error {
@@ -162,6 +164,14 @@ impl fmt::Display for Error {
                 "a guest can be stopped at a chosen count of its work only on a machine that \
                  counts that work",
             ),
+            Self::Unsettled(why) => {
+                write!(f, "the CPU's state cannot be saved or put back here: {why}")
+            }
+            Self::StaleMemoryHash => f.write_str(
+                "the hash of guest memory that is kept page by page is not the hash of guest \
+                 memory: a write to it went unnoted, and no state hash of this run can be \
+                 trusted. This is a bug in detvm",
+            ),
             Self::Missed { target, at } if at == target => write!(
                 f,
                 "the guest was to be stopped after {target} units of work, and the counter's \
@@ -202,7 +212,7 @@ impl From<detvm_progress::Error> for Error {
     }
 }
 
-fn os_error(call: &'static str) -> Error {
+pub(crate) fn os_error(call: &'static str) -> Error {
     Error::Os { call, source: io::Error::last_os_error() }
 }
 
@@ -216,7 +226,12 @@ fn ioctl(fd: &OwnedFd, call: &'static str, request: u32, arg: libc::c_ulong) -> 
 }
 
 /// An `ioctl` whose argument is a structure the kernel reads, writes, or both.
-fn ioctl_with<T>(fd: &OwnedFd, call: &'static str, request: u32, arg: &mut T) -> Result<(), Error> {
+pub(crate) fn ioctl_with<T>(
+    fd: &OwnedFd,
+    call: &'static str,
+    request: u32,
+    arg: &mut T,
+) -> Result<(), Error> {
     assert_eq!(sys::request_size(request), size_of::<T>(), "{call} called with the wrong type");
     // SAFETY: the request number encodes how many bytes the kernel touches behind the
     // pointer, and that is exactly the size of `T` (checked above). `arg` is a live, exclusive
@@ -367,220 +382,6 @@ fn ioctl_cpuid(
     if ret < 0 { Err(os_error(call)) } else { Ok(()) }
 }
 
-/// Guest physical memory: a piece of our own address space that KVM shows to the guest.
-///
-/// The guest can change these bytes at any moment while it runs, so this type never hands out
-/// a reference to them. Reads and writes copy.
-#[derive(Debug)]
-pub struct GuestRam {
-    start: NonNull<u8>,
-    len: usize,
-    /// The pages the monitor itself has written to since the last look, one bit per page,
-    /// while someone is counting: see [`Vm::log_dirty_pages`]. KVM notes the pages the
-    /// guest writes. It cannot see a write made from here, through our own mapping.
-    written: RefCell<Option<Vec<u64>>>,
-}
-
-/// How many pages of guest memory were written to between two looks: see
-/// [`DirtyLog::take`].
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct DirtyPages {
-    /// Pages the guest's own instructions wrote to.
-    pub by_guest: u64,
-    /// Pages the monitor wrote to: a device handing the guest data or an answer.
-    pub by_monitor: u64,
-    /// Pages written to by either. A snapshot has to copy this many.
-    pub either: u64,
-}
-
-impl GuestRam {
-    fn new(len: usize) -> Result<Self, Error> {
-        if len == 0 || !len.is_multiple_of(PAGE_LEN) {
-            return Err(Error::RamLen(len));
-        }
-        // SAFETY: an anonymous private mapping at an address the kernel chooses touches no
-        // memory that exists already. The kernel hands the pages out zeroed, which is what
-        // "fresh memory on every boot" needs.
-        let start = unsafe {
-            libc::mmap(
-                ptr::null_mut(),
-                len,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE,
-                -1,
-                0,
-            )
-        };
-        if start == libc::MAP_FAILED {
-            return Err(os_error("mmap guest memory"));
-        }
-        let start = NonNull::new(start.cast::<u8>())
-            .ok_or(Error::BadRunPage("mmap returned a null address for guest memory"))?;
-        Ok(Self { start, len, written: RefCell::new(None) })
-    }
-
-    /// The size of guest memory in bytes.
-    #[must_use]
-    pub fn len(&self) -> usize {
-        self.len
-    }
-
-    /// Whether guest memory is empty. It never is: creation refuses a size of zero.
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.len == 0
-    }
-
-    /// The offset of `addr` in the mapping, when `len` bytes from there fit.
-    fn offset(&self, addr: u64, len: usize) -> Result<usize, Error> {
-        usize::try_from(addr)
-            .ok()
-            .filter(|start| start.checked_add(len).is_some_and(|end| end <= self.len))
-            .ok_or(Error::OutOfRam { addr, len })
-    }
-
-    /// Copies `bytes` into guest memory at guest physical address `addr`.
-    ///
-    /// # Errors
-    ///
-    /// Fails when the bytes do not fit inside guest memory.
-    pub fn write(&self, addr: u64, bytes: &[u8]) -> Result<(), Error> {
-        let offset = self.offset(addr, bytes.len())?;
-        // SAFETY: `offset + bytes.len()` lies inside the mapping (checked by `offset`), and
-        // `bytes` cannot overlap it because no reference into the mapping ever exists.
-        unsafe {
-            ptr::copy_nonoverlapping(bytes.as_ptr(), self.start.as_ptr().add(offset), bytes.len());
-        }
-        if !bytes.is_empty()
-            && let Some(written) = self.written.borrow_mut().as_mut()
-        {
-            for page in offset / PAGE_LEN..=(offset + bytes.len() - 1) / PAGE_LEN {
-                written[page / 64] |= 1 << (page % 64);
-            }
-        }
-        Ok(())
-    }
-
-    /// Copies guest memory at guest physical address `addr` into `buf`.
-    ///
-    /// # Errors
-    ///
-    /// Fails when the range does not lie inside guest memory.
-    pub fn read(&self, addr: u64, buf: &mut [u8]) -> Result<(), Error> {
-        let offset = self.offset(addr, buf.len())?;
-        // SAFETY: as in `write`, with the copy going the other way.
-        unsafe {
-            ptr::copy_nonoverlapping(self.start.as_ptr().add(offset), buf.as_mut_ptr(), buf.len());
-        }
-        Ok(())
-    }
-
-    /// Hands the pages of a range of guest memory back to the host. The guest's next access
-    /// to one of them leaves the guest, the host finds a fresh page of zeroes for it, and
-    /// the guest carries on. To the guest the range now reads as zeroes.
-    ///
-    /// Experiment E1 uses this to make the host take page faults for a guest on purpose.
-    ///
-    /// # Errors
-    ///
-    /// Fails when the range does not lie inside guest memory or does not start and end on a
-    /// page, or when the kernel refuses.
-    pub fn forget(&self, addr: u64, len: usize) -> Result<(), Error> {
-        let offset = self.offset(addr, len)?;
-        if !offset.is_multiple_of(PAGE_LEN) || !len.is_multiple_of(PAGE_LEN) {
-            return Err(Error::OutOfRam { addr, len });
-        }
-        // SAFETY: the range lies inside our own mapping (checked by `offset`), and no
-        // reference into the mapping ever exists, so no Rust value is changed behind its
-        // owner's back. The guest sees its memory change, which is the point.
-        let ret = unsafe {
-            libc::madvise(self.start.as_ptr().add(offset).cast(), len, libc::MADV_DONTNEED)
-        };
-        if ret != 0 { Err(os_error("madvise guest memory")) } else { Ok(()) }
-    }
-
-    /// A copy of all of guest memory.
-    #[must_use]
-    pub fn to_vec(&self) -> Vec<u8> {
-        let mut copy = vec![0; self.len];
-        // SAFETY: the mapping is `len` bytes long and `copy` is a separate allocation of the
-        // same length.
-        unsafe { ptr::copy_nonoverlapping(self.start.as_ptr(), copy.as_mut_ptr(), self.len) };
-        copy
-    }
-}
-
-/// What a device sees of guest memory: reads and writes that copy, and are refused whole
-/// when they leave it.
-impl Memory for GuestRam {
-    fn read(&self, addr: u64, buf: &mut [u8]) -> bool {
-        GuestRam::read(self, addr, buf).is_ok()
-    }
-
-    fn write(&self, addr: u64, bytes: &[u8]) -> bool {
-        GuestRam::write(self, addr, bytes).is_ok()
-    }
-}
-
-/// Loading writes through a shared reference, like every other write to guest memory.
-impl GuestMemory for &GuestRam {
-    fn size(&self) -> u64 {
-        self.len as u64
-    }
-
-    fn write(&mut self, addr: u64, bytes: &[u8]) -> Result<(), OutOfRange> {
-        GuestRam::write(self, addr, bytes).map_err(|_| OutOfRange { addr, len: bytes.len() as u64 })
-    }
-}
-
-impl Drop for GuestRam {
-    fn drop(&mut self) {
-        // SAFETY: this is the mapping `new` created, and nothing else refers to it. The VM
-        // that used it is gone by now: see the field order of `Vm` and `KvmVcpu`.
-        unsafe { libc::munmap(self.start.as_ptr().cast(), self.len) };
-    }
-}
-
-/// The notes of which pages of a VM's memory were written to: see
-/// [`Vm::log_dirty_pages`]. It can be asked while the CPU is lent out to a run loop, as
-/// long as the guest is not running at that moment.
-#[derive(Debug)]
-pub struct DirtyLog {
-    /// The VM's descriptor, a second time.
-    vm: OwnedFd,
-    ram: Rc<GuestRam>,
-}
-
-impl DirtyLog {
-    /// How many pages were written to since the last call, or since the notes were
-    /// started, and starts them over.
-    ///
-    /// # Errors
-    ///
-    /// Fails when KVM refuses to hand its notes over.
-    pub fn take(&self) -> Result<DirtyPages, Error> {
-        let mut written = self.ram.written.borrow_mut();
-        let Some(by_monitor) = written.as_mut() else {
-            return Err(Error::Missing("the dirty log was never started"));
-        };
-        // One bit per page of the slot, in whole 64-bit words: the size KVM writes.
-        let mut by_guest = vec![0u64; by_monitor.len()];
-        let mut log =
-            sys::kvm_dirty_log { slot: 0, padding: 0, dirty_bitmap: by_guest.as_mut_ptr() as u64 };
-        ioctl_with(&self.vm, "KVM_GET_DIRTY_LOG", sys::KVM_GET_DIRTY_LOG, &mut log)?;
-        let ones = |words: &mut dyn Iterator<Item = u64>| -> u64 {
-            words.map(|word| u64::from(word.count_ones())).sum()
-        };
-        let pages = DirtyPages {
-            by_guest: ones(&mut by_guest.iter().copied()),
-            by_monitor: ones(&mut by_monitor.iter().copied()),
-            either: ones(&mut by_guest.iter().zip(by_monitor.iter()).map(|(a, b)| a | b)),
-        };
-        by_monitor.fill(0);
-        Ok(pages)
-    }
-}
-
 /// A virtual machine: an empty computer with memory and no CPU yet.
 #[derive(Debug)]
 pub struct Vm {
@@ -590,13 +391,16 @@ pub struct Vm {
     /// Shared with the board, whose devices read and write it. Whoever lets go last unmaps
     /// it, and by then the descriptor above is closed either way.
     ram: Rc<GuestRam>,
+    /// The notes of which pages of the memory changed, and the hash of memory that is kept
+    /// up to date with them.
+    memory: MemoryTracker,
     run_len: usize,
     /// How many bytes the floating-point and vector state of a CPU of this VM takes.
     xsave_len: usize,
 }
 
 impl Vm {
-    /// Creates a VM with `ram_len` bytes of memory at guest physical address 0.
+    /// Creates a VM with `ram_len` bytes of memory at guest physical address 0, all zeroes.
     ///
     /// No interrupt controller is created in the kernel. That choice matters later: it is why
     /// a halted guest returns to us instead of sleeping inside the kernel.
@@ -605,6 +409,29 @@ impl Vm {
     ///
     /// Fails when `ram_len` is not a whole number of pages, or when KVM refuses a call.
     pub fn new(kvm: &Kvm, ram_len: usize) -> Result<Self, Error> {
+        Self::over(kvm, GuestRam::new(ram_len)?, None)
+    }
+
+    /// Creates a VM whose memory starts as a copy of `memory`: a branch of the VM the
+    /// sealed memory was taken from. The copy is private. The two VMs share every page
+    /// until one of them writes to it, and neither ever sees the other's writes.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the memory cannot be mapped, or when KVM refuses a call.
+    pub fn branch(kvm: &Kvm, memory: &SealedMemory) -> Result<Self, Error> {
+        Self::over(kvm, GuestRam::copy_of(memory)?, Some(memory))
+    }
+
+    /// A VM over `ram`, which holds what `from` holds, or zeroes.
+    ///
+    /// **Every write to the memory is noted from the first moment**: the slot is registered
+    /// with KVM's dirty logging, and the memory keeps its own list of what the monitor
+    /// writes. The guest cannot tell. KVM takes a page away for writing and gives it back
+    /// at the first write, inside the host. The guest does run about 1% slower, because
+    /// its memory is then mapped in small pages only (measured in milestone M6).
+    fn over(kvm: &Kvm, ram: GuestRam, from: Option<&SealedMemory>) -> Result<Self, Error> {
+        let ram_len = ram.len();
         let run_len = ioctl(&kvm.fd, "KVM_GET_VCPU_MMAP_SIZE", sys::KVM_GET_VCPU_MMAP_SIZE, 0)?;
         let run_len = usize::try_from(run_len)
             .ok()
@@ -617,13 +444,13 @@ impl Vm {
 
         ioctl(&fd, "KVM_SET_TSS_ADDR", sys::KVM_SET_TSS_ADDR, TSS_ADDR)?;
 
-        let ram = Rc::new(GuestRam::new(ram_len)?);
+        let ram = Rc::new(ram);
         let mut region = sys::kvm_userspace_memory_region {
             slot: 0,
-            flags: 0,
+            flags: sys::KVM_MEM_LOG_DIRTY_PAGES,
             guest_phys_addr: 0,
             memory_size: ram_len as u64,
-            userspace_addr: ram.start.as_ptr() as u64,
+            userspace_addr: ram.addr(),
         };
         ioctl_with(
             &fd,
@@ -638,7 +465,10 @@ impl Vm {
             .filter(|len| *len >= XSAVE_LEN && len.is_multiple_of(4))
             .unwrap_or(XSAVE_LEN);
 
-        Ok(Self { fd, ram, run_len, xsave_len })
+        let second =
+            fd.try_clone().map_err(|source| Error::Os { call: "dup the VM descriptor", source })?;
+        let memory = MemoryTracker::new(second, Rc::clone(&ram), from);
+        Ok(Self { fd, ram, memory, run_len, xsave_len })
     }
 
     /// Switches a capability of this VM on.
@@ -692,6 +522,32 @@ impl Vm {
             return Ok(true);
         }
         Ok(false)
+    }
+
+    /// Has KVM say exactly which exception a CPU is waiting to take.
+    ///
+    /// When the monitor refuses a guest's access to a model-specific register, KVM notes a
+    /// general-protection fault for the guest: **pending**, to be delivered when the guest
+    /// is next entered. Asked for the CPU's events, KVM by default calls that fault
+    /// *injected*, a different thing: an exception whose delivery had begun and is to be
+    /// repeated as it was. Handed the answer back, it then delivers the fault without the
+    /// one step a pending fault gets, setting the resume flag in the flags the guest finds
+    /// on its stack. A guest restored at such a point would see one bit that a guest never
+    /// stopped does not. With this capability the two are told apart, and a pending fault
+    /// goes back as pending. Call this before the CPU is created.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Missing`] on a kernel older than 4.20, which cannot. Otherwise fails when
+    /// KVM refuses the call.
+    pub fn tell_pending_exceptions_apart(&self) -> Result<(), Error> {
+        if check_extension(&self.fd, sys::KVM_CAP_EXCEPTION_PAYLOAD)? <= 0 {
+            return Err(Error::Missing(
+                "KVM_CAP_EXCEPTION_PAYLOAD: KVM cannot say whether an exception is pending \
+                 or was being delivered (Linux 4.20 or newer)",
+            ));
+        }
+        self.enable_cap("KVM_ENABLE_CAP(EXCEPTION_PAYLOAD)", sys::KVM_CAP_EXCEPTION_PAYLOAD, 1)
     }
 
     /// Makes sure the guest gets no performance counters.
@@ -778,38 +634,12 @@ impl Vm {
         Rc::clone(&self.ram)
     }
 
-    /// Starts keeping note of every page of guest memory that is written to, by the guest
-    /// or by the monitor. The [`DirtyLog`] that comes back reads the notes.
-    ///
-    /// The guest cannot tell: KVM takes its memory away for writing and gives each page
-    /// back at the first write to it, inside the host. It does run slower, because its
-    /// memory is then mapped in small pages only. This is for experiment E5, and later for
-    /// snapshots.
-    ///
-    /// # Errors
-    ///
-    /// Fails when KVM refuses to change the memory slot.
-    pub fn log_dirty_pages(&self) -> Result<DirtyLog, Error> {
-        let mut region = sys::kvm_userspace_memory_region {
-            slot: 0,
-            flags: sys::KVM_MEM_LOG_DIRTY_PAGES,
-            guest_phys_addr: 0,
-            memory_size: self.ram.len as u64,
-            userspace_addr: self.ram.start.as_ptr() as u64,
-        };
-        ioctl_with(
-            &self.fd,
-            "KVM_SET_USER_MEMORY_REGION",
-            sys::KVM_SET_USER_MEMORY_REGION,
-            &mut region,
-        )?;
-        let words = (self.ram.len / PAGE_LEN).div_ceil(64);
-        *self.ram.written.borrow_mut() = Some(vec![0; words]);
-        let vm = self
-            .fd
-            .try_clone()
-            .map_err(|source| Error::Os { call: "dup the VM descriptor", source })?;
-        Ok(DirtyLog { vm, ram: Rc::clone(&self.ram) })
+    /// The notes of which pages of the VM's memory changed. The handle can be asked while
+    /// the CPU is lent out to a run loop, as long as the guest is not running at that
+    /// moment.
+    #[must_use]
+    pub fn memory(&self) -> MemoryTracker {
+        self.memory.clone()
     }
 
     /// Gives the VM its CPU. detvm guests have exactly one, so the CPU takes the VM with it.
@@ -853,6 +683,9 @@ impl Vm {
             stopper: None,
             refused: false,
             second_tries: 0,
+            work_offset: 0,
+            view: None,
+            waiting: None,
         })
     }
 }
@@ -951,6 +784,75 @@ pub struct KvmVcpu {
     refused: bool,
     /// How many instructions went through at such a second try.
     second_tries: u64,
+    /// What is added to the hardware counter's reading to give W, with wrap-around. Zero
+    /// until a state is put back: the counter cannot be set to a value, so W is the
+    /// counter and a correction.
+    work_offset: u64,
+    /// What the monitor may see of the CPU while it stands at a clean point: see
+    /// [`KvmVcpu::settle`].
+    view: Option<View>,
+    /// An exit the guest's last instruction went on to cause when the monitor had it
+    /// finished ahead of time. The next [`Vcpu::run`] hands it over without entering the
+    /// guest, which is what the kernel would have done.
+    waiting: Option<u32>,
+}
+
+/// What the run loop asks about the CPU between two runs, as the guest's last exit left it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct View {
+    /// See [`Vcpu::ready_for_interrupt`].
+    ready: bool,
+    /// See [`Vcpu::interrupts_enabled`].
+    interrupts_on: bool,
+    /// See [`Vcpu::regs`]. The run loop writes the instruction pointer into the trace
+    /// when it hands the guest an interrupt, and after a port access that pointer is
+    /// still on the instruction. At a clean point the kernel has moved it past.
+    regs: Regs,
+}
+
+/// Everything of a virtual CPU that a snapshot holds: what KVM keeps for the guest, and
+/// what this crate keeps beside it.
+///
+/// It is plain data. It can go to another thread, and into another CPU of the same kind:
+/// one made with the same [`Setup`](crate::Setup), on the same host.
+#[derive(Clone, Debug)]
+pub struct CpuState {
+    mp_state: sys::kvm_mp_state,
+    regs: sys::kvm_regs,
+    sregs: sys::kvm_sregs,
+    /// The floating-point and vector registers, as many words as this VM's `XSAVE` area has.
+    xsave: Vec<u32>,
+    xcrs: sys::kvm_xcrs,
+    debug: sys::kvm_debugregs,
+    /// The registers of [`msr::IN_KERNEL`] that this host has, each with its value.
+    msrs: Vec<(u32, u64)>,
+    events: sys::kvm_vcpu_events,
+    /// W: the work the guest had done.
+    work: u64,
+    view: View,
+}
+
+impl CpuState {
+    /// W: how much work the guest had done when the state was saved.
+    #[must_use]
+    pub fn work(&self) -> u64 {
+        self.work
+    }
+
+    /// Where the guest stood: its instruction pointer.
+    #[must_use]
+    pub fn rip(&self) -> u64 {
+        self.regs.rip
+    }
+
+    /// The state without one of its pieces, which is then left as the CPU has it when the
+    /// state is put back: the general registers. A planted leak, to show that a check of
+    /// a restore catches a piece that was forgotten.
+    #[must_use]
+    pub fn without_general_registers(mut self, now: &Regs) -> Self {
+        self.regs = to_kvm_regs(now);
+        self
+    }
 }
 
 impl KvmVcpu {
@@ -1116,13 +1018,15 @@ impl KvmVcpu {
     fn read_work(&mut self) -> Result<(), Error> {
         if let Some(counter) = &mut self.counter {
             let drift = self.stopper.as_ref().map_or(0, |stopper| stopper.drift);
-            self.seen = counter.read()? + drift;
+            self.seen = counter.read()?.wrapping_add(self.work_offset) + drift;
         }
         Ok(())
     }
 
     /// One `KVM_RUN`, or two: see [`KvmVcpu::second_tries`].
     fn enter(&mut self) -> Result<Left, Error> {
+        // From here on the kernel's own answers describe the CPU again.
+        self.view = None;
         loop {
             // A guard gave up on this guest. It stays stopped.
             if self.progress.stalled.load(Ordering::Relaxed) {
@@ -1241,6 +1145,64 @@ impl KvmVcpu {
         let mut sregs = sys::kvm_sregs::default();
         ioctl_with(&self.fd, "KVM_GET_SREGS", sys::KVM_GET_SREGS, &mut sregs)?;
         Ok(sregs)
+    }
+
+    /// The special registers as a state hash and a snapshot hold them: with the one field
+    /// left out that the CPU does not define.
+    ///
+    /// A segment register loaded with the null selector is one the CPU marks **not
+    /// usable**. Of such a register only the selector and the mark mean anything. The
+    /// CPU's manual calls the rest undefined, and nothing the guest can execute reads it:
+    /// outside 64-bit mode every use of the segment faults, and in 64-bit mode its
+    /// attributes are not consulted.
+    ///
+    /// One of those undefined fields does not survive being put back. KVM sets the
+    /// "accessed" bit in the type of every segment it is handed (`__vmx_set_segment`, for
+    /// the sake of old QEMU versions). In a usable segment the bit is set anyway. In one
+    /// that is not usable the CPU had left the type at 0, and after a restore it reads 1.
+    /// A Linux guest early in its boot has three such segments, and its first restore
+    /// showed the difference in the state hash while the guest did exactly what it had
+    /// done before (milestone M7). So the type of a segment that is not usable is read as
+    /// 0 here, whatever it is.
+    fn defined_sregs(&self) -> Result<sys::kvm_sregs, Error> {
+        let mut sregs = self.sregs()?;
+        let sys::kvm_sregs { cs, ds, es, fs, gs, ss, tr, ldt, .. } = &mut sregs;
+        for segment in [cs, ds, es, fs, gs, ss, tr, ldt] {
+            if segment.unusable != 0 {
+                segment.type_ = 0;
+            }
+        }
+        Ok(sregs)
+    }
+
+    /// The events as a state hash and a snapshot hold them: with nothing in the fields that
+    /// describe an exception when there is none.
+    ///
+    /// KVM reports the number and the error code of the exception it queued last, whether
+    /// or not one is waiting or on its way now (`kvm_vcpu_ioctl_x86_get_vcpu_events`). With
+    /// neither, the two are leftovers, and nothing uses them. They are leftovers of the
+    /// host's doing as much as of the guest's: when a guest's own exception is cut short
+    /// by an exit, a page the host had not mapped yet for one, KVM queues that exception
+    /// to hand it over again, and its number stays behind.
+    ///
+    /// A machine that was put back is mapped differently from one that ran straight
+    /// there, and so the leftovers differed, with every exit and every other piece of
+    /// state the same. That was seen in a virtual machine on the reference box, where KVM
+    /// keeps track of written pages by taking the right to write away: the first restore
+    /// of a Linux guest was red for these two fields alone (milestone M7). On the box
+    /// itself it was not seen in 22,706 restores. So with no exception waiting and none on
+    /// its way, the fields that describe one read as zero here.
+    fn defined_events(&self) -> Result<sys::kvm_vcpu_events, Error> {
+        let mut events = sys::kvm_vcpu_events::default();
+        ioctl_with(&self.fd, "KVM_GET_VCPU_EVENTS", sys::KVM_GET_VCPU_EVENTS, &mut events)?;
+        if events.exception_injected == 0 && events.exception_pending == 0 {
+            events.exception_nr = 0;
+            events.exception_has_error_code = 0;
+            events.exception_error_code = 0;
+            events.exception_has_payload = 0;
+            events.exception_payload = 0;
+        }
+        Ok(events)
     }
 
     /// Writes the special registers.
@@ -1511,10 +1473,277 @@ impl KvmVcpu {
     }
 }
 
+/// How often the kernel is asked to finish an instruction of a guest that is being thrown
+/// away, before the monitor gives up. One instruction can take this many rounds only if it
+/// is a string instruction over more ports than a guest has memory for.
+const DISCARD_ROUNDS: u32 = 1 << 20;
+
+impl KvmVcpu {
+    /// One `KVM_RUN` that does not enter the guest: the kernel finishes what the guest's
+    /// last exit left half done, and comes straight back. Returns the reason of the exit
+    /// that finishing it caused, when it caused one.
+    fn finish_instruction(&mut self) -> Result<Option<u32>, Error> {
+        // SAFETY: the run page is at least as long as its header, and `&mut self` makes
+        // this the only reference into it. The kernel reads this byte at the start of
+        // `KVM_RUN`.
+        unsafe { self.run.as_mut() }.immediate_exit = 1;
+        // SAFETY: KVM_RUN takes no argument. The kernel writes its answer into the run
+        // page, which we mapped for exactly that.
+        let ret = unsafe { libc::ioctl(self.fd.as_raw_fd(), sys::KVM_RUN as libc::Ioctl, 0) };
+        // Read before anything else can change it.
+        let source = io::Error::last_os_error();
+        // SAFETY: as above.
+        unsafe { self.run.as_mut() }.immediate_exit = 0;
+        if ret < 0 {
+            return if source.raw_os_error() == Some(libc::EINTR) {
+                Ok(None)
+            } else {
+                Err(Error::Os { call: "KVM_RUN, to finish an instruction", source })
+            };
+        }
+        Ok(match self.run_header().exit_reason {
+            sys::KVM_EXIT_INTR => None,
+            reason => Some(reason),
+        })
+    }
+
+    /// The general registers as the kernel holds them at this moment. Away from a clean
+    /// point these are what [`Vcpu::regs`] gives. At one, the kernel has finished the
+    /// guest's last instruction, and that one goes on answering as the exit left them.
+    ///
+    /// # Errors
+    ///
+    /// Fails when KVM refuses the call.
+    pub fn regs_now(&self) -> Result<Regs, Error> {
+        let mut regs = sys::kvm_regs::default();
+        ioctl_with(&self.fd, "KVM_GET_REGS", sys::KVM_GET_REGS, &mut regs)?;
+        Ok(from_kvm_regs(&regs))
+    }
+
+    /// Brings the CPU to a **clean point**: a place between two instructions, with nothing
+    /// half done inside the kernel. Returns whether it is at one now.
+    ///
+    /// After most exits it is not. A port access, a read of the time-stamp counter or an
+    /// access to a device's register leaves the guest *before* the instruction is over: the
+    /// monitor's answer sits in the page shared with the kernel, and the kernel takes it
+    /// from there, and moves the guest past the instruction, at the start of the next
+    /// `KVM_RUN`. None of that is in the registers the kernel shows. So before a state is
+    /// read, the kernel is asked to do that part alone: one `KVM_RUN` with the flag that
+    /// says "do not enter the guest".
+    ///
+    /// The guest cannot tell, and a run that settles here is the run that does not: the
+    /// same thing happens a moment earlier, no instruction is executed, and W does not
+    /// move. Two things keep it so. What the run loop asks of the CPU between two runs,
+    /// [`Vcpu::ready_for_interrupt`], [`Vcpu::interrupts_enabled`] and [`Vcpu::regs`], goes
+    /// on being answered as the guest's last exit left it, although the kernel's own
+    /// answer is newer now. The third was found by a run: an interrupt handed over at a
+    /// burst boundary is a line in the trace with the guest's instruction pointer, and in
+    /// one run of six under a database's workload such a line came right after a snapshot,
+    /// three bytes further on than in the run without snapshots (milestone M7). And an instruction that goes on to *another* exit when it is finished, as
+    /// a string of port writes too long for one exit does, is not swallowed: that exit
+    /// waits, the next [`Vcpu::run`] returns it, and until then this answers `false`. Take
+    /// one more exit and ask again.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Unsettled`] when the host took the guest out of the middle of its work, by
+    /// a signal, and it has not been back to a point of its own. Otherwise fails when the
+    /// kernel refuses the call.
+    pub fn settle(&mut self) -> Result<bool, Error> {
+        if self.waiting.is_some() {
+            return Ok(false);
+        }
+        if self.view.is_some() {
+            return Ok(true);
+        }
+        if self.mid_flight {
+            return Err(Error::Unsettled(
+                "the host interrupted the guest, and the guest has not been back to an \
+                 exit or a stop of its own",
+            ));
+        }
+        let view = View {
+            ready: self.ready_for_interrupt(),
+            interrupts_on: self.interrupts_enabled(),
+            regs: self.regs_now()?,
+        };
+        match self.finish_instruction()? {
+            None => {
+                self.view = Some(view);
+                Ok(true)
+            }
+            Some(reason) => {
+                self.waiting = Some(reason);
+                Ok(false)
+            }
+        }
+    }
+
+    /// The CPU's whole state, for a snapshot. The CPU must stand at a clean point:
+    /// [`KvmVcpu::settle`] has answered `true` and the guest has not run since.
+    ///
+    /// The calls are made in the order Firecracker makes them, which its authors found by
+    /// reading what each one does on the kernel's side: whether the CPU runs first, the
+    /// events it has been handed last.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Unsettled`] away from a clean point. Otherwise fails when KVM refuses a
+    /// call.
+    pub fn save(&self) -> Result<CpuState, Error> {
+        let Some(view) = self.view else {
+            return Err(Error::Unsettled("the CPU is not at a clean point: settle it first"));
+        };
+        let mut mp_state = sys::kvm_mp_state::default();
+        ioctl_with(&self.fd, "KVM_GET_MP_STATE", sys::KVM_GET_MP_STATE, &mut mp_state)?;
+        let mut regs = sys::kvm_regs::default();
+        ioctl_with(&self.fd, "KVM_GET_REGS", sys::KVM_GET_REGS, &mut regs)?;
+        let sregs = self.defined_sregs()?;
+        let xsave = self.xsave()?;
+        let mut xcrs = sys::kvm_xcrs::default();
+        ioctl_with(&self.fd, "KVM_GET_XCRS", sys::KVM_GET_XCRS, &mut xcrs)?;
+        let mut debug = sys::kvm_debugregs::default();
+        ioctl_with(&self.fd, "KVM_GET_DEBUGREGS", sys::KVM_GET_DEBUGREGS, &mut debug)?;
+        let indexes: Vec<u32> = msr::IN_KERNEL.iter().map(|register| register.index).collect();
+        let msrs = indexes
+            .iter()
+            .zip(self.msrs(&indexes)?)
+            .filter_map(|(index, value)| value.map(|value| (*index, value)))
+            .collect();
+        let events = self.defined_events()?;
+        Ok(CpuState {
+            mp_state,
+            regs,
+            sregs,
+            xsave,
+            xcrs,
+            debug,
+            msrs,
+            events,
+            work: self.work,
+            view,
+        })
+    }
+
+    /// Puts a saved state back: this CPU becomes the CPU the state was read from, at the
+    /// clean point it stood at, with W where it was. Whatever the CPU was in the middle of
+    /// is given up.
+    ///
+    /// The state may come from this CPU or from another of the same kind. The calls are
+    /// made in Firecracker's order: whether the CPU runs, the general registers, the
+    /// segment and control registers, the vector state and the register that says which
+    /// parts of it are in use, the debug registers, the model-specific registers, and last
+    /// the events the CPU has been handed.
+    ///
+    /// **W goes on from the saved count.** The hardware counter cannot be set to a value,
+    /// so from here on W is the counter and a correction. The alarm that stops the guest
+    /// at a count is set from W each time, and needs none.
+    ///
+    /// # Errors
+    ///
+    /// Fails when KVM refuses a call, or when the instruction this CPU was in the middle
+    /// of does not come to an end.
+    pub fn restore(&mut self, state: &CpuState) -> Result<(), Error> {
+        // What this CPU was in the middle of must not be finished later, on top of the
+        // state that is put back: the kernel would move the restored guest past an
+        // instruction it never executed.
+        let mut rounds = 0;
+        while self.finish_instruction()?.is_some() {
+            rounds += 1;
+            if rounds == DISCARD_ROUNDS {
+                return Err(Error::Unsettled(
+                    "the instruction the CPU was in the middle of does not come to an end",
+                ));
+            }
+        }
+
+        let mut mp_state = state.mp_state;
+        ioctl_with(&self.fd, "KVM_SET_MP_STATE", sys::KVM_SET_MP_STATE, &mut mp_state)?;
+        let mut regs = state.regs;
+        ioctl_with(&self.fd, "KVM_SET_REGS", sys::KVM_SET_REGS, &mut regs)?;
+        self.set_sregs(&state.sregs)?;
+        let mut xsave = state.xsave.clone();
+        if xsave.len() * 4 != self.vm.xsave_len {
+            return Err(Error::Unsettled("the state is of a CPU with another vector state"));
+        }
+        // SAFETY: KVM_SET_XSAVE reads as many bytes as KVM_CAP_XSAVE2 reported for this VM,
+        // or 4096 on a kernel without it. `xsave` is that long (checked above, against the
+        // size `Vm::new` asked for), and lives for the whole call.
+        let ret = unsafe {
+            libc::ioctl(self.fd.as_raw_fd(), sys::KVM_SET_XSAVE as libc::Ioctl, xsave.as_mut_ptr())
+        };
+        if ret < 0 {
+            return Err(os_error("KVM_SET_XSAVE"));
+        }
+        let mut xcrs = state.xcrs;
+        ioctl_with(&self.fd, "KVM_SET_XCRS", sys::KVM_SET_XCRS, &mut xcrs)?;
+        let mut debug = state.debug;
+        ioctl_with(&self.fd, "KVM_SET_DEBUGREGS", sys::KVM_SET_DEBUGREGS, &mut debug)?;
+        self.set_msrs(&state.msrs)?;
+        let mut events = state.events;
+        ioctl_with(&self.fd, "KVM_SET_VCPU_EVENTS", sys::KVM_SET_VCPU_EVENTS, &mut events)?;
+
+        // This crate's own side of the CPU.
+        if let Some(stopper) = &mut self.stopper {
+            stopper.alarm.clear()?;
+            stopper.alarm_at = None;
+            stopper.steps = 0;
+            stopper.drift = 0;
+        }
+        if let Some(counter) = &mut self.counter {
+            self.work_offset = state.work.wrapping_sub(counter.read()?);
+        }
+        self.work = state.work;
+        self.seen = state.work;
+        self.mid_flight = false;
+        self.refused = false;
+        self.waiting = None;
+        self.view = Some(state.view);
+        self.request_interrupt_window(false);
+        Ok(())
+    }
+
+    /// Writes model-specific registers, as the host holds them for the guest.
+    fn set_msrs(&self, registers: &[(u32, u64)]) -> Result<(), Error> {
+        for chunk in registers.chunks(sys::MSRS_FULL_LEN) {
+            let mut list = Box::new(sys::kvm_msrs_full::default());
+            list.header.nmsrs = chunk.len() as u32;
+            for (entry, (index, value)) in list.entries.iter_mut().zip(chunk) {
+                entry.index = *index;
+                entry.data = *value;
+            }
+            assert_eq!(sys::request_size(sys::KVM_SET_MSRS), size_of::<sys::kvm_msrs>());
+            // SAFETY: the kernel reads the header and the `nmsrs` entries after it. `nmsrs`
+            // is at most the length of the array that follows the header, and the two are
+            // laid out back to back, as the build-time checks in `sys` confirm. `list` is
+            // a live reference for the whole call.
+            let written = unsafe {
+                libc::ioctl(
+                    self.fd.as_raw_fd(),
+                    sys::KVM_SET_MSRS as libc::Ioctl,
+                    ptr::from_mut(list.as_mut()),
+                )
+            };
+            // The kernel answers how many it wrote, and stops at the first it refuses.
+            if usize::try_from(written).map_err(|_| os_error("KVM_SET_MSRS"))? != chunk.len() {
+                return Err(Error::Unsettled("the host refused one of the saved registers"));
+            }
+        }
+        Ok(())
+    }
+}
+
 impl Vcpu for KvmVcpu {
     type Error = Error;
 
     fn run(&mut self, stop_at: Option<u64>) -> Result<(u64, Exit<'_>), Error> {
+        // An exit that is already there: see `settle`. The guest has executed nothing
+        // since its last exit, so W is where it was.
+        if let Some(reason) = self.waiting.take() {
+            self.view = None;
+            let work = self.work;
+            return Ok((work, self.exit_of(reason)?));
+        }
         let stop_at = stop_at.filter(|_| self.stopper.is_some());
         let reason = loop {
             // Where the guest stands decides how it runs next: freely with the alarm set,
@@ -1632,13 +1861,22 @@ impl Vcpu for KvmVcpu {
     }
 
     fn regs(&self) -> Result<Regs, Error> {
-        let mut regs = sys::kvm_regs::default();
-        ioctl_with(&self.fd, "KVM_GET_REGS", sys::KVM_GET_REGS, &mut regs)?;
-        Ok(from_kvm_regs(&regs))
+        match self.view {
+            Some(view) => Ok(view.regs),
+            None => self.regs_now(),
+        }
     }
 
     fn state(&self) -> Result<Vec<StatePart>, Error> {
-        let sregs = self.sregs()?;
+        // The guest's memory, as one hash that only the pages changed since the last look
+        // are read for.
+        let memory = StateBytes::new()
+            .name("pages")
+            .u64(self.vm.memory.pages() as u64)
+            .name("hash of every page")
+            .raw(&self.vm.memory.hash()?)
+            .part("memory");
+        let sregs = self.defined_sregs()?;
         let mut special = StateBytes::new();
         for (name, segment) in [
             ("cs", &sregs.cs),
@@ -1722,8 +1960,7 @@ impl Vcpu for KvmVcpu {
             registers = registers.name(register.name).option(value);
         }
 
-        let mut events = sys::kvm_vcpu_events::default();
-        ioctl_with(&self.fd, "KVM_GET_VCPU_EVENTS", sys::KVM_GET_VCPU_EVENTS, &mut events)?;
+        let events = self.defined_events()?;
         let mut pending = StateBytes::new();
         for (name, byte) in [
             ("exception injected", events.exception_injected),
@@ -1755,16 +1992,21 @@ impl Vcpu for KvmVcpu {
             .u64(events.exception_payload);
 
         Ok(vec![
-            self.regs()?.to_part(),
+            // The state is the CPU as it is, at a clean point too.
+            self.regs_now()?.to_part(),
             special.part("segment and control registers"),
             debug_bytes.part("debug registers"),
             vector.part("floating-point and vector registers"),
             registers.part("model-specific registers"),
             pending.part("pending events"),
+            memory,
         ])
     }
 
     fn ready_for_interrupt(&self) -> bool {
+        if let Some(view) = self.view {
+            return view.ready;
+        }
         // KVM's flag describes the CPU at the last exit. One thing can change after that
         // without the CPU running: our own answer to an access to a model-specific register.
         // A fault is turned into an exception by the next KVM_RUN. KVM injects the exception,
@@ -1780,7 +2022,10 @@ impl Vcpu for KvmVcpu {
     }
 
     fn interrupts_enabled(&self) -> bool {
-        self.run_header().if_flag != 0
+        match self.view {
+            Some(view) => view.interrupts_on,
+            None => self.run_header().if_flag != 0,
+        }
     }
 
     fn inject_interrupt(&mut self, vector: u8) -> Result<(), Error> {

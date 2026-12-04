@@ -51,6 +51,16 @@ impl Preemption {
         preemption
     }
 
+    /// Points for `seed` that begin at `work`, where a guest already stands: the first one
+    /// is one gap after it. For a branch of a run, which goes on from a snapshot with a
+    /// seed of its own.
+    #[must_use]
+    pub fn starting_at(seed: Seed, mean_gap: u64, work: u64) -> Self {
+        let mut preemption = Self::new(seed, mean_gap);
+        preemption.next_at = work.saturating_add(preemption.next_at);
+        preemption
+    }
+
     fn gap(&mut self) -> u64 {
         1 + self.stream.below(self.mean_gap.saturating_mul(2) - 1)
     }

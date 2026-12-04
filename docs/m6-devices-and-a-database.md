@@ -1,6 +1,6 @@
 # M6: devices and a database
 
-Written 2026-12-03. What milestone M6 built, how it works, and what running it showed. **Closed 2026-12-03** on the Intel reference box, with one step left for after the next reboot of the box (section 17, check 3). Section 17 goes through the milestone's seven checks one by one.
+Written 2026-12-03. What milestone M6 built, how it works, and what running it showed. **Closed 2026-12-03** on the Intel reference box. The last step, the recorded runs replayed after a reboot of the box, was made the same afternoon (section 17, check 3). Section 17 goes through the milestone's seven checks one by one.
 
 ## 1. What M6 is
 
@@ -329,13 +329,13 @@ The guest's files, each compiled or made a second time to the same bytes: the ke
 |---|---|
 | 1. Redis in the guest serves the seeded workload to the end, and the run's exit code comes from the guest through the DST port | Yes. `0 wrong replies`, three assertions held, and `the guest ended the run with exit code 0`. A test that fails gives the run its exit code too: exit code 1 in the guest, status 4 from `detvm`. And what was acknowledged is on the disk: the server starts again on the image the run left, loads its log, and all 112 keys read back as written. On the host that image is a clean ext4 under `e2fsck`, and `debugfs` reads Redis's log out of it: 123,944 bytes |
 | 2. Twin runs are identical, 100 of 100: the state hash, the disk image, and the trace of every packet through the switch | **Yes, 100 of 100.** `scripts/redis-seeds.sh` with the box quiet: for each seed two runs, and each pair is identical in everything the twin check compares, with the two disk images equal byte for byte under `cmp` and the two lists of packets equal line for line. The quiet hundred was run twice, the second time from the copies of the guest's files that are kept with the records. Seed for seed, both gave the hundred fingerprints of the loaded run of check 3: each seed was run six times to one result |
-| 3. The same with the second run on another core, with the host under load, and after a host reboot | **Yes for the core and the load: 100 of 100,** the first run of each seed on CPU 14 and the second on CPU 0, with 24 busy loops and two loops that copy memory running. In all 328,025 packets, 24,266 stops and 13.2 million exits in the first runs alone. **After a reboot: not done.** See below |
+| 3. The same with the second run on another core, with the host under load, and after a host reboot | **Yes for the core and the load: 100 of 100,** the first run of each seed on CPU 14 and the second on CPU 0, with 24 busy loops and two loops that copy memory running. In all 328,025 packets, 24,266 stops and 13.2 million exits in the first runs alone. **After a reboot: yes,** the same afternoon. See below |
 | 4. Different seeds give different latencies and a different packet order | Yes. Over the hundred seeds: 100 different workloads, 100 different rows of latencies, 100 different orders of packets, 100 different fingerprints. With the seed held and only the devices' seed changed, the workload and its replies stay and the order of packets differs from the third frame on (section 13) |
 | 5. A file written and synced in the guest is in the disk image after the run | Yes. A node writes a line to a file on its disk and syncs. The image the run leaves holds the line, `e2fsck` on the host finds the file system clean, `debugfs` reads the file out of it, and a second boot from that image shows it. The file's date is the guest's: the first of January 2026. The image the disk started from is never written to |
 | 6. E5 and E4 are recorded, and the speed | Yes, section 14. **E5:** 650 pages in 100 ms, 2.5 MiB. **E4:** 52,929 reads of the counter for a second of the guest's time, half of all exits, an eighth of the real time. **Speed:** 1.12 seconds of the guest's time for one of ours, 2.05 with events at exits. 237 stops for a second of the guest's time |
 | 7. Planted leaks: each turns the twin check red | Yes. `--leak disk-host-time` and `--leak net-thread`, each with the report of where the two runs part. Both again on other cores under load |
 
-**The one step that is open: after a reboot of the host.** A reboot puts the stock KVM modules back, loading the patched ones needs root, and after them come E1 and E2 again (M4, M5). M6 was built and closed between two reboots. The hundred quiet seeds were run with `KEEP=.cache/m6-records`, so every one of their runs is on disk as a record: what was run and how, every exit and stop, the state hashes, the console, both journals and the fingerprint. The guest's three files are kept beside the records and the runs were made from those copies, so a later build of the guest takes nothing away from them. After the next reboot, from `detvm/`:
+**After a reboot of the host.** A reboot puts the stock KVM modules back, loading the patched ones needs root, and after them come E1 and E2 again (M4, M5). M6 was built and closed between two reboots. The hundred quiet seeds were run with `KEEP=.cache/m6-records`, so every one of their runs is on disk as a record: what was run and how, every exit and stop, the state hashes, the console, both journals and the fingerprint. The guest's three files are kept beside the records and the runs were made from those copies, so a later build of the guest takes nothing away from them. After the next reboot, from `detvm/`:
 
 ```sh
 sudo host/modules/load.sh
@@ -345,6 +345,8 @@ scripts/redis-replay.sh target/release/detvm .cache/m6-records
 ```
 
 The last line runs each recorded run again and must end with `=== redis-replay: every replay is its record`. The script was run before the reboot, to see that it works: 100 of 100 replays are their records, on the box quiet and once more with every CPU busy.
+
+**Done, 2026-12-03.** The box was rebooted at 15:32. The patched modules were loaded, E1 passed with 50,000 rounds and E2 with 100,000 stops, and the replay ran: `redis-replay: 100 of 100 recorded runs came out the same again`, on a host that had been up since 15:32:33, of records made at 13:10. So a run of the database is the same run after a reboot of the host, and check 3 holds in all three of its parts.
 
 **Also run, beyond the seven checks:**
 
@@ -385,7 +387,7 @@ The remedy is in `detvm-kvm`, where the guest is entered (`KvmVcpu::second_tries
 
 **busybox's `grep` and a disk image.** The check of done-when 5 looked for the file's text in the disk image with `grep`. On the box that takes a hundredth of a second. In the rig's machine, whose tools are busybox's, the same line ran for longer than twelve minutes and was stopped. Tried on the box, that `grep` takes 21 s over the image, and then does not find the text. The likely reason: it reads lines, 64 MiB of mostly zero bytes are a few very long ones, and a line ends for it at its first zero byte. The check now takes the zero bytes out first (`tr -d '\000'`), which is 0.06 s and finds the text with either `grep`. A check that passes on one machine was wrong on another for two reasons at once.
 
-**The CI runner.** M5's commit was pushed, and its three Linux jobs passed, the rig job for the first time since M3: the fix M5 made to the rig's script holds on the runner. The fourth job, the tests on a Mac, did not run: GitHub gave it no machine. M6 is not pushed. Its workflow builds the Redis server and the disk in containers beside the kernel, and the rig job keeps them between runs. The runner's own KVM is stock, on a real AMD CPU under the cloud's hypervisor. Whether a second try is ever needed there the first push will show: the command says so when it is.
+**The CI runner.** M5's commit was pushed, and its three Linux jobs passed, the rig job for the first time since M3: the fix M5 made to the rig's script holds on the runner. The fourth job, the tests on a Mac, did not run: GitHub gave it no machine. Its workflow builds the Redis server and the disk in containers beside the kernel, and the rig job keeps them between runs. **M6's commit was pushed on 2026-12-03, and the same three Linux jobs pass:** the runner's own KVM (an AMD EPYC 9V74, stock KVM, 4 m 57 s), the rig (25 m 32 s) and the lints. The Mac job again got no machine. Neither job needed a second try: on the runner's real AMD CPU the field is clear, and in its rig the kernel is the patched one.
 
 ## 19. Decisions made while building
 
@@ -418,7 +420,6 @@ The remedy is in `detvm-kvm`, where the guest is entered (`KvmVcpu::second_tries
 - **The speed was measured, not improved.** Section 14.
 - **Only the box stops a guest.** In the rig, on the CI runner and on AMD the devices' events are handed over at the guest's exits. That is repeatable there too, and it is another run than the box's.
 - **A program in a node is root in its namespaces.** The nodes are kept apart for the test's sake, not against a hostile program.
-- **The run after a reboot of the host is not done.** Section 17, check 3.
 
 ## 21. Things to try
 

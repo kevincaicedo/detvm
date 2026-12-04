@@ -27,6 +27,7 @@ detvm-devices = { path = "crates/detvm-devices" }
 detvm-kvm = { path = "crates/detvm-kvm" }
 detvm-net = { path = "crates/detvm-net" }
 detvm-progress = { path = "crates/detvm-progress" }
+detvm-snap = { path = "crates/detvm-snap" }
 detvm-guest-dst = { path = "guest/dst" }
 
 # System calls for the KVM crate. detvm talks to KVM by hand.

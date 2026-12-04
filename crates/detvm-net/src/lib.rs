@@ -28,7 +28,7 @@
 use std::collections::BTreeMap;
 
 use detvm_core::twin::Hash;
-use detvm_core::{Seed, StateBytes, Stream};
+use detvm_core::{Log, Seed, StateBytes, Stream};
 
 /// How long a frame is on its way, in nanoseconds: at least the first number, and less
 /// than the two together. Which, the seed decides, frame by frame.
@@ -83,13 +83,21 @@ pub struct Switch {
     on_the_way: BTreeMap<u64, (usize, Vec<u8>)>,
     /// The number the next copy gets.
     next_id: u64,
-    journal: Vec<String>,
+    /// Every frame and every arrival, in words. It grows with the run, so it is a list
+    /// whose copies share their lines: a snapshot of the switch copies none of them.
+    journal: Log<String>,
     /// A hash over the journal so far.
     history: Hash,
     traffic: Traffic,
 }
 
 impl Switch {
+    /// From here on the frames take as long as `seed` says, from its first draw. For a
+    /// branch of a run.
+    pub fn reseed(&mut self, seed: Seed) {
+        self.delays = Stream::new(seed, PURPOSE);
+    }
+
     /// A switch with `ports` ports. The delays of its frames are drawn from `seed`.
     #[must_use]
     pub fn new(ports: usize, seed: Seed) -> Self {
@@ -100,7 +108,7 @@ impl Switch {
             last_arrival_ns: vec![0; ports * ports],
             on_the_way: BTreeMap::new(),
             next_id: 0,
-            journal: Vec::new(),
+            journal: Log::new(),
             history: [0; 32],
             traffic: Traffic::default(),
         }
@@ -120,7 +128,7 @@ impl Switch {
 
     /// Every frame that came in and every arrival, one line each, in order.
     #[must_use]
-    pub fn journal(&self) -> &[String] {
+    pub fn journal(&self) -> &Log<String> {
         &self.journal
     }
 

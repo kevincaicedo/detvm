@@ -202,6 +202,76 @@ impl Default for PcBoard {
     }
 }
 
+/// Everything a board is at one moment, as plain data: what a snapshot holds of it.
+///
+/// Every device, with its registers, its queues and what it has in flight. The event
+/// queue: the tick, the disk answers and the frames that are still to come, each with its
+/// time. The generators, at the place they have got to. The console and the journals, as
+/// far as they have been written. What the guest looked for and did not find.
+///
+/// It leaves out what is not the board's own: the handle to guest memory, which belongs to
+/// the VM, and the hooks of planted leaks. So a state can be put into another board, on
+/// another thread, over another memory: that is a branch.
+///
+/// Making one costs a copy of all of that, except for the disks' content: see
+/// [`crate::disk`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BoardState {
+    pic: Pic,
+    pit: Pit,
+    serial: Serial,
+    rtc: Rtc,
+    dst: Dst,
+    now_ns: u64,
+    events: EventQueue<BoardEvent>,
+    tick: Option<EventId>,
+    reset: bool,
+    devices: Vec<Device>,
+    switch: Switch,
+    card_devices: Vec<usize>,
+    relayed: usize,
+    unanswered: BTreeSet<u16>,
+    unanswered_addresses: BTreeSet<u64>,
+    msr_accesses: BTreeMap<MsrAccess, u64>,
+}
+
+impl BoardState {
+    /// The board's clock when the state was saved, in nanoseconds.
+    #[must_use]
+    pub fn now_ns(&self) -> u64 {
+        self.now_ns
+    }
+
+    /// The same state with other seeds from here on: `seed` for what the guest takes for
+    /// random, `timing` for how long disk requests and frames take. Every generator starts
+    /// the row of its new seed at the beginning. What was already drawn stays as it is: an
+    /// answer that is on its way arrives when it was going to.
+    ///
+    /// This is how a branch goes its own way from a snapshot.
+    #[must_use]
+    pub fn reseeded(mut self, seed: Seed, timing: Seed) -> Self {
+        self.dst.reseed(seed);
+        for device in &mut self.devices {
+            match device {
+                Device::Disk(block) => block.reseed(timing),
+                Device::Card(..) => {}
+                Device::Entropy(entropy) => entropy.reseed(seed),
+            }
+        }
+        self.switch.reseed(timing);
+        self
+    }
+
+    /// The state without one of its pieces: the timer chip is as `board` has it now. A
+    /// planted leak. A board this is put back into keeps its timer, as if a snapshot had
+    /// forgotten that the timer has a counter.
+    #[must_use]
+    pub fn without_timer(mut self, board: &PcBoard) -> Self {
+        self.pit = board.pit.clone();
+        self
+    }
+}
+
 impl std::fmt::Debug for PcBoard {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PcBoard")
@@ -313,6 +383,61 @@ impl PcBoard {
             unanswered_addresses: BTreeSet::new(),
             msr_accesses: BTreeMap::new(),
         }
+    }
+
+    /// Everything the board is now, for a snapshot.
+    #[must_use]
+    pub fn save(&self) -> BoardState {
+        BoardState {
+            pic: self.pic.clone(),
+            pit: self.pit.clone(),
+            serial: self.serial.clone(),
+            rtc: self.rtc,
+            dst: self.dst.clone(),
+            now_ns: self.now_ns,
+            events: self.events.clone(),
+            tick: self.tick,
+            reset: self.reset,
+            devices: self.devices.clone(),
+            switch: self.switch.clone(),
+            card_devices: self.card_devices.clone(),
+            relayed: self.relayed,
+            unanswered: self.unanswered.clone(),
+            unanswered_addresses: self.unanswered_addresses.clone(),
+            msr_accesses: self.msr_accesses.clone(),
+        }
+    }
+
+    /// Puts a saved state back: the board becomes the board the state was read from. Its
+    /// memory and any planted leak stay as they are.
+    pub fn restore(&mut self, state: &BoardState) {
+        let state = state.clone();
+        self.pic = state.pic;
+        self.pit = state.pit;
+        self.serial = state.serial;
+        self.rtc = state.rtc;
+        self.dst = state.dst;
+        self.now_ns = state.now_ns;
+        self.events = state.events;
+        self.tick = state.tick;
+        self.reset = state.reset;
+        self.devices = state.devices;
+        self.switch = state.switch;
+        self.card_devices = state.card_devices;
+        self.relayed = state.relayed;
+        self.unanswered = state.unanswered;
+        self.unanswered_addresses = state.unanswered_addresses;
+        self.msr_accesses = state.msr_accesses;
+    }
+
+    /// A new board that is the board `state` was read from, with its devices finding their
+    /// requests in `memory`: the memory of the VM this board is for, which must hold what
+    /// the first VM's held when the state was saved. A board without devices needs none.
+    #[must_use]
+    pub fn from_state(memory: Option<Rc<dyn Memory>>, state: &BoardState) -> Self {
+        let mut board = Self::build(memory, Devices::none(Seed(0)));
+        board.restore(state);
+        board
     }
 
     /// Plants a leak: every disk request takes as many nanoseconds longer as `delay`
@@ -1456,5 +1581,152 @@ mod tests {
         let channel = piece(&board, "channel to the monitor");
         out(&mut board, dst::COMMAND, dst::command::SETUP_COMPLETE);
         assert_ne!(piece(&board, "channel to the monitor"), channel);
+    }
+    // ---- Milestone M7: a board saved and put back ------------------------------------------
+
+    /// A copy of `memory` that shares nothing with it: the memory of another VM that
+    /// started from the same content.
+    fn copy_of(memory: &VecMemory) -> Rc<VecMemory> {
+        let copy = Rc::new(VecMemory::new(MEMORY_LEN));
+        assert!(copy.write(0, &memory.to_vec()));
+        copy
+    }
+
+    /// The whole of a memory.
+    fn all_of(memory: &VecMemory) -> Vec<u8> {
+        memory.to_vec()
+    }
+
+    #[test]
+    fn a_saved_state_can_go_to_another_thread() {
+        fn plain<T: Send + Sync + 'static>() {}
+        plain::<BoardState>();
+    }
+
+    #[test]
+    fn a_board_put_back_answers_the_disk_request_that_was_on_its_way() {
+        // A read is on its way, and the timer is counting.
+        let (mut board, mut driver, memory, due) = one_read(7, 1_000);
+        out(&mut board, 0x43, 0x34);
+        out(&mut board, 0x40, 0x00);
+        out(&mut board, 0x40, 0x10);
+        let saved = board.save();
+        let memory_then = all_of(&memory);
+        let next_then = board.next_deadline_ns();
+        assert_eq!(saved.now_ns(), 1_000);
+        assert_eq!(board.save(), saved, "saving changes nothing");
+
+        // The first time through: the answer arrives, and the board goes on a while.
+        let finish = |board: &mut PcBoard, driver: &mut Driver, memory: &VecMemory| {
+            board.advance(due);
+            let back = driver.handed_back(memory);
+            board.advance(due + 3_000_000);
+            (back, board.state(), board.next_deadline_ns())
+        };
+        let mut first_driver = driver;
+        let first = finish(&mut board, &mut first_driver, &memory);
+        assert_eq!(first.0, [(0, 513)]);
+        assert_ne!(board.save(), saved);
+
+        // Put back, with memory put back too, it does the same again.
+        board.restore(&saved);
+        assert!(memory.write(0, &memory_then));
+        assert_eq!(board.save(), saved);
+        assert_eq!(board.next_deadline_ns(), next_then);
+        // The driver is the guest's side: in a machine it comes back with the guest's
+        // memory. Here it is a copy from before.
+        let mut second_driver = driver;
+        let again = finish(&mut board, &mut second_driver, &memory);
+        assert_eq!(again, first);
+
+        // And so does a new board made from the state, over a memory of its own.
+        let other_memory = copy_of(&memory);
+        assert!(other_memory.write(0, &memory_then));
+        let mut other = PcBoard::from_state(Some(other_memory.clone()), &saved);
+        assert_eq!(other.save(), saved);
+        let branch = finish(&mut other, &mut driver, &other_memory);
+        assert_eq!(branch, first);
+        assert_eq!(all_of(&other_memory), all_of(&memory));
+    }
+
+    #[test]
+    fn a_board_put_back_delivers_the_frame_that_was_on_its_way_once() {
+        use crate::virtio::net::TRANSMIT;
+        let (mut board, memory, mut sender, mut receiver, _) = two_cards(4);
+        let sent = broadcast(0, b"who has 10.0.0.2? tell 10.0.0.1 ....");
+        board.advance(5_000);
+        sender.offer(&*memory, &[&sent], &[]);
+        set_register(&mut board, 0, NOTIFY, TRANSMIT as u32);
+        let due = board.next_deadline_ns().expect("the frame is on its way");
+
+        let saved = board.save();
+        let memory_then = all_of(&memory);
+        let receiver_then = receiver;
+
+        board.advance(due);
+        assert_eq!(receiver.handed_back(&*memory), [(0, sent.len() as u32)]);
+        let first = (board.state(), board.journals(), all_of(&memory));
+        assert_eq!(board.next_deadline_ns(), None);
+
+        // Back to the moment the frame was in the switch: it arrives again, once, at the
+        // same time, and the journal has it once.
+        board.restore(&saved);
+        assert!(memory.write(0, &memory_then));
+        let mut receiver = receiver_then;
+        assert_eq!(board.next_deadline_ns(), Some(due));
+        board.advance(due - 1);
+        assert!(receiver.handed_back(&*memory).is_empty());
+        board.advance(due);
+        assert_eq!(receiver.handed_back(&*memory), [(0, sent.len() as u32)]);
+        assert_eq!((board.state(), board.journals(), all_of(&memory)), first);
+        assert_eq!(board.next_deadline_ns(), None);
+    }
+
+    #[test]
+    fn a_branch_with_seeds_of_its_own_draws_other_numbers_from_there_on() {
+        let (board, memory) = machine(1, 2, true, 3);
+        let saved = board.save();
+        let from = |state: &BoardState| PcBoard::from_state(Some(copy_of(&memory)), state).save();
+        assert_eq!(from(&saved), saved, "the same state is the same board");
+        let other = saved.clone().reseeded(Seed(99), Seed(98));
+        assert_ne!(other, saved);
+        assert_eq!(saved.clone().reseeded(Seed(99), Seed(98)), other);
+        assert_ne!(saved.clone().reseeded(Seed(100), Seed(98)), other);
+        assert_ne!(saved.clone().reseeded(Seed(99), Seed(97)), other);
+
+        // The pieces that hold a generator are the pieces that differ.
+        let (before, after) =
+            (board.state(), PcBoard::from_state(None, &saved.reseeded(Seed(99), Seed(98))).state());
+        let differing: Vec<&str> = before
+            .iter()
+            .zip(&after)
+            .filter(|(one, two)| one != two)
+            .map(|(one, _)| one.name)
+            .collect();
+        assert_eq!(differing, ["channel to the monitor", "disk 0", "entropy device", "switch"]);
+    }
+
+    #[test]
+    fn a_state_without_its_timer_leaves_the_timer_where_it_is() {
+        let mut board = booted();
+        let saved = board.save();
+        board.advance(7_000_000);
+        // The timer has gone on. Put back whole, it has not.
+        let moved_on = board.state();
+        let mut whole = PcBoard::from_state(None, &board.save());
+        whole.restore(&saved);
+        assert_eq!(whole.save(), saved);
+
+        let leaky = saved.clone().without_timer(&board);
+        board.restore(&leaky);
+        let differing: Vec<&str> = board
+            .state()
+            .iter()
+            .zip(PcBoard::from_state(None, &saved).state().iter())
+            .filter(|(one, two)| one != two)
+            .map(|(one, _)| one.name)
+            .collect();
+        assert_eq!(differing, ["timer chip"]);
+        assert_ne!(board.state(), moved_on);
     }
 }

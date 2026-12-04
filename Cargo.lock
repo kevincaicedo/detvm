@@ -65,6 +65,7 @@ dependencies = [
  "detvm-kvm",
  "detvm-net",
  "detvm-progress",
+ "detvm-snap",
 ]
 
 [[package]]
@@ -152,6 +153,16 @@ version = "0.0.0"
 dependencies = [
  "detvm-core",
  "libc",
+]
+
+[[package]]
+name = "detvm-snap"
+version = "0.0.0"
+dependencies = [
+ "detvm-core",
+ "detvm-devices",
+ "detvm-kvm",
+ "detvm-progress",
 ]
 
 [[package]]

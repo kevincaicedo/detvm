@@ -1,8 +1,8 @@
 //! Nothing that decides what a guest sees may read the host's clock.
 //!
-//! The run loop, the devices, the switch and the boot code live in four crates. This test
-//! reads their source and fails when one of them names a way to read host time, or depends
-//! on the library that makes system calls. The workspace's lint (`clippy.toml`) refuses the
+//! The run loop, the devices, the switch, the boot code and the snapshots live in five
+//! crates. This test reads their source and fails when one of them names a way to read host
+//! time, or depends on the library that makes system calls. The workspace's lint (`clippy.toml`) refuses the
 //! same calls when the code is checked. This test says no on any machine that can run
 //! `cargo test`, and it covers ways the lint does not, such as sleeping.
 
@@ -10,7 +10,11 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 /// The crates a guest's behaviour comes from.
-const CRATES: &[&str] = &["detvm-core", "detvm-devices", "detvm-net", "detvm-boot"];
+///
+/// `detvm-snap` is the newest of them (milestone M7): a snapshot that held a host time, or
+/// a restore that took as long as the host's clock said, would put the host into the guest
+/// by another door. It reaches KVM through `detvm-kvm` and makes no system call of its own.
+const CRATES: &[&str] = &["detvm-core", "detvm-devices", "detvm-net", "detvm-boot", "detvm-snap"];
 
 /// Words that code which reads or waits on the host's time has to use.
 const FORBIDDEN: &[&str] = &[

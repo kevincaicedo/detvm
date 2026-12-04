@@ -15,9 +15,11 @@ pub mod devices;
 pub mod events;
 pub mod exit;
 pub mod guest;
+pub mod log;
 pub mod machine;
 pub mod memory;
 pub mod msr;
+pub mod pages;
 pub mod preempt;
 pub mod scripted;
 pub mod seed;
@@ -31,11 +33,16 @@ pub use clock::{Clock, ManualClock, VirtualClock};
 pub use devices::{Board, FirstBoard, Journal, PortIo};
 pub use events::{EventId, EventQueue};
 pub use exit::{Exit, MsrReply, Regs, StatePart, Vcpu};
+pub use log::Log;
 pub use machine::{Limits, Stop, run, run_counted, run_limited};
 pub use memory::{Memory, VecMemory};
+pub use pages::{MemoryHash, PAGE, PageSet, PageTerm};
 pub use preempt::Preemption;
 pub use seed::{Seed, Stream};
 pub use state::StateBytes;
-pub use trace::{ExitKind, Trace, TraceEvent};
-pub use twin::{Checkpoint, Difference, Preempt, Recording, RunRecord, first_difference, record};
+pub use trace::{ExitKind, Trace, TraceEvent, TraceMark};
+pub use twin::{
+    Checkpoint, Difference, Preempt, Recorder, RecorderMark, Recording, RunRecord,
+    first_difference, record,
+};
 pub use work::{Pace, WorkUnit};

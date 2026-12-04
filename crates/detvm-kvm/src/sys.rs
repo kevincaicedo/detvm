@@ -78,11 +78,21 @@ pub const KVM_GET_SREGS: u32 = ior::<kvm_sregs>(0x83);
 pub const KVM_SET_SREGS: u32 = iow::<kvm_sregs>(0x84);
 pub const KVM_INTERRUPT: u32 = iow::<kvm_interrupt>(0x86);
 pub const KVM_GET_MSRS: u32 = iowr::<kvm_msrs>(0x88);
+pub const KVM_SET_MSRS: u32 = iow::<kvm_msrs>(0x89);
+/// Whether the CPU is running, halted, or waiting to be started.
+pub const KVM_GET_MP_STATE: u32 = ior::<kvm_mp_state>(0x98);
+pub const KVM_SET_MP_STATE: u32 = iow::<kvm_mp_state>(0x99);
 pub const KVM_SET_CPUID2: u32 = iow::<kvm_cpuid2>(0x90);
 pub const KVM_GET_VCPU_EVENTS: u32 = ior::<kvm_vcpu_events>(0x9f);
+pub const KVM_SET_VCPU_EVENTS: u32 = iow::<kvm_vcpu_events>(0xa0);
 pub const KVM_GET_DEBUGREGS: u32 = ior::<kvm_debugregs>(0xa1);
+pub const KVM_SET_DEBUGREGS: u32 = iow::<kvm_debugregs>(0xa2);
 pub const KVM_GET_XSAVE: u32 = ior::<kvm_xsave>(0xa4);
+/// The request number says 4096 bytes. On a VM whose `KVM_CAP_XSAVE2` reports more, the
+/// kernel reads that many, as it writes that many for [`KVM_GET_XSAVE2`].
+pub const KVM_SET_XSAVE: u32 = iow::<kvm_xsave>(0xa5);
 pub const KVM_GET_XCRS: u32 = ior::<kvm_xcrs>(0xa6);
+pub const KVM_SET_XCRS: u32 = iow::<kvm_xcrs>(0xa7);
 /// Like [`KVM_GET_XSAVE`], for a state larger than 4096 bytes: the kernel writes as many
 /// bytes as [`KVM_CAP_XSAVE2`] reports, whatever size the request number encodes.
 pub const KVM_GET_XSAVE2: u32 = ior::<kvm_xsave>(0xcf);
@@ -104,6 +114,9 @@ pub const KVM_CAP_X86_USER_SPACE_MSR: u32 = 188;
 pub const KVM_CAP_BINARY_STATS_FD: u32 = 203;
 /// The VM can be told which model-specific registers its guest may reach.
 pub const KVM_CAP_X86_MSR_FILTER: u32 = 189;
+/// Whether KVM can tell an exception the guest has been handed and has not begun to take
+/// (pending) from one whose delivery was begun and cut short (injected).
+pub const KVM_CAP_EXCEPTION_PAYLOAD: u32 = 164;
 /// `KVM_GET_XSAVE2` exists. Checked on a VM, the answer is the size of the state in bytes.
 pub const KVM_CAP_XSAVE2: u32 = 208;
 /// The VM's virtual performance counters can be switched off.
@@ -374,6 +387,15 @@ pub const MSRS_FULL_LEN: usize = 32;
 pub struct kvm_msrs_full {
     pub header: kvm_msrs,
     pub entries: [kvm_msr_entry; MSRS_FULL_LEN],
+}
+
+/// `KVM_GET_MP_STATE` and `KVM_SET_MP_STATE`: 0 for a CPU that runs, 3 for a halted one. A
+/// detvm guest's CPU always runs here: with no interrupt controller in the kernel, a `hlt`
+/// comes to the monitor as an exit and KVM never parks the CPU itself.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct kvm_mp_state {
+    pub mp_state: u32,
 }
 
 /// The debug registers: four breakpoint addresses, their status and their control.
@@ -685,4 +707,15 @@ const _: () = {
     assert!(KVM_GET_XSAVE == 0x9000_AEA4);
     assert!(KVM_GET_XSAVE2 == 0x9000_AECF);
     assert!(KVM_GET_XCRS == 0x8188_AEA6);
+
+    // Milestone M7: the calls that put a CPU's state back. Printed the same way.
+    assert!(offset_of!(kvm_run, immediate_exit) == 1);
+    assert!(size_of::<kvm_mp_state>() == 4);
+    assert!(KVM_GET_MP_STATE == 0x8004_AE98);
+    assert!(KVM_SET_MP_STATE == 0x4004_AE99);
+    assert!(KVM_SET_MSRS == 0x4008_AE89);
+    assert!(KVM_SET_VCPU_EVENTS == 0x4040_AEA0);
+    assert!(KVM_SET_DEBUGREGS == 0x4080_AEA2);
+    assert!(KVM_SET_XSAVE == 0x5000_AEA5);
+    assert!(KVM_SET_XCRS == 0x4188_AEA7);
 };

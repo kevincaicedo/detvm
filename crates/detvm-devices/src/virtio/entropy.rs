@@ -31,6 +31,11 @@ pub struct Entropy {
 }
 
 impl Entropy {
+    /// From here on the bytes are those of `seed`, from its first. For a branch of a run.
+    pub fn reseed(&mut self, seed: Seed) {
+        self.stream = Stream::new(seed, PURPOSE);
+    }
+
     /// A device whose bytes come from `seed`.
     #[must_use]
     pub fn new(seed: Seed) -> Self {

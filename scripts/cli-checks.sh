@@ -375,6 +375,56 @@ else
     echo "      cannot be shown here. One check is left out."
 fi
 
+# ---- Milestone M7: snapshots, on flat guests -----------------------------------------------
+#
+# `rewind` runs a guest untouched, and then again with snapshots in it: at each one the
+# guest runs ahead, the snapshot is put back, and the guest runs the same stretch again.
+# Both times through must be the same, and the whole run must be the untouched one.
+# `branch` starts several machines from one snapshot at once. scripts/snapshots.sh is the
+# milestone's own check, on the database. Here the two commands are shown to work on the
+# small guests, at every burst boundary there is, and each planted leak to be seen.
+
+check "hello, with a snapshot put back at every third exit, is the plain run" 0 \
+    "$detvm" rewind hello --every-ms 0 --checkpoint-every 3 $tsc $clock $cpus
+said  "each stretch came out the same twice" '^restores: [0-9]+ made, each followed by the same stretch again with the same hashes'
+said  "the run with snapshots in it is the run without" '^identical: the run with [0-9]+ snapshots and [0-9]+ restores in it is the plain run'
+check "the same in long mode" 0 \
+    "$detvm" rewind hello64 --every-ms 0 --checkpoint-every 3 $tsc $clock $cpus
+# This guest is refused a model-specific register: an exception is waiting to be delivered
+# at some of its snapshots, and comes back as one that is still waiting.
+check "a guest with an exception on its way, with a snapshot put back at every seventh exit" 0 \
+    "$detvm" rewind msr --every-ms 0 --checkpoint-every 7 $tsc $clock $cpus
+check "planted leak: a snapshot put back without the CPU's registers is seen" 1 \
+    "$detvm" rewind hello --every-ms 0 --checkpoint-every 3 --leak snapshot-registers $tsc $clock $cpus
+said  "the check says in which round" '^DIFFERENT: round 1, the snapshot at '
+check "two branches of hello from one snapshot, at once and then each alone" 0 \
+    "$detvm" branch hello --at-ms 0 --branches 2 --checkpoint-every 3 $tsc $clock $cpus
+said  "a branch with the first machine's seeds is the first machine" \
+    "^branch with the first machine's seeds, on CPU [0-9]+: the first machine from the snapshot on"
+said  "each branch alone is the branch it was among the others" '^identical: each of the 2 branches, run again alone'
+check "a leak of the snapshots is refused where no snapshot is put back" 2 \
+    "$detvm" twin hello --leak snapshot-timer $tsc $clock $cpus
+said  "the refusal names the command to use" 'Use `detvm rewind`'
+check "a snapshot is refused a clock the host moves" 2 \
+    "$detvm" rewind hello --leak host-time $tsc $clock $cpus
+check "a guest that never says its set-up is complete needs a point for its snapshot" 2 \
+    "$detvm" branch hello $tsc $clock $cpus
+said  "the refusal names the option" 'Give another --at-ms'
+if [ "$exact" -eq 1 ]; then
+    # A guest with a timer: the snapshot holds a tick that is on its way, and after it is
+    # put back the monitor stops the guest at the exact count of work the tick is due at.
+    check "the tick guest, with a snapshot put back at every fifth exit, is the plain run" 0 \
+        "$detvm" rewind tick --every-ms 0 --checkpoint-every 5 $tsc $cpus
+    said  "the stops after a restore landed where they had landed before" \
+        '^stops: after [0-9]+ of the [0-9]+ restores the guest was stopped at an exact count'
+    check "planted leak: a snapshot put back without its timer chip is seen" 1 \
+        "$detvm" rewind tick --every-ms 0 --checkpoint-every 5 --leak snapshot-timer $tsc $cpus
+    said  "the check names the piece of state" 'timer chip'
+    check "three branches of the tick guest, each preempted by a seed of its own" 0 \
+        "$detvm" branch tick --at-ms 0 --branches 3 --checkpoint-every 5 --preempt 20000 $tsc $cpus
+    said  "the three seeds gave three runs" '^at once: 3 branches on [0-9]+ CPUs in [0-9]+ ms, 3 different runs'
+fi
+
 # ---- Milestones M1 to M5: Linux -----------------------------------------------------------------
 
 if [ -n "$guest" ]; then
@@ -885,6 +935,50 @@ if [ -n "$guest" ] && [ -f "$nodes" ] && [ -f "$disk" ]; then
 elif [ -n "$guest" ]; then
     echo "note: $nodes or $disk is missing, so the checks of milestone M6 that need the second"
     echo "      guest are left out. guest/redis/initramfs.sh and guest/disk/build.sh make them."
+fi
+
+# ---- Milestone M7: snapshots, on the database ---------------------------------------------------
+#
+# The same two commands on the second guest, with its disk, its two network cards and its
+# entropy device: what a snapshot has to hold there is requests and frames on their way.
+# In short here. scripts/snapshots.sh does the milestone's hundred rounds and eight branches.
+
+if [ -n "$guest" ] && [ -f "$nodes" ] && [ -f "$disk" ] && [ "$virtual" -eq 1 ]; then
+    check "Redis, with a snapshot put back every 20 ms of its time, is the plain run" 0 \
+        "$detvm" rewind $redis --every-ms 20 $clock $cpus
+    said  "each stretch came out the same twice" '^restores: [0-9]+ made, each followed by the same stretch again with the same hashes'
+    said  "the run with snapshots in it is the run without" '^identical: the run with [0-9]+ snapshots and [0-9]+ restores in it is the plain run'
+    said  "the workload ran to its end in it" 'the run with snapshots on CPU [0-9]+: the guest ended the run with exit code 0 '
+    # The three planted leaks. Each must turn the check red (status 1), and the check must
+    # name what was left out.
+    check "planted leak: a snapshot put back without its timer chip is seen" 1 \
+        "$detvm" rewind $redis --every-ms 20 --leak snapshot-timer $clock $cpus
+    said  "the check names the piece of state" 'the pieces that differ are .*timer chip'
+    check "planted leak: a snapshot put back without the CPU's registers is seen" 1 \
+        "$detvm" rewind $redis --every-ms 20 --leak snapshot-registers $clock $cpus
+    # The pages a device wrote are not on KVM's list of written pages. A restore that goes
+    # by that list alone leaves them as the guest's second time through finds them.
+    check "planted leak: a restore that leaves the pages a device wrote is seen" 1 \
+        "$detvm" rewind $redis --every-ms 10 --leak snapshot-device-pages $clock $cpus
+    said  "the check names the piece of state" 'the pieces that differ are .*memory'
+    if [ "$exact" -eq 1 ]; then
+        # The run that found the last hole of the milestone. Preempted by seed 2, one of its
+        # 378 snapshots falls on a burst boundary at which the guest is handed an interrupt
+        # as the next thing, right after a read of the counter. A clean point moves the
+        # guest's instruction pointer past that read, the trace's line for the interrupt
+        # carries the pointer, and the run with snapshots was three bytes off the run
+        # without in that one line.
+        check "preempted by seed 2, Redis with a snapshot put back every 5 ms is the plain run" 0 \
+            "$detvm" rewind $redis --seed 2 --preempt 100000 --every-ms 5 $cpus
+        said  "the run with snapshots in it is the run without" '^identical: the run with [0-9]+ snapshots and [0-9]+ restores in it is the plain run'
+    fi
+    check "three branches of Redis from one snapshot, at once and then each alone" 0 \
+        "$detvm" branch $redis --branches 3 $clock $cpus
+    said  "the snapshot was taken when the guest said its set-up was complete" '^snapshot: at [0-9.]+ ms of the guest.s time, after [0-9]+ exits'
+    said  "a branch with the first machine's seeds is the first machine" \
+        "^branch with the first machine's seeds, on CPU [0-9]+: the first machine from the snapshot on"
+    said  "the three seeds gave three runs" '^at once: 3 branches on [0-9]+ CPUs in [0-9]+ ms, 3 different runs'
+    said  "each branch alone is the branch it was among the others" '^identical: each of the 3 branches, run again alone'
 fi
 
 exit "$failed"

@@ -343,20 +343,23 @@ fn a_checkpoint_holds_every_piece_of_the_machine() {
         "floating-point and vector registers",
         "model-specific registers",
         "pending events",
+        // Since milestone M7 memory is in every state hash, and not only in the last: its
+        // hash is kept up to date page by page.
+        "memory",
         "virtual clock",
         "serial port",
     ];
     for checkpoint in &record.checkpoints {
         assert_eq!(names(&checkpoint.parts), along_the_way);
     }
-    // All of memory is hashed once, at the end.
-    assert_eq!(names(&record.end.parts), [&along_the_way[..], &["memory"]].concat());
+    assert_eq!(names(&record.end.parts), along_the_way);
 
     // The CPU moved on between two checkpoints, and no interrupt was pending at either.
+    // Memory moved too: the guest calls its routines, and a call writes to the stack.
     let (first, second) = (&record.checkpoints[0], &record.checkpoints[1]);
     assert_eq!(
         first.differing_parts(second),
-        ["general registers", "virtual clock", "serial port"]
+        ["general registers", "memory", "virtual clock", "serial port"]
     );
 }
 

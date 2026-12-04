@@ -16,11 +16,11 @@ use detvm_boot::cpuid::{self, Leak, Shortfall};
 use detvm_boot::{layout, linux, long_mode};
 use detvm_core::clock::NS_PER_EXIT;
 use detvm_core::guest::{LOAD_ADDR, Mode};
-use detvm_core::twin::PartHash;
-use detvm_core::{FirstBoard, Recording, Regs, RunRecord, VirtualClock, WorkUnit, msr};
+use detvm_core::{FirstBoard, MemoryHash, Recording, Regs, RunRecord, VirtualClock, WorkUnit, msr};
 use detvm_progress::{Alarm, GuestCounter, HostCpu, MARGIN, Measured, Scope, measured};
 
-use crate::linux::{Error, Kvm, KvmVcpu, Pmu, Stops, Vm, cores_for_guests, pin_to_cpu};
+use crate::linux::{CpuState, Error, Kvm, KvmVcpu, Pmu, Stops, Vm, cores_for_guests, pin_to_cpu};
+use crate::ram::SealedMemory;
 
 // The core crate names the load address of a 64-bit flat guest without depending on the boot
 // crate. The two must agree.
@@ -217,11 +217,17 @@ impl Machine {
 /// counters, no model-specific register beyond the allow list, and a time-stamp counter
 /// that the monitor supplies, unless the host's is asked for.
 fn new_vm(kvm: &Kvm, ram_len: usize, counter: Counter) -> Result<(Vm, Pmu), Error> {
-    let vm = Vm::new(kvm, ram_len)?;
+    with_rules(Vm::new(kvm, ram_len)?, counter)
+}
+
+/// Gives a VM the rules every detvm machine has: see [`new_vm`].
+fn with_rules(vm: Vm, counter: Counter) -> Result<(Vm, Pmu), Error> {
     if counter == Counter::Virtual {
         vm.take_over_counter()?;
     }
     let pmu = vm.switch_off_pmu()?;
+    // What a snapshot reads of a CPU has to be what it puts back.
+    vm.tell_pending_exceptions_apart()?;
     // A host that cannot do this still runs guests. Its count of guest work is then open
     // to the one-instruction difference the call exists to close.
     vm.keep_pause_in_guest()?;
@@ -332,16 +338,43 @@ pub fn record_flat_on(
 ) -> Result<RunRecord, Error> {
     let mut board = FirstBoard::new();
     let record = detvm_core::record(&mut machine.vcpu, &mut board, clock, how, |_| {})?;
-    Ok(with_memory(record, &machine.vcpu))
+    with_memory(record, &machine.vcpu)
 }
 
-/// Adds guest memory to a record: the bytes, and their hash as one more piece of the state
-/// at the end.
-#[must_use]
-pub fn with_memory(mut record: RunRecord, vcpu: &KvmVcpu) -> RunRecord {
+/// Adds guest memory to a record: every byte of it, as it is at the end.
+///
+/// The record already holds a hash of memory, at the end and at every checkpoint: the
+/// `memory` piece of the state, which is kept up to date page by page (see
+/// [`crate::MemoryTracker`]). That hash rests on the notes of which pages changed. Here,
+/// with all of memory in hand, it is **checked**: the hash is worked out again from every
+/// byte and compared.
+///
+/// # Errors
+///
+/// [`Error::StaleMemoryHash`] when the two differ: a write to guest memory went unnoted,
+/// and no state hash of this run can be trusted. Otherwise fails when KVM does.
+pub fn with_memory(mut record: RunRecord, vcpu: &KvmVcpu) -> Result<RunRecord, Error> {
     record.memory = vcpu.vm().ram().to_vec();
-    record.end.parts.push(PartHash::of("memory", &record.memory));
-    record
+    let kept = vcpu.vm().memory().hash()?;
+    if MemoryHash::of(&record.memory) != kept {
+        return Err(Error::StaleMemoryHash);
+    }
+    Ok(record)
+}
+
+/// The check of [`with_memory`] alone, for a run whose record is not to hold its memory:
+/// every page is read where it lies and hashed, and nothing is copied. Many branches that
+/// end at the same time would otherwise each hold a second memory for a moment.
+///
+/// # Errors
+///
+/// As [`with_memory`].
+pub fn check_memory(vcpu: &KvmVcpu) -> Result<(), Error> {
+    let kept = vcpu.vm().memory().hash()?;
+    if vcpu.vm().ram().hash_from_nothing() != kept {
+        return Err(Error::StaleMemoryHash);
+    }
+    Ok(())
 }
 
 /// How the convenience functions below record: every exit, and a state hash every
@@ -438,4 +471,32 @@ pub fn linux_machine(boot: &LinuxBoot<'_>) -> Result<Machine, Error> {
     let host = describe_cpu(&kvm, &vcpu, boot.setup, pmu)?;
     vcpu.enter_long_mode(&loaded.long_mode, &loaded.regs)?;
     Machine::assemble(vcpu, host, boot.setup)
+}
+
+/// Creates a machine that is a **branch** of another: its memory starts as a private copy
+/// of `memory`, and its CPU stands where `cpu` was saved. Run on, it does what the first
+/// machine did from that point, as long as it is given the same board and clock.
+///
+/// The machine is made by the calling thread and must run there, like every other: see
+/// [`on_cpu`]. Several branches of one snapshot run at once, each on a thread and a core
+/// of its own. `memory` and `cpu` are plain data that every thread may read.
+///
+/// `setup` must be the first machine's. A CPU with another `CPUID` table or another
+/// counter is another CPU, and the state would not fit it.
+///
+/// # Errors
+///
+/// Fails when KVM fails, or refuses the state.
+pub fn branch_machine(
+    memory: &SealedMemory,
+    cpu: &CpuState,
+    setup: Setup,
+) -> Result<Machine, Error> {
+    let kvm = Kvm::open()?;
+    let (vm, pmu) = with_rules(Vm::branch(&kvm, memory)?, setup.counter)?;
+    let vcpu = vm.into_vcpu()?;
+    let host = describe_cpu(&kvm, &vcpu, setup, pmu)?;
+    let mut machine = Machine::assemble(vcpu, host, setup)?;
+    machine.vcpu.restore(cpu)?;
+    Ok(machine)
 }

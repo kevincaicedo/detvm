@@ -38,5 +38,5 @@ pub mod rtc;
 pub mod serial;
 pub mod virtio;
 
-pub use board::{Devices, MsrAccess, PacketRelay, PcBoard};
+pub use board::{BoardState, Devices, MsrAccess, PacketRelay, PcBoard};
 pub use disk::Disk;

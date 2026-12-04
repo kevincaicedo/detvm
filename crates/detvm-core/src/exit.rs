@@ -294,7 +294,11 @@ pub trait Vcpu {
         false
     }
 
-    /// Reads the general registers.
+    /// Reads the general registers, as the guest's last exit or stop left them.
+    ///
+    /// The run loop asks this between two runs, for the instruction pointer of a line in
+    /// the trace. Like [`Vcpu::ready_for_interrupt`], it must not change while the guest
+    /// does not run, whatever the host does to the CPU in between.
     ///
     /// # Errors
     ///

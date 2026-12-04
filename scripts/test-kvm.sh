@@ -78,6 +78,13 @@ if [ "$patched" -eq 1 ]; then
     SEEDS=10 sh scripts/redis-seeds.sh target/release/detvm guest/out
 fi
 
+if [ "$patched" -eq 1 ]; then
+    echo "=== snapshots under the Redis workload: cost, planted leaks, rewind and branches"
+    # Three seeds, each also preempted, and eight branches. The third seed is kept in: its
+    # preempted run is the one that found a hole. The milestone's run was SEEDS=20.
+    SEEDS=3 sh scripts/snapshots.sh target/release/detvm guest/out
+fi
+
 if [ "$patched" -eq 1 ] && [ "$exact" -eq 1 ]; then
     echo "=== all checks passed"
 elif [ "$patched" -eq 1 ] && [ "$counted" -eq 1 ]; then

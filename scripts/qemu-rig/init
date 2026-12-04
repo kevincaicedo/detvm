@@ -53,6 +53,9 @@ fi
 only="$(sed -n 's/.*rig\.only=\([a-z]*\).*/\1/p' /proc/cmdline)"
 
 if [ "$failed" -eq 0 ] && [ "${only:-tests}" = tests ]; then
+    # An exit of a guest costs many times here what it costs on a CPU. One test's work grows
+    # with the square of its guest's exits, and does a thirteenth of its rounds when told so.
+    export DETVM_SLOW_HOST=1
     for test in /rig/tests/*; do
         echo "RIG: === guests under KVM: $(basename "$test")"
         "$test" --test-threads=1 || failed=1

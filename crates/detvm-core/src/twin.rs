@@ -16,6 +16,7 @@
 //! and two different states giving the same hash is not something that happens by accident.
 
 use std::fmt;
+use std::sync::Arc;
 
 use crate::clock::Clock;
 use crate::devices::{Board, Journal};
@@ -23,7 +24,7 @@ use crate::exit::{Regs, StatePart, Vcpu};
 use crate::machine::{Limits, Stop, run_limited};
 use crate::preempt::Preemption;
 use crate::seed::Seed;
-use crate::trace::{Trace, TraceEvent};
+use crate::trace::{Trace, TraceEvent, TraceMark};
 
 /// A BLAKE3 hash.
 pub type Hash = [u8; 32];
@@ -245,6 +246,281 @@ impl Recording {
     }
 }
 
+/// A run that is being recorded, one burst at a time.
+///
+/// [`record`] runs a guest to its stop in one call. This is the same thing in pieces, for a
+/// caller that does something to the machine between two bursts: takes a snapshot of it, or
+/// puts one back. The guest stands still between bursts, and a burst boundary is where
+/// every state hash of a record is taken, so a snapshot taken there lines up with them.
+///
+/// **A recording holds one path.** A machine that is put back to a snapshot and runs on
+/// leaves the path it was on. The recording follows it: see [`Recorder::rewind`].
+#[derive(Clone, Debug)]
+pub struct Recorder {
+    how: Recording,
+    trace: Trace,
+    preemption: Option<Preemption>,
+    checkpoints: Vec<Checkpoint>,
+    exits: u64,
+    /// How many exits were recorded before this recording began, by the machine this one
+    /// is a branch of. A state hash says how far its run's trace had got, and counts these
+    /// in, so that a branch's hashes can be compared with the first machine's.
+    events_before: usize,
+    /// The path the recording is on, as its stretches: each began where the machine was
+    /// put back to a mark, and the first where the recording began. A stretch is known by
+    /// its token, and holds the trace from the given length up to where the next begins.
+    path: Vec<(Arc<()>, usize)>,
+}
+
+/// Where a [`Recorder`] stood at some burst boundary: what a snapshot keeps of it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecorderMark {
+    trace: TraceMark,
+    preemption: Option<Preemption>,
+    checkpoints: usize,
+    exits: u64,
+    events_before: usize,
+    /// The stretch of its recording's path that the mark was taken on.
+    on: Arc<()>,
+}
+
+impl RecorderMark {
+    /// How many exits the guest had caused.
+    #[must_use]
+    pub fn exits(&self) -> u64 {
+        self.exits
+    }
+
+    /// How many exits the run's trace held, a first machine's part counted in.
+    #[must_use]
+    pub fn events(&self) -> usize {
+        self.events_before + self.trace.len()
+    }
+
+    /// How many state hashes the recording the mark was taken from held.
+    #[must_use]
+    pub fn checkpoints(&self) -> usize {
+        self.checkpoints
+    }
+
+    /// The same place, with other preemption points from here on: those of `seed`, counted
+    /// from `work`, where the guest stands. For a branch that is to go its own way. Does
+    /// nothing in a run without preemption.
+    #[must_use]
+    pub fn reseeded(mut self, seed: Seed, work: u64) -> Self {
+        if let Some(preemption) = &mut self.preemption {
+            *preemption = Preemption::starting_at(seed, preemption.mean_gap(), work);
+        }
+        self
+    }
+}
+
+impl Recorder {
+    /// A recording that has not begun.
+    #[must_use]
+    pub fn new(how: Recording) -> Self {
+        Self {
+            how,
+            trace: if how.trace { Trace::new() } else { Trace::off() },
+            preemption: how.preempt.map(|plan| Preemption::new(plan.seed, plan.mean_gap)),
+            checkpoints: Vec::new(),
+            exits: 0,
+            events_before: 0,
+            path: vec![(Arc::new(()), 0)],
+        }
+    }
+
+    /// A recording that goes on from `mark`, with nothing recorded before it: for a machine
+    /// that starts its life at a snapshot. Its exits are counted on from the mark's, so
+    /// its state hashes fall where the first machine's would and say the same. Its trace
+    /// and its list of state hashes hold only what comes after the mark.
+    #[must_use]
+    pub fn from_mark(how: Recording, mark: &RecorderMark) -> Self {
+        let mut recorder = Self::new(how);
+        recorder.preemption.clone_from(&mark.preemption);
+        recorder.exits = mark.exits;
+        recorder.events_before = mark.events();
+        recorder.path = vec![(Arc::new(()), mark.events())];
+        recorder
+    }
+
+    /// How far the run's trace has got, a first machine's part counted in.
+    fn events(&self) -> usize {
+        self.events_before + self.trace.len()
+    }
+
+    /// Runs the guest for one burst. Returns why the run ended, when it did. Otherwise the
+    /// guest stands at a burst boundary, and a state hash has been taken if the recording
+    /// takes them.
+    ///
+    /// # Errors
+    ///
+    /// Fails only when the host side fails.
+    pub fn burst<V: Vcpu, B: Board, C: Clock>(
+        &mut self,
+        vcpu: &mut V,
+        board: &mut B,
+        clock: &mut C,
+    ) -> Result<Option<Stop>, V::Error> {
+        let limits = Limits {
+            max_exits: self.how.burst.max(1).min(self.how.max_exits.saturating_sub(self.exits)),
+            max_work: self.how.max_work,
+            preemption: self.preemption.as_mut(),
+        };
+        let (stop, ran) = run_limited(vcpu, board, clock, &mut self.trace, limits)?;
+        self.exits += ran;
+        if stop != Stop::ExitLimit || self.exits >= self.how.max_exits {
+            return Ok(Some(stop));
+        }
+        if self.how.checkpoints {
+            let state = machine_state(vcpu, board, clock, self.preemption.as_ref())?;
+            self.checkpoints.push(Checkpoint::of(&state, self.exits, self.events(), vcpu.work()));
+        }
+        Ok(None)
+    }
+
+    /// The state hashes of the machine as it stands, as a checkpoint: what
+    /// [`Recorder::burst`] takes at a burst boundary, for a caller that wants one of its
+    /// own.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the CPU's state cannot be read.
+    pub fn checkpoint<V: Vcpu, B: Board, C: Clock>(
+        &self,
+        vcpu: &V,
+        board: &B,
+        clock: &C,
+    ) -> Result<Checkpoint, V::Error> {
+        let state = machine_state(vcpu, board, clock, self.preemption.as_ref())?;
+        Ok(Checkpoint::of(&state, self.exits, self.events(), vcpu.work()))
+    }
+
+    /// Every piece of the machine's state as it stands, in full: what
+    /// [`Recorder::checkpoint`] takes the hashes of. For a caller that wants to name the
+    /// field in which two states differ.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the CPU's state cannot be read.
+    pub fn state<V: Vcpu, B: Board, C: Clock>(
+        &self,
+        vcpu: &V,
+        board: &B,
+        clock: &C,
+    ) -> Result<Vec<StatePart>, V::Error> {
+        machine_state(vcpu, board, clock, self.preemption.as_ref())
+    }
+
+    /// How many exits the guest has caused.
+    #[must_use]
+    pub fn exits(&self) -> u64 {
+        self.exits
+    }
+
+    /// The exits recorded so far.
+    #[must_use]
+    pub fn trace(&self) -> &Trace {
+        &self.trace
+    }
+
+    /// The state hashes taken so far.
+    #[must_use]
+    pub fn checkpoints(&self) -> &[Checkpoint] {
+        &self.checkpoints
+    }
+
+    /// Where the recording stands, for a snapshot taken now.
+    #[must_use]
+    pub fn mark(&self) -> RecorderMark {
+        RecorderMark {
+            trace: self.trace.mark(),
+            preemption: self.preemption.clone(),
+            checkpoints: self.checkpoints.len(),
+            exits: self.exits,
+            events_before: self.events_before,
+            on: Arc::clone(&self.path[self.path.len() - 1].0),
+        }
+    }
+
+    /// Which stretch of the path `mark` lies on, when it lies on the path at all: it was
+    /// taken from this recording, and the recording has not left the place since.
+    fn stretch_of(&self, mark: &RecorderMark) -> Option<usize> {
+        let at = mark.events();
+        self.path.iter().enumerate().position(|(index, (token, from))| {
+            Arc::ptr_eq(token, &mark.on)
+                && *from <= at
+                && self.path.get(index + 1).is_none_or(|(_, next)| at <= *next)
+        })
+    }
+
+    /// Follows a machine that has been put back to the snapshot `mark` was taken with. The
+    /// exits are counted on from the mark's, and the preemption points are the ones that
+    /// were still to come then.
+    ///
+    /// When the mark lies **on the path** the recording is on, everything recorded since
+    /// is forgotten, and the answer is `true`. The recording is still that of one whole
+    /// run: of the run that went straight from the mark to wherever the machine goes now.
+    ///
+    /// When it does not, the machine has gone to a place this recording never passed
+    /// through or has left since: a snapshot of another branch, or one from a path that
+    /// was given up. What led there is not here to keep. The recording then **starts
+    /// afresh** at the mark, as [`Recorder::from_mark`] does, and the answer is `false`:
+    /// its trace and its state hashes hold only what comes after.
+    pub fn rewind(&mut self, mark: &RecorderMark) -> bool {
+        self.preemption.clone_from(&mark.preemption);
+        self.exits = mark.exits;
+        let on_the_path = self.stretch_of(mark);
+        match on_the_path {
+            Some(stretch) => {
+                self.trace.rewind(&mark.trace);
+                self.checkpoints.truncate(mark.checkpoints);
+                self.path.truncate(stretch + 1);
+            }
+            None => {
+                self.trace = if self.how.trace { Trace::new() } else { Trace::off() };
+                self.checkpoints.clear();
+                self.events_before = mark.events();
+                self.path.clear();
+            }
+        }
+        // From here on the machine may go another way: a new stretch.
+        self.path.push((Arc::new(()), mark.events()));
+        on_the_path.is_some()
+    }
+
+    /// The record of the run, which ended with `stop`.
+    ///
+    /// The record's `memory` is left empty: the core does not know where guest memory is.
+    /// The caller fills it in.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the CPU's state cannot be read.
+    pub fn finish<V: Vcpu, B: Board, C: Clock>(
+        self,
+        stop: Stop,
+        vcpu: &V,
+        board: &B,
+        clock: &C,
+    ) -> Result<RunRecord, V::Error> {
+        let end_state = machine_state(vcpu, board, clock, self.preemption.as_ref())?;
+        Ok(RunRecord {
+            stop,
+            exits: self.exits,
+            work: vcpu.work(),
+            end: Checkpoint::of(&end_state, self.exits, self.events(), vcpu.work()),
+            end_state,
+            checkpoints: self.checkpoints,
+            regs: vcpu.regs()?,
+            console: board.console().to_vec(),
+            journals: board.journals(),
+            memory: Vec::new(),
+            trace: self.trace,
+        })
+    }
+}
+
 /// Runs a guest from where it stands to its stop, in bursts, and collects the record.
 ///
 /// `after_burst` is called at every stop, with the guest standing still. It is where a
@@ -263,41 +539,15 @@ pub fn record<V: Vcpu, B: Board, C: Clock>(
     how: Recording,
     mut after_burst: impl FnMut(&B),
 ) -> Result<RunRecord, V::Error> {
-    let mut trace = if how.trace { Trace::new() } else { Trace::off() };
-    let mut preemption = how.preempt.map(|plan| Preemption::new(plan.seed, plan.mean_gap));
-    let mut checkpoints = Vec::new();
-    let mut exits = 0u64;
+    let mut recorder = Recorder::new(how);
     let stop = loop {
-        let limits = Limits {
-            max_exits: how.burst.max(1).min(how.max_exits - exits),
-            max_work: how.max_work,
-            preemption: preemption.as_mut(),
-        };
-        let (stop, ran) = run_limited(vcpu, board, clock, &mut trace, limits)?;
-        exits += ran;
+        let stop = recorder.burst(vcpu, board, clock)?;
         after_burst(board);
-        if stop != Stop::ExitLimit || exits >= how.max_exits {
+        if let Some(stop) = stop {
             break stop;
         }
-        if how.checkpoints {
-            let state = machine_state(vcpu, board, clock, preemption.as_ref())?;
-            checkpoints.push(Checkpoint::of(&state, exits, trace.len(), vcpu.work()));
-        }
     };
-    let end_state = machine_state(vcpu, board, clock, preemption.as_ref())?;
-    Ok(RunRecord {
-        stop,
-        exits,
-        work: vcpu.work(),
-        end: Checkpoint::of(&end_state, exits, trace.len(), vcpu.work()),
-        end_state,
-        checkpoints,
-        regs: vcpu.regs()?,
-        console: board.console().to_vec(),
-        journals: board.journals(),
-        memory: Vec::new(),
-        trace,
-    })
+    recorder.finish(stop, vcpu, board, clock)
 }
 
 /// The first place where two runs of the same guest disagree.
@@ -945,6 +1195,126 @@ mod tests {
             trace
         };
         assert!(matches!(first_difference(&a, &b), Some(Difference::Trace { index: 0, .. })));
+    }
+
+    /// A guest that prints `text` one byte per exit, eight units of work apart, and halts.
+    fn printing(text: &[u8]) -> Vec<Step> {
+        let mut steps = Vec::new();
+        for byte in text {
+            steps.push(Step::Work(8));
+            steps.push(Step::exit(
+                0x100b,
+                ExitKind::PortOut { port: COM1, size: 1, data: vec![*byte] },
+            ));
+        }
+        steps.push(Step::exit(0x100f, ExitKind::Hlt));
+        steps
+    }
+
+    #[test]
+    fn a_recording_driven_burst_by_burst_is_the_recording_made_in_one_call() {
+        use crate::clock::VirtualClock;
+        use crate::work::Pace;
+
+        let how = Recording::every(100, 2);
+        let clock = || VirtualClock::on_work(Pace::new(1, 4), 100);
+        let whole = record(
+            &mut ScriptedVcpu::new(printing(b"snapshot")),
+            &mut FirstBoard::new(),
+            &mut clock(),
+            how,
+            |_| {},
+        )
+        .expect("the script is long enough");
+
+        let (mut vcpu, mut board, mut clock) =
+            (ScriptedVcpu::new(printing(b"snapshot")), FirstBoard::new(), clock());
+        let mut recorder = Recorder::new(how);
+        let mut bursts = 0;
+        let stop = loop {
+            bursts += 1;
+            if let Some(stop) = recorder.burst(&mut vcpu, &mut board, &mut clock).expect("a burst")
+            {
+                break stop;
+            }
+            // Between two bursts the recording says where it stands.
+            assert_eq!(recorder.exits(), 2 * bursts);
+            assert_eq!(recorder.checkpoints().len() as u64, bursts);
+            assert_eq!(recorder.trace().len() as u64, 2 * bursts);
+            let own = recorder.checkpoint(&vcpu, &board, &clock).expect("a checkpoint");
+            assert_eq!(Some(&own), recorder.checkpoints().last());
+        };
+        assert_eq!(stop, Stop::Halted);
+        let pieces = recorder.finish(stop, &vcpu, &board, &clock).expect("the record");
+        assert_eq!(first_difference(&whole, &pieces), None);
+        assert_eq!(whole.fingerprint(), pieces.fingerprint());
+    }
+
+    #[test]
+    fn a_recording_goes_back_to_a_mark_and_a_branch_counts_on_from_one() {
+        use crate::clock::VirtualClock;
+        use crate::work::Pace;
+
+        let how = Recording {
+            preempt: Some(Preempt { seed: Seed(4), mean_gap: 1_000 }),
+            ..Recording::every(100, 2)
+        };
+        // The scripted CPU cannot go back, and need not: what is tested is the recording.
+        let script = printing(b"a text long enough for every burst of this test");
+        let (mut vcpu, mut board) = (ScriptedVcpu::new(script), FirstBoard::new());
+        let mut clock = VirtualClock::on_work(Pace::new(1, 4), 100);
+        let mut recorder = Recorder::new(how);
+        assert_eq!(recorder.burst(&mut vcpu, &mut board, &mut clock).expect("a burst"), None);
+        let mark = recorder.mark();
+        assert_eq!((mark.exits(), mark.events(), mark.checkpoints()), (2, 2, 1));
+        let kept = (recorder.trace().clone(), recorder.checkpoints().to_vec());
+
+        // The machine goes on, and is then put back: the recording forgets what came after.
+        for _ in 0..2 {
+            assert_eq!(recorder.burst(&mut vcpu, &mut board, &mut clock).expect("a burst"), None);
+        }
+        assert_eq!((recorder.exits(), recorder.checkpoints().len()), (6, 3));
+        let later = recorder.mark();
+        assert!(recorder.rewind(&mark), "the mark is on the recording's own path");
+        assert_eq!(recorder.mark(), mark);
+        assert_eq!((recorder.trace(), recorder.checkpoints()), (&kept.0, &kept.1[..]));
+        assert_eq!(recorder.trace().counts(), kept.0.counts());
+
+        // The same mark again, and again after going on: still on the path.
+        assert!(recorder.rewind(&mark));
+        assert_eq!(recorder.burst(&mut vcpu, &mut board, &mut clock).expect("a burst"), None);
+        assert!(recorder.rewind(&mark));
+        assert_eq!((recorder.trace(), recorder.checkpoints()), (&kept.0, &kept.1[..]));
+
+        // The mark taken ahead, on the path that was given up: the recording cannot have
+        // what led there any more, so it starts afresh at that mark.
+        let mut elsewhere = recorder.clone();
+        assert!(!elsewhere.rewind(&later));
+        assert!(elsewhere.trace().is_empty() && elsewhere.checkpoints().is_empty());
+        assert_eq!((elsewhere.exits(), elsewhere.mark().events()), (later.exits(), later.events()));
+        // From there it has a path again, and its own marks are on it.
+        let there = elsewhere.mark();
+        assert_eq!(elsewhere.burst(&mut vcpu, &mut board, &mut clock).expect("a burst"), None);
+        assert!(elsewhere.rewind(&there));
+        // And the first mark is not: the recording no longer holds the way to it.
+        assert!(!elsewhere.rewind(&mark));
+
+        // A branch starts with nothing recorded, and counts its exits and its trace on
+        // from the mark: its first state hash is the third of the run.
+        let mut branch = Recorder::from_mark(how, &mark);
+        assert!(branch.trace().is_empty() && branch.checkpoints().is_empty());
+        assert_eq!(branch.burst(&mut vcpu, &mut board, &mut clock).expect("a burst"), None);
+        let first = &branch.checkpoints()[0];
+        assert_eq!((first.exits, first.events), (mark.exits() + 2, mark.events() + 2));
+        assert_eq!(branch.mark().events(), mark.events() + 2);
+
+        // With a seed of its own a branch has other preemption points, from where it is.
+        let reseeded = mark.clone().reseeded(Seed(5), 16);
+        assert_ne!(reseeded, mark);
+        assert_eq!(mark.clone().reseeded(Seed(5), 16), reseeded);
+        assert_ne!(mark.clone().reseeded(Seed(6), 16), reseeded);
+        let next_at = |mark: &RecorderMark| mark.preemption.as_ref().map(Preemption::next_at);
+        assert!(next_at(&reseeded) > Some(16));
     }
 
     #[test]

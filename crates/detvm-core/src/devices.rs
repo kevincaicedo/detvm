@@ -123,7 +123,9 @@ pub struct Journal {
 }
 
 /// The whole "computer" of milestone M0: a CPU, some memory and one output port.
-#[derive(Debug, Default)]
+///
+/// A copy of it is a snapshot of it: the console is all the state it has.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FirstBoard {
     console: Vec<u8>,
 }

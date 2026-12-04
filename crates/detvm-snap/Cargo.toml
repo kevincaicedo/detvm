@@ -1,0 +1,24 @@
+[package]
+name = "detvm-snap"
+description = "Snapshots for detvm: a machine saved, put back, and branched"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+detvm-core.workspace = true
+detvm-devices.workspace = true
+
+# A snapshot is of a machine under KVM. On any other system the crate still builds, and
+# holds the part that is plain data: the image of a memory that snapshots share.
+[target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dependencies]
+detvm-kvm.workspace = true
+
+# The stop logic's margin, for the tests of a stop after a restore.
+[target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dev-dependencies]
+detvm-progress.workspace = true
+
+[lints]
+workspace = true

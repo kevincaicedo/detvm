@@ -28,6 +28,8 @@ mod linux;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod machines;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod ram;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod stall;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod stats;
@@ -39,15 +41,17 @@ pub use count::{CountPlan, CountReport, Tally, WrongRound, count};
 pub use leaky_clock::LeakyClock;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub use linux::{
-    DirtyLog, DirtyPages, Error, GuestRam, Kvm, KvmVcpu, Pmu, Stepped, Stops, Vm, cores_for_guests,
-    is_small_core, pin_to_cpu,
+    CpuState, Error, Kvm, KvmVcpu, Pmu, Stepped, Stops, Vm, cores_for_guests, is_small_core,
+    pin_to_cpu,
 };
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub use machines::{
     CHECKPOINT_EVERY, Counter, FLAT_RAM_LEN, FLAT64_RAM_LEN, HostReport, LinuxBoot, Machine, Setup,
-    Work, flat_machine, flat_machine_with_ram, linux_machine, on_cpu, record_flat, record_flat_on,
-    run_flat, run_flat64, with_memory,
+    Work, branch_machine, check_memory, flat_machine, flat_machine_with_ram, linux_machine, on_cpu,
+    record_flat, record_flat_on, run_flat, run_flat64, with_memory,
 };
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub use ram::{DirtyPages, GuestRam, MemoryTracker, SealedMemory};
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub use stall::StallGuard;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]

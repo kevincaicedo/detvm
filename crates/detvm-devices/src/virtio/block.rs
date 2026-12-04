@@ -120,17 +120,27 @@ pub struct Block {
 }
 
 impl Block {
+    /// The row of durations of disk `index` under `seed`. Each disk has its own, so adding
+    /// a disk changes no other's.
+    fn durations(index: usize, seed: Seed) -> Stream {
+        Stream::new(seed, &format!("detvm 2026: how long the requests of disk {index} take"))
+    }
+
+    /// From here on the requests take as long as `seed` says, from its first draw. For a
+    /// branch of a run.
+    pub fn reseed(&mut self, seed: Seed) {
+        self.durations = Self::durations(self.index, seed);
+    }
+
     /// Disk number `index` of a machine, holding `disk`. How long its requests take is
     /// drawn from `seed`.
     #[must_use]
     pub fn new(index: usize, disk: Disk, seed: Seed) -> Self {
-        // Each disk has its own row of durations, so adding a disk changes no other's.
-        let purpose = format!("detvm 2026: how long the requests of disk {index} take");
         Self {
             transport: Transport::new(DEVICE_ID, SEG_MAX | FLUSH, 1),
             disk,
             index,
-            durations: Stream::new(seed, &purpose),
+            durations: Self::durations(index, seed),
             free_at_ns: 0,
             waiting: VecDeque::new(),
             next_serial: 0,

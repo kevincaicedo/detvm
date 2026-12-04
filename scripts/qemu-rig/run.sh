@@ -159,14 +159,15 @@ if [ -n "$kernel_dir" ] && [ ! -f "$kernel_dir/vmlinuz" ]; then
     mv "$kernel_dir.part" "$kernel_dir"
 fi
 
-# Build detvm and the KVM tests as static Linux programs.
+# Build detvm and the KVM tests as static Linux programs. The tests are those of the two
+# crates that have tests under KVM: detvm-kvm, and since M7 detvm-snap.
 echo "qemu-rig: building for $target" >&2
 cd "$repo"
 cargo build --release --locked --target "$target" -p detvm
 # Without colour: the names are read from cargo's own lines, and a host that asks cargo for
 # colour (CARGO_TERM_COLOR=always, as the CI workflow does) would put codes in front of them.
 test_binaries="$(
-    cargo test --color never --release --locked --target "$target" -p detvm-kvm --no-run 2>&1 \
+    cargo test --color never --release --locked --target "$target" -p detvm-kvm -p detvm-snap --no-run 2>&1 \
         | sed -n 's|^ *Executable tests/\(.*\)\.rs (\(.*\))$|\1 \2|p'
 )"
 [ -n "$test_binaries" ] || { echo "qemu-rig: could not find the test binaries" >&2; exit 2; }
@@ -228,10 +229,27 @@ rm -rf "$root"
 # Boot it. The default CPU, `max`, is every feature the emulator has, SVM included. The serial
 # port is the console, and comes out on this terminal. perl's alarm stands in for `timeout`, which a Mac
 # does not have.
+# On this machine's own CPU the test machine stays on one core, a fast one, as every guest
+# of detvm's does. A CPU with two kinds of core keeps the vector registers' "in use" marks
+# differently on each kind (milestone M2). A test machine that the host moves from one kind
+# to the other in the middle of a check then sees two states for one guest, and the check
+# fails for a reason that is this machine's. Tried in M7: moved between a fast core and a
+# small one fifty times a second, eleven tests fail in that one piece of state; moved
+# between two fast cores, none does.
+pin=()
+if [ "$accel" = kvm ] && command -v taskset > /dev/null 2>&1; then
+    core="$("target/$target/release/detvm" cores 2> /dev/null | awk '{ print $NF; exit }')"
+    if [ -n "$core" ]; then
+        pin=(taskset -c "$core")
+        echo "qemu-rig: the test machine is kept on CPU $core" >&2
+    fi
+fi
+
 echo "qemu-rig: booting the test machine (cpu: $cpu, accel: $accel, kernel: $rig_kernel)" >&2
 log="$cache/last-run.log"
 set +e
 perl -e 'alarm shift; exec @ARGV' "$timeout_seconds" \
+    ${pin[@]+"${pin[@]}"} \
     qemu-system-x86_64 \
         -machine q35 -accel "$accel" -cpu "$cpu" -smp 1 -m 2048 \
         -nodefaults -display none -monitor none -serial stdio -no-reboot \

@@ -235,6 +235,40 @@ impl Trace {
     pub fn is_empty(&self) -> bool {
         self.events.is_empty()
     }
+
+    /// Where the trace stands now, to come back to with [`Trace::rewind`].
+    #[must_use]
+    pub fn mark(&self) -> TraceMark {
+        TraceMark { len: self.events.len(), counts: self.counts.clone() }
+    }
+
+    /// Forgets everything recorded and counted since `mark` was taken: what a run does to
+    /// its trace when the machine is put back to a snapshot.
+    pub fn rewind(&mut self, mark: &TraceMark) {
+        self.events.truncate(mark.len);
+        self.counts.clone_from(&mark.counts);
+    }
+}
+
+/// A place in a [`Trace`]: see [`Trace::mark`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TraceMark {
+    len: usize,
+    counts: BTreeMap<&'static str, u64>,
+}
+
+impl TraceMark {
+    /// How many exits the trace held.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Whether the trace held no exit.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
 }
 
 struct Hex<'a>(&'a [u8]);

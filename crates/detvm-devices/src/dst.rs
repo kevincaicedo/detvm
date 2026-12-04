@@ -19,7 +19,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 
-use detvm_core::{Seed, StateBytes, Stream};
+use detvm_core::{Log, Seed, StateBytes, Stream};
 
 /// The first of the three ports.
 pub const BASE: u16 = 0xd50;
@@ -78,11 +78,18 @@ pub struct Dst {
     /// The virtual time the guest said its set-up was complete.
     setup_complete_ns: Option<u64>,
     exit_code: Option<u8>,
-    journal: Vec<String>,
+    /// It grows with the run, so it is a list whose copies share their lines.
+    journal: Log<String>,
     assertions: BTreeMap<String, Verdicts>,
 }
 
 impl Dst {
+    /// From here on the random numbers are those of `seed`, from its first. For a branch of
+    /// a run, which goes its own way from a snapshot.
+    pub fn reseed(&mut self, seed: Seed) {
+        self.random = Stream::new(seed, PURPOSE);
+    }
+
     /// A channel whose random numbers come from `seed`.
     #[must_use]
     pub fn new(seed: Seed) -> Self {
@@ -93,7 +100,7 @@ impl Dst {
             random: Stream::new(seed, PURPOSE),
             setup_complete_ns: None,
             exit_code: None,
-            journal: Vec::new(),
+            journal: Log::new(),
             assertions: BTreeMap::new(),
         }
     }
@@ -112,7 +119,7 @@ impl Dst {
 
     /// Everything the guest said, one line each, in order.
     #[must_use]
-    pub fn journal(&self) -> &[String] {
+    pub fn journal(&self) -> &Log<String> {
         &self.journal
     }
 
@@ -253,7 +260,7 @@ mod tests {
         assert_eq!(dst.exit_code(), Some(3));
         say(&mut dst, command::EXIT, &[0], 200);
         assert_eq!(dst.exit_code(), Some(3));
-        assert_eq!(dst.journal(), ["t=100 exit 3", "t=200 exit 0"]);
+        assert_eq!(dst.journal().to_vec(), ["t=100 exit 3", "t=200 exit 0"]);
 
         // With no message the code is zero.
         let mut dst = Dst::new(Seed(0));
@@ -279,7 +286,7 @@ mod tests {
         say(&mut dst, command::ASSERT_FAILED, b"a read sees the last write", 40);
         say(&mut dst, command::ASSERT_FAILED, b"the counter only grows", 50);
         assert_eq!(
-            dst.journal(),
+            dst.journal().to_vec(),
             [
                 "t=10 log node server is up",
                 "t=20 assertion held: a read sees the last write",
@@ -323,6 +330,28 @@ mod tests {
     }
 
     #[test]
+    fn a_channel_given_another_seed_goes_on_with_that_seeds_numbers() {
+        let number = |dst: &mut Dst| -> u64 {
+            say(dst, command::RANDOM, &[], 0);
+            assert_eq!(dst.read(REPLY_LEN), 8);
+            let mut bytes = [0; 8];
+            for byte in &mut bytes {
+                *byte = dst.read(DATA);
+            }
+            u64::from_le_bytes(bytes)
+        };
+        let mut dst = Dst::new(Seed(1));
+        let first = number(&mut dst);
+        // From here on, seed 2: its first number, and not the second of seed 1.
+        let mut branch = dst.clone();
+        branch.reseed(Seed(2));
+        let (stayed, went) = (number(&mut dst), number(&mut branch));
+        assert_ne!(stayed, went);
+        assert_eq!(went, number(&mut Dst::new(Seed(2))));
+        assert_ne!(first, stayed);
+    }
+
+    #[test]
     fn a_reply_nobody_read_does_not_leak_into_the_next() {
         let mut dst = Dst::new(Seed(1));
         say(&mut dst, command::RANDOM, &[], 0);
@@ -351,14 +380,14 @@ mod tests {
     fn a_guest_cannot_put_line_breaks_or_control_codes_into_the_journal() {
         let mut dst = Dst::new(Seed(0));
         say(&mut dst, command::LOG, b"one\ntwo\x1b[31m\xff", 0);
-        assert_eq!(dst.journal(), ["t=0 log one.two.[31m\u{fffd}"]);
+        assert_eq!(dst.journal().to_vec(), ["t=0 log one.two.[31m\u{fffd}"]);
     }
 
     #[test]
     fn an_unknown_command_is_noted_and_takes_its_message_with_it() {
         let mut dst = Dst::new(Seed(0));
         say(&mut dst, 0x7e, b"abc", 4);
-        assert_eq!(dst.journal(), ["t=4 unknown command 0x7e with 3 bytes"]);
+        assert_eq!(dst.journal().to_vec(), ["t=4 unknown command 0x7e with 3 bytes"]);
         say(&mut dst, command::LOG, b"clean", 5);
         assert_eq!(dst.journal()[1], "t=5 log clean");
     }

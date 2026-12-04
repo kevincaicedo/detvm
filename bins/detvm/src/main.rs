@@ -8,6 +8,8 @@
 mod devices;
 mod report;
 mod saved;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod snapshots;
 
 use std::io::{self, Write};
 use std::path::Path;
@@ -23,7 +25,7 @@ use detvm_devices::Disk;
 use detvm_devices::disk::{BadDisk, SECTOR};
 
 const USAGE: &str = "\
-detvm, a deterministic virtual machine monitor (milestone M6)
+detvm, a deterministic virtual machine monitor (milestone M7)
 
 Usage:
   detvm run <guest> [--trace] [--max-exits N] [--long] [--pc]
@@ -43,6 +45,32 @@ Usage:
       state every so many exits, the registers, the serial output, what the guest told
       the monitor, every packet through the switch, what is on each disk at the end,
       and all of memory. When two runs differ, show where.
+
+  detvm rewind <guest> | --kernel <vmlinux> ... [--every-ms N] [--ahead-ms N]
+               [--from-ms N] [--times N]
+      Snapshots, put back in place. Run the guest once, untouched. Then run it again
+      on another core, and every N milliseconds of its time (--every-ms, default 10,
+      from --from-ms on, at most --times times): take a snapshot, let the guest run
+      ahead (--ahead-ms, default as far as --every-ms), put the snapshot back, and let
+      it run the same stretch again. Both times through the stretch must give the same
+      exits and the same state hashes. At the end the whole second run must be the
+      first one, hash for hash. Prints for every snapshot how many pages it copied and
+      how long that took, and the same for every restore. A snapshot is taken between
+      two bursts of --checkpoint-every exits, so --every-ms 0 is one at every burst.
+      Exit status 1 when a stretch or the run differs.
+
+  detvm branch <guest> | --kernel <vmlinux> ... [--at-ms N] [--branches N] [--for-ms N]
+      Snapshots, as the start of many machines. Run the guest to --at-ms of its time
+      (default: until it tells the monitor that its set-up is complete), take a
+      snapshot there and seal its memory in a file. Then start N machines from it at
+      once (default 8), each on a core of its own and with seeds of its own (the
+      run's seeds plus 1, 2, ...), and run each to its end, or for --for-ms of the
+      guest's time. Then run each branch again, alone, on another core: it must be
+      the branch it was among the others. One more branch keeps the first machine's
+      seeds, and must be the first machine from the snapshot on. Exit status 1 when
+      one of them differs.
+
+  For both, a flat guest gets the devices of a PC, as with --pc.
 
   detvm count [--rounds N] [--spins N] [--length BYTES] [--pages N] [--cpu LIST]
               [--storm CYCLES] [--neighbour HZ] [--forget-every N] [--keep N]
@@ -185,11 +213,19 @@ can be given more than once:
                         clock.
   --leak net-thread     Carry frames from the switch to the cards on a second thread,
                         which hands each one over when the host gets to it.
+  --leak snapshot-timer For rewind: put every snapshot back without its timer chip,
+                        which keeps the count it has got to.
+  --leak snapshot-registers
+                        For rewind: put every snapshot back without the CPU's general
+                        registers.
+  --leak snapshot-device-pages
+                        For rewind: put back only the pages of memory that KVM lists
+                        as written, which leaves out the ones only a device wrote.
   --no-rng-seed         Boot the kernel without a seed for its random numbers.
 
 Exit status: 0 the guest ran and halted, or ended the run with exit code 0. 1 twin
 runs differ (or a replay is not its record, or a round of `count` or a stop of `stops`
-was not exact). 2 detvm could not run the guest, refused to, or gave up on it. 3 the
+was not exact, or a snapshot put back or branched did not give the same run). 2 detvm could not run the guest, refused to, or gave up on it. 3 the
 guest ended in another way (reset, fault, exit limit, work limit). 4 the guest ended
 the run with another exit code, or one of its assertions failed.
 ";
@@ -267,6 +303,8 @@ fn command(args: &[String]) -> Result<ExitCode, String> {
         "stops" => stops(&Options::parse(rest)?),
         "step" => step(&Options::parse(rest)?),
         "replay" => replay(&Options::parse(rest)?),
+        "rewind" => rewind(&Options::parse(rest)?),
+        "branch" => branch(&Options::parse(rest)?),
         "image" => image(&Options::parse(rest)?),
         "cpu" => cpu(&Options::parse(rest)?),
         "cores" => {
@@ -352,6 +390,29 @@ struct Options {
     count: CountOptions,
     /// For `replay`: which run of the directory.
     run: u64,
+    /// For `rewind` and `branch`.
+    snap: SnapOptions,
+}
+
+/// The options of the snapshot commands, `rewind` and `branch`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SnapOptions {
+    /// `rewind`: how far apart the snapshots are, in milliseconds of the guest's time.
+    every_ms: u64,
+    /// `rewind`: how far the guest runs ahead of a snapshot before it is put back. `None`:
+    /// as far as to the next snapshot.
+    ahead_ms: Option<u64>,
+    /// `rewind`: the guest's time of the first snapshot.
+    from_ms: u64,
+    /// `rewind`: the most snapshots to take.
+    times: Option<u64>,
+    /// `branch`: the guest's time of the snapshot. `None`: when the guest says that its
+    /// set-up is complete.
+    at_ms: Option<u64>,
+    /// `branch`: how many branches.
+    branches: u64,
+    /// `branch`: how long each branch runs. `None`: to the end of the run.
+    for_ms: Option<u64>,
 }
 
 /// What moves the guest's clock.
@@ -455,6 +516,15 @@ impl Options {
                 keep: 10,
             },
             run: 1,
+            snap: SnapOptions {
+                every_ms: 10,
+                ahead_ms: None,
+                from_ms: 0,
+                times: None,
+                at_ms: None,
+                branches: 8,
+                for_ms: None,
+            },
         }
     }
 
@@ -532,6 +602,13 @@ impl Options {
                         .map_err(|_| "--keep is too large".to_owned())?;
                 }
                 "--stall-seconds" => options.stall_seconds = number(arg, args.next())?,
+                "--every-ms" => options.snap.every_ms = number(arg, args.next())?,
+                "--ahead-ms" => options.snap.ahead_ms = Some(number(arg, args.next())?),
+                "--from-ms" => options.snap.from_ms = number(arg, args.next())?,
+                "--times" => options.snap.times = Some(number(arg, args.next())?),
+                "--at-ms" => options.snap.at_ms = Some(number(arg, args.next())?),
+                "--branches" => options.snap.branches = number(arg, args.next())?,
+                "--for-ms" => options.snap.for_ms = Some(number(arg, args.next())?),
                 "--leak" => options.leaks.plant(&text(arg, args.next())?)?,
                 flag if flag.starts_with("--") => return Err(format!("unknown option `{flag}`")),
                 name if options.guest.is_none() => options.guest = Some(name.to_owned()),
@@ -543,6 +620,9 @@ impl Options {
         }
         if options.checkpoint_every == 0 {
             return Err("--checkpoint-every needs at least 1".to_owned());
+        }
+        if options.snap.branches == 0 {
+            return Err("--branches needs at least 1".to_owned());
         }
         if options.clock == ClockKind::Exits && options.pace.is_some() {
             return Err("--pace is what work is worth on the clock, and --clock exits does not \
@@ -731,6 +811,19 @@ impl Options {
         Ok((options, kind))
     }
 
+    /// Refuses a leak that only `rewind` can plant: in any other command it would be
+    /// named in the run's record and do nothing.
+    fn no_snapshot_leak(&self, command: &str) -> Result<(), String> {
+        match self.leaks.snapshot {
+            Some(leak) => Err(format!(
+                "--leak {} is about putting a snapshot back: `{command}` takes none. Use \
+                 `detvm rewind`.",
+                leak.name()
+            )),
+            None => Ok(()),
+        }
+    }
+
     /// Where the guest of a run with these options gets what it does not cause itself: as
     /// the user said, or at the exact W whenever W is counted. With the planted leak that
     /// puts the host's work in the count, at exits: a stop at a count that the host
@@ -902,6 +995,31 @@ struct Leaks {
     /// Frames between network cards travel through a second thread, and arrive when the
     /// host gets round to it.
     net_thread: bool,
+    /// A restore leaves one piece of the snapshot out.
+    snapshot: Option<SnapshotLeak>,
+}
+
+/// A piece of state that a restore leaves out on purpose: for `rewind`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SnapshotLeak {
+    /// The timer chip.
+    Timer,
+    /// The CPU's general registers.
+    Registers,
+    /// The pages of memory that only a device wrote.
+    DevicePages,
+}
+
+impl SnapshotLeak {
+    const ALL: [Self; 3] = [Self::Timer, Self::Registers, Self::DevicePages];
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Timer => "snapshot-timer",
+            Self::Registers => "snapshot-registers",
+            Self::DevicePages => "snapshot-device-pages",
+        }
+    }
 }
 
 impl Leaks {
@@ -915,6 +1033,7 @@ impl Leaks {
         names.extend(self.no_step.then_some("no-step"));
         names.extend(self.disk_time.then_some("disk-host-time"));
         names.extend(self.net_thread.then_some("net-thread"));
+        names.extend(self.snapshot.map(SnapshotLeak::name));
         if names.is_empty() { "none".to_owned() } else { names.join(" ") }
     }
 
@@ -927,11 +1046,22 @@ impl Leaks {
             "no-step" => self.no_step = true,
             "disk-host-time" => self.disk_time = true,
             "net-thread" => self.net_thread = true,
+            _ if SnapshotLeak::ALL.iter().any(|leak| leak.name() == name) => {
+                let leak = SnapshotLeak::ALL.into_iter().find(|leak| leak.name() == name);
+                if self.snapshot.is_some_and(|planted| Some(planted) != leak) {
+                    return Err(
+                        "a restore can leave out one piece of the snapshot, not two".to_owned()
+                    );
+                }
+                self.snapshot = leak;
+            }
             _ => {
                 let leak = Leak::by_name(name).ok_or_else(|| {
                     format!(
                         "--leak takes `rdrand`, `host-cpuid`, `host-tsc`, `host-time`, \
-                         `host-work`, `no-step`, `disk-host-time` or `net-thread`, got `{name}`"
+                         `host-work`, `no-step`, `disk-host-time`, `net-thread`, \
+                         `snapshot-timer`, `snapshot-registers` or `snapshot-device-pages`, \
+                         got `{name}`"
                     )
                 })?;
                 if self.cpu.is_some_and(|planted| planted != leak) {
@@ -1253,6 +1383,7 @@ fn wrap(text: &str, width: usize) -> Vec<String> {
 }
 
 fn run(options: &Options) -> Result<ExitCode, String> {
+    options.no_snapshot_leak("run")?;
     let guest = options.guest()?;
     if matches!(guest, Guest::Linux { .. }) {
         return Err("`run` is for flat guests. Use `detvm boot` for a kernel.".to_owned());
@@ -1275,6 +1406,7 @@ fn run(options: &Options) -> Result<ExitCode, String> {
 }
 
 fn boot(options: &Options) -> Result<ExitCode, String> {
+    options.no_snapshot_leak("boot")?;
     let guest = options.guest()?;
     if matches!(guest, Guest::Flat { .. }) {
         return Err("`boot` needs --kernel. Use `detvm run` for a flat guest.".to_owned());
@@ -1313,6 +1445,7 @@ fn boot(options: &Options) -> Result<ExitCode, String> {
 }
 
 fn twin(options: &Options) -> Result<ExitCode, String> {
+    options.no_snapshot_leak("twin")?;
     let guest = options.guest()?;
     let first = run_guest(&guest, options.mode(&guest, 0, Kind::Twin))?;
     eprintln!("detvm: run 1 on CPU {}: {}", first.cpu, summary(&first.record));
@@ -1642,6 +1775,18 @@ fn run_guest(guest: &Guest, mode: RunMode) -> Result<Ran, String> {
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn guest_cores() -> Result<Vec<usize>, String> {
     detvm_kvm::cores_for_guests().map_err(|error| kvm_error(&error))
+}
+
+/// `detvm rewind`: a run with snapshots and restores in it, against the run without.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn rewind(options: &Options) -> Result<ExitCode, String> {
+    snapshots::rewind(options)
+}
+
+/// `detvm branch`: many machines from one snapshot, at once.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn branch(options: &Options) -> Result<ExitCode, String> {
+    snapshots::branch(options)
 }
 
 /// `detvm count`: experiment E1.
@@ -2175,25 +2320,8 @@ mod on_kvm {
             );
         }
 
-        let how = Recording {
-            max_exits: mode.max_exits,
-            burst: mode.burst,
-            trace: mode.trace,
-            checkpoints: mode.checkpoints,
-            max_work: mode.max_work,
-            preempt: mode.preempt,
-        };
-        let scope = if mode.leaks.host_work { Scope::GuestAndHost } else { Scope::Guest };
-        let setup = Setup {
-            leak: mode.leaks.cpu,
-            counter: if mode.leaks.host_tsc { Counter::Host } else { Counter::Virtual },
-            work: mode.unit.map(|unit| Work { unit, scope }),
-            stops: match (mode.events, mode.leaks.no_step) {
-                (Events::Exits, _) => Stops::AtExits,
-                (Events::Exact, false) => Stops::Exact,
-                (Events::Exact, true) => Stops::AtAlarm,
-            },
-        };
+        let how = recording_of(mode);
+        let setup = setup_of(mode);
         let virtual_clock = VirtualClock::on_work(mode.pace, mode.ns_per_exit);
         let mut clock = if mode.leaks.host_time {
             RunClock::Leaky(LeakyClock::around(virtual_clock))
@@ -2224,7 +2352,7 @@ mod on_kvm {
                             how,
                             |_| {},
                         )?;
-                        detvm_kvm::with_memory(record, &machine.vcpu)
+                        detvm_kvm::with_memory(record, &machine.vcpu)?
                     }
                 };
                 note_second_tries(&machine.vcpu);
@@ -2243,14 +2371,7 @@ mod on_kvm {
                 note_host(&machine.host, cpu);
                 let _guard = guard(&machine, mode)?;
                 let work_counter = describe(&machine);
-                let wanted = detvm_devices::Devices {
-                    seed: Seed(mode.seed),
-                    timing: Seed(mode.device_seed),
-                    // The sizes were checked when the options were read.
-                    disks: disks.iter().filter_map(|disk| disk.disk().ok()).collect(),
-                    cards: *cards,
-                    entropy: *entropy,
-                };
+                let wanted = devices_of(mode, disks, *cards, *entropy);
                 let (record, devices) = boot_linux(&mut machine, wanted, how, mode, &mut clock)?;
                 note_second_tries(&machine.vcpu);
                 (record, work_counter, stop_numbers(&machine.vcpu), Some(devices))
@@ -2260,9 +2381,87 @@ mod on_kvm {
         Ok(Ran { record, cpu, clock_ns, real, host, work_counter, stops, devices })
     }
 
+    /// How a run of this mode is recorded.
+    pub fn recording_of(mode: RunMode) -> Recording {
+        Recording {
+            max_exits: mode.max_exits,
+            burst: mode.burst,
+            trace: mode.trace,
+            checkpoints: mode.checkpoints,
+            max_work: mode.max_work,
+            preempt: mode.preempt,
+        }
+    }
+
+    /// The machine a run of this mode gets.
+    pub fn setup_of(mode: RunMode) -> Setup {
+        let scope = if mode.leaks.host_work { Scope::GuestAndHost } else { Scope::Guest };
+        Setup {
+            leak: mode.leaks.cpu,
+            counter: if mode.leaks.host_tsc { Counter::Host } else { Counter::Virtual },
+            work: mode.unit.map(|unit| Work { unit, scope }),
+            stops: match (mode.events, mode.leaks.no_step) {
+                (Events::Exits, _) => Stops::AtExits,
+                (Events::Exact, false) => Stops::Exact,
+                (Events::Exact, true) => Stops::AtAlarm,
+            },
+        }
+    }
+
+    /// The devices a kernel's machine gets in a run of this mode.
+    fn devices_of(
+        mode: RunMode,
+        disks: &[super::DiskSource],
+        cards: usize,
+        entropy: bool,
+    ) -> detvm_devices::Devices {
+        detvm_devices::Devices {
+            seed: Seed(mode.seed),
+            timing: Seed(mode.device_seed),
+            // The sizes were checked when the options were read.
+            disks: disks.iter().filter_map(|disk| disk.disk().ok()).collect(),
+            cards,
+            entropy,
+        }
+    }
+
+    /// A guest's machine and its board, made on the calling thread and not yet run: for
+    /// the snapshot commands, which drive the run themselves. A flat guest gets the
+    /// devices of a PC whatever it asked for.
+    pub fn start(guest: &Guest, mode: RunMode, cpu: usize) -> Result<(Machine, PcBoard), Error> {
+        let setup = setup_of(mode);
+        let (machine, mut board) = match guest {
+            Guest::Flat { image, mode: cpu_mode, .. } => {
+                (detvm_kvm::flat_machine(image, *cpu_mode, setup)?, PcBoard::new())
+            }
+            Guest::Linux { kernel, initrd, cmdline, ram_len, rng_seed, disks, cards, entropy } => {
+                let boot = LinuxBoot {
+                    kernel,
+                    initrd: initrd.as_deref(),
+                    cmdline,
+                    ram_len: *ram_len,
+                    rng_seed: rng_seed.as_ref(),
+                    setup,
+                };
+                let machine = detvm_kvm::linux_machine(&boot)?;
+                let wanted = devices_of(mode, disks, *cards, *entropy);
+                let board = PcBoard::with_devices(machine.vcpu.vm().shared_ram(), wanted);
+                (machine, board)
+            }
+        };
+        note_host(&machine.host, cpu);
+        if mode.leaks.disk_time {
+            board.plant_disk_delay(Box::new(devices::leaks::host_disk_delay()));
+        }
+        if mode.leaks.net_thread {
+            board.plant_packet_relay(Box::new(devices::leaks::ThreadRelay::start()));
+        }
+        Ok((machine, board))
+    }
+
     /// Says so when instructions of the guest's needed a second try, which only the quirk
     /// of an emulated CPU asks for: see [`KvmVcpu::second_tries`].
-    fn note_second_tries(vcpu: &KvmVcpu) {
+    pub fn note_second_tries(vcpu: &KvmVcpu) {
         let tries = vcpu.second_tries();
         if tries > 0 {
             eprintln!(
@@ -2437,7 +2636,7 @@ mod on_kvm {
     }
 
     /// The guard against a guest that stops causing exits, unless the user switched it off.
-    fn guard(machine: &Machine, mode: RunMode) -> Result<Option<StallGuard>, Error> {
+    pub fn guard(machine: &Machine, mode: RunMode) -> Result<Option<StallGuard>, Error> {
         if mode.stall_seconds == 0 {
             return Ok(None);
         }
@@ -2449,7 +2648,7 @@ mod on_kvm {
     static CORES: OnceLock<Vec<usize>> = OnceLock::new();
 
     /// The CPU for this run: the user's choice, or the core whose turn it is.
-    fn choose_cpu(mode: RunMode) -> Result<usize, Error> {
+    pub fn choose_cpu(mode: RunMode) -> Result<usize, Error> {
         if let Some(cpu) = mode.cpu {
             return Ok(cpu);
         }
@@ -2519,7 +2718,12 @@ mod on_kvm {
         // Experiment E5: KVM keeps note of the pages the guest writes to, and they are
         // counted every so often.
         let dirty_log = match mode.dirty_every_ns {
-            Some(every_ns) => Some((machine.vcpu.vm().log_dirty_pages()?, every_ns)),
+            Some(every_ns) => {
+                let log = machine.vcpu.vm().memory();
+                // What loading the kernel wrote is not the guest's doing.
+                log.count()?;
+                Some((log, every_ns))
+            }
             None => None,
         };
         let mut dirty: Vec<devices::DirtySample> = Vec::new();
@@ -2539,7 +2743,7 @@ mod on_kvm {
                 if let Some((log, every_ns)) = &dirty_log
                     && board.now_ns() >= counted_at_ns + every_ns
                 {
-                    match log.take() {
+                    match log.count() {
                         Ok(pages) => dirty.push(devices::DirtySample {
                             span_ns: board.now_ns() - counted_at_ns,
                             by_guest: pages.by_guest,
@@ -2561,13 +2765,17 @@ mod on_kvm {
         let mut report = devices::Report::of(&board, mode.keep_disks);
         report.dirty = dirty;
         let mut record =
-            if mode.keep_memory { detvm_kvm::with_memory(record, &machine.vcpu) } else { record };
-        // What each disk holds at the end is part of the machine's state at the end, like
-        // its memory: one hash per disk.
+            if mode.keep_memory { detvm_kvm::with_memory(record, &machine.vcpu)? } else { record };
+        add_disks(&mut record, &report);
+        Ok((record, report))
+    }
+
+    /// What each disk holds at the end is part of the machine's state at the end, like its
+    /// memory: one hash per disk, added to the record's last state hash.
+    pub fn add_disks(record: &mut detvm_core::RunRecord, report: &devices::Report) {
         for (disk, name) in report.disks.iter().zip(DISK_IMAGES) {
             record.end.parts.push(PartHash { name, hash: disk.hash });
         }
-        Ok((record, report))
     }
 
     /// The names of the pieces of end state that are the disks' whole content.
@@ -2621,6 +2829,16 @@ const NO_KVM: &str = "this machine cannot run guests: detvm uses KVM, which exis
 
 #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
 fn guest_cores() -> Result<Vec<usize>, String> {
+    Err(NO_KVM.to_owned())
+}
+
+#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+fn rewind(_options: &Options) -> Result<ExitCode, String> {
+    Err(NO_KVM.to_owned())
+}
+
+#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+fn branch(_options: &Options) -> Result<ExitCode, String> {
     Err(NO_KVM.to_owned())
 }
 

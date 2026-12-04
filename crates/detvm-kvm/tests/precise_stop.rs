@@ -481,7 +481,7 @@ fn run_on_pc(cpu: usize, image: &[u8], stops: Stops, how: Recording) -> Result<R
         let mut clock = machine.clock();
         let mut board = PcBoard::new();
         let record = detvm_core::record(&mut machine.vcpu, &mut board, &mut clock, how, |_| {})?;
-        Ok(with_memory(record, &machine.vcpu))
+        with_memory(record, &machine.vcpu)
     })
 }
 

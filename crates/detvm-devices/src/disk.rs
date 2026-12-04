@@ -4,8 +4,14 @@
 //! disk. So writes go to blocks kept in memory, copied from the image the first time a
 //! block is written ("copy on write"), and a read looks there first. At the end of a run
 //! the whole content can be written out as a new image, or hashed.
+//!
+//! **A copy of a disk is cheap**, and that is what a snapshot of one is. The image is shared
+//! by every copy, since nobody writes to it. A written block is shared too, until one of
+//! the copies writes to it again: that copy then gets its own. So a copy costs one pass
+//! over the list of written blocks, and no block's bytes.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use detvm_core::StateBytes;
 use detvm_core::twin::Hash;
@@ -20,8 +26,8 @@ const BLOCK: usize = 4096;
 enum Base {
     /// Zeroes: a disk fresh from the factory.
     Blank,
-    /// The bytes of an image file.
-    Image(Vec<u8>),
+    /// The bytes of an image file, shared by every copy of the disk.
+    Image(Arc<[u8]>),
 }
 
 /// A disk: `len` bytes, of which a run changes some.
@@ -31,7 +37,9 @@ pub struct Disk {
     len: u64,
     /// The blocks the run has written, by block number. A block is whole even when the
     /// disk ends inside it: the bytes past the end are never read.
-    changed: BTreeMap<u64, Box<[u8; BLOCK]>>,
+    ///
+    /// A block is shared with the copies of the disk made since it was last written.
+    changed: BTreeMap<u64, Arc<[u8; BLOCK]>>,
     /// How many writes the run has made.
     writes: u64,
     /// A hash over every write so far: where it went and what it held, in order.
@@ -75,7 +83,7 @@ impl Disk {
     /// Fails when the image is empty or not a whole number of sectors long.
     pub fn from_image(image: Vec<u8>) -> Result<Self, BadDisk> {
         let len = image.len() as u64;
-        Self::new(Base::Image(image), len)
+        Self::new(Base::Image(image.into()), len)
     }
 
     fn new(base: Base, len: u64) -> Result<Self, BadDisk> {
@@ -170,12 +178,14 @@ impl Disk {
             let (number, inside) = (at / BLOCK as u64, (at % BLOCK as u64) as usize);
             let take = (BLOCK - inside).min(bytes.len() - done);
             if !self.changed.contains_key(&number) {
-                let mut block = Box::new([0; BLOCK]);
+                let mut block = [0; BLOCK];
                 self.base_block(number, &mut block);
-                self.changed.insert(number, block);
+                self.changed.insert(number, Arc::new(block));
             }
             if let Some(block) = self.changed.get_mut(&number) {
-                block[inside..inside + take].copy_from_slice(&bytes[done..done + take]);
+                // A block that a copy of the disk still holds is copied here, once.
+                Arc::make_mut(block)[inside..inside + take]
+                    .copy_from_slice(&bytes[done..done + take]);
             }
             done += take;
         }
@@ -241,6 +251,45 @@ impl Disk {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_copy_of_a_disk_is_its_own_disk_and_shares_what_neither_wrote() {
+        let mut disk = Disk::from_image(vec![7; 3 * BLOCK]).expect("a whole number of sectors");
+        assert!(disk.write(0, b"first"));
+        assert!(disk.write(BLOCK as u64, b"second"));
+        let copy = disk.clone();
+        let shared = |a: &Disk, b: &Disk, number: u64| match (
+            a.changed.get(&number),
+            b.changed.get(&number),
+        ) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        };
+        // No bytes were copied: the image and both blocks are the same memory.
+        assert!(
+            matches!((&disk.base, &copy.base), (Base::Image(a), Base::Image(b)) if Arc::ptr_eq(a, b))
+        );
+        assert!(shared(&disk, &copy, 0) && shared(&disk, &copy, 1));
+
+        // The disk goes on. The copy does not notice.
+        assert!(disk.write(2, b"XY"));
+        assert!(disk.write(2 * BLOCK as u64, b"third"));
+        assert!(!shared(&disk, &copy, 0) && shared(&disk, &copy, 1));
+        let mut buf = [0; 5];
+        assert!(copy.read(0, &mut buf));
+        assert_eq!(&buf, b"first");
+        assert!(disk.read(0, &mut buf));
+        assert_eq!(&buf, b"fiXYt");
+        assert!(copy.read(2 * BLOCK as u64, &mut buf));
+        assert_eq!(buf, [7; 5]);
+        assert_eq!((copy.writes(), disk.writes()), (2, 4));
+        assert_ne!(copy.hash(), disk.hash());
+
+        // Put back, the disk is the copy again, in content and in state.
+        disk = copy.clone();
+        assert_eq!(disk, copy);
+        assert_eq!(disk.hash(), copy.hash());
+    }
 
     /// An image whose every byte says where it is.
     fn numbered(len: usize) -> Vec<u8> {
