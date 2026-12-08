@@ -4,7 +4,7 @@ A deterministic virtual machine monitor in Rust, built on Linux KVM.
 
 A normal computer gives a program three things it cannot predict: the time, random numbers, and the moment outside events arrive. `detvm` is a virtual computer where all three come from the monitor. The same disk image, configuration and seed then give the same run, instruction for instruction, so a bug found once can be replayed for ever.
 
-> **Status: milestone M7, snapshots. Nothing here is usable yet.** `detvm` boots an unmodified Linux 6.18 kernel on its own serial port, interrupt controller and timer, and since M6 on its own disk, network cards and source of random bytes. The guest sees one fixed CPU on every host and every core, gets no hardware randomness, and reads its time from the monitor. The guest's clock follows the guest's own work, the number of instructions it has finished, counted by the CPU, and the monitor can stop the guest at an exact count of that work, at the same instruction in every run. **A database runs inside:** one kernel plays two machines, a Redis server with a disk on one and a seeded client on the other, with a switch inside the monitor between them. The client checks every reply against a model, and the run ends with the client's exit code. **Two runs with the same seed are the same run:** every exit, every packet with its time, every byte of the disk at the end, and all of memory. On the Intel reference machine (an i7-13700KF) that held for a hundred seeds with the machine quiet and for the same hundred with every CPU busy and the second run on another core. Another seed gives other latencies and another order of packets. After a reboot of the machine a hundred recorded runs replay to their fingerprints. **Since M7 a running machine can be saved and put back:** a snapshot under the database's workload copies the 660 pages the guest wrote since the last one in half a millisecond, with 128 MiB of memory or with 3 GiB, and a run with hundreds of snapshots and restores in it is the run without. One snapshot starts many branches that run at once, each with a seed of its own, and each is the same run again alone. M0 to M7 are done.
+> **Status: milestone M8, the orchestrator. Nothing here is usable yet.** `detvm` boots an unmodified Linux 6.18 kernel on its own serial port, interrupt controller and timer, and since M6 on its own disk, network cards and source of random bytes. The guest sees one fixed CPU on every host and every core, gets no hardware randomness, and reads its time from the monitor. The guest's clock follows the guest's own work, the number of instructions it has finished, counted by the CPU, and the monitor can stop the guest at an exact count of that work, at the same instruction in every run. **A database runs inside:** one kernel plays two machines, a Redis server with a disk on one and a seeded client on the other, with a switch inside the monitor between them. The client checks every reply against a model, and the run ends with the client's exit code. **Two runs with the same seed are the same run:** every exit, every packet with its time, every byte of the disk at the end, and all of memory. On the Intel reference machine (an i7-13700KF) that held for a hundred seeds with the machine quiet and for the same hundred with every CPU busy and the second run on another core. Another seed gives other latencies and another order of packets. After a reboot of the machine a hundred recorded runs replay to their fingerprints. **Since M7 a running machine can be saved and put back:** a snapshot under the database's workload copies the 660 pages the guest wrote since the last one in half a millisecond, with 128 MiB of memory or with 3 GiB, and a run with hundreds of snapshots and restores in it is the run without. One snapshot starts many branches that run at once, each with a seed of its own, and each is the same run again alone. **Since M8 one program searches:** `detvm explore` boots a guest once and runs a campaign from a tree of snapshots on eight cores at once, 5,300 runs a minute of a test of 82 million instructions. A run in which the guest reports something new leaves a snapshot that later runs begin at. A race planted in a guest program, which ten thousand runs with ten thousand seeds showed once, was found by each of twenty campaigns, after 209 runs in the middle and 2,593 at most. The same campaign seed is the same campaign on one core and on eight, quiet and under load, and each failing run has a recipe that replays it from the boot on another core. M0 to M8 are done.
 >
 > **It needs a small patch to KVM,** in two parts: one hands the guest's reads of the time-stamp counter to the monitor, the other lets the monitor run the guest one instruction at a time without the guest being able to tell (Intel CPUs only). [`host/`](host/README.md) has the patch and how it gets under detvm. On stock KVM detvm refuses to run a guest and says why.
 
@@ -19,15 +19,17 @@ A normal computer gives a program three things it cannot predict: the time, rand
 | `detvm-kvm` | KVM by hand: request numbers and structures in `sys`, then the system, VM and vCPU objects, guest memory, the register filter, the counter exit of the detvm patch, interrupt injection, reading the CPU's whole state, pinning to a core, a guard against a guest that never exits, the single step of the detvm patch, the stop at an exact count of work, and the two experiments that check the count and the stop against a listing. Since M6 the list of pages written to, the guest's and the monitor's own, and one more try when an emulated AMD CPU makes KVM refuse a write to a device's register. Linux x86-64 only |
 | `detvm-progress` | The count of a guest's work: a hardware counter that runs in guest mode only (`perf_event_open` by hand), a second one that interrupts the guest after a set amount of work, how a guest is brought to an exact count, which CPU this is, and what the experiments found on the CPUs they were run on. Linux x86-64 only |
 | `detvm-snap` | Snapshots: the memory of a snapshot as a tree of page copies that snapshots share, a machine saved and put back in place by the pages that changed, and a snapshot sealed in a memory file that any number of new machines map privately and go on from, each on its own core with its own seeds. No unsafe code, and no system call of its own |
-| `detvm` | The command: `run`, `boot`, `twin`, `replay`, `count`, `stops`, `step`, `cpu`, `host`, `cores`, `guests`, `image`. Since M6 `--disk`, `--net`, `--entropy`, and an exit status that follows the guest's exit code. Since M7 `rewind` and `branch` |
+| `detvm-explore` | The orchestrator: what is asked of a machine as one type of commands, a worker thread for each core that serves them between bursts, a campaign planned in generations from one seed, the tree of snapshots that runs begin at, what counts as new, the verdict of a run, and the recipe that replays one from the boot. Behind one seam real machines under KVM, and machines made of arithmetic for tests on any computer |
+| `detvm` | The command: `run`, `boot`, `twin`, `replay`, `count`, `stops`, `step`, `cpu`, `host`, `cores`, `guests`, `image`. Since M6 `--disk`, `--net`, `--entropy`, and an exit status that follows the guest's exit code. Since M7 `rewind` and `branch`. Since M8 `explore`, and `replay` for a recipe |
 | `detvm-guest-cpuid` | A program for the inside of a guest: it prints what `CPUID` answers there |
 | `detvm-guest-race` | Another: two threads add to one number with no lock, and it prints what is left |
 | `detvm-guest-agent` | The first program of a guest that runs a test: one set of namespaces per node, each with a card and a disk, then the nodes' programs, then the report to the monitor |
 | `detvm-guest-dst` | What a guest program links to talk to the monitor through `/dev/dst`: set-up complete, a log line, an assertion, a random number, the exit code |
 | `detvm-guest-workload` | A seeded client for a Redis server: four connections, a model of what the database must hold, a check of every reply |
 | `detvm-guest-uring` | Writes to a disk and reads back through `io_uring`, several requests at once |
+| `detvm-guest-planted` | A program with a race planted in it, for a search to find: two threads and a section that nothing guards, in one stage or two, and with a lock for the same program without its bug |
 
-One write-up per milestone says what was built and what running it showed: [M0, the first guest](docs/m0-first-guest.md), [M1, Linux boots](docs/m1-boot-linux.md), [M2, a fixed CPU](docs/m2-fixed-cpu.md), [M3, virtual time](docs/m3-virtual-time.md), [M4, counting guest work](docs/m4-guest-work-counter.md), [M5, a stop at an exact instruction](docs/m5-precise-stop.md), [M6, devices and a database](docs/m6-devices-and-a-database.md) and [M7, snapshots](docs/m7-snapshots.md).
+One write-up per milestone says what was built and what running it showed: [M0, the first guest](docs/m0-first-guest.md), [M1, Linux boots](docs/m1-boot-linux.md), [M2, a fixed CPU](docs/m2-fixed-cpu.md), [M3, virtual time](docs/m3-virtual-time.md), [M4, counting guest work](docs/m4-guest-work-counter.md), [M5, a stop at an exact instruction](docs/m5-precise-stop.md), [M6, devices and a database](docs/m6-devices-and-a-database.md), [M7, snapshots](docs/m7-snapshots.md) and [M8, the orchestrator](docs/m8-orchestrator.md).
 
 ## Try it
 
@@ -91,6 +93,16 @@ cargo run --release -p detvm -- branch --kernel guest/out/vmlinux --initrd guest
                                                      # each with its own seed on its own core, then each again alone
 cargo run --release -p detvm -- rewind tick --every-ms 0 --checkpoint-every 5   # a small guest, put back at every fifth exit
 scripts/snapshots.sh target/release/detvm guest/out  # snapshots under Redis: what they cost, the planted leaks, rewind, branches
+cargo run --release -p detvm -- explore --kernel guest/out/vmlinux --initrd guest/out/redis.cpio --net 1 \
+    --append "detvm.plan=planted detvm.rounds=5000" --preempt 10000000 --campaign-seed 12 \
+    --most-runs 5000 --budget-ms 2000 --out /tmp/campaign   # a campaign: runs from a tree of snapshots, on every fast core,
+                                                     # until one finds the race planted in the guest's program
+cargo run --release -p detvm -- replay /tmp/campaign/run-*.recipe --cpu 6   # that run again, from the boot, on another core
+cargo run --release -p detvm -- explore --kernel guest/out/vmlinux --initrd guest/out/redis.cpio --net 1 \
+    --append "detvm.plan=planted detvm.rounds=5000 detvm.guard=1" --preempt 10000000 --budget-ms 2000
+                                                     # the same program with a lock: a thousand runs, and nothing found
+scripts/explore.sh target/release/detvm guest/out    # campaigns on the planted race: how rare it is, one seed is one campaign,
+                                                     # the search, the recipes, the planted leak
 scripts/test-kvm.sh                                  # every test and check, then all checks again under load
 ```
 
@@ -108,7 +120,9 @@ A sleeping guest costs little real time: the clock jumps to the next tick. Add `
 
 **A machine can be saved and be that machine again.** A snapshot is the CPU, every device with what it has in flight, the clock, the queue of events, the generators, the count of work and all of memory. `rewind` puts snapshots back into the same machine: only the pages that changed are copied and written, half a millisecond each way under the database, whatever the size of memory. `branch` seals one snapshot's memory in a file and starts many machines from it, which share its pages until one of them writes. The hash of memory is kept up to date page by page and is part of every state hash, so two runs whose memories go apart are told in which hundred exits.
 
-`--leak` puts one source of difference back, to prove that the comparison can fail: `snapshot-timer`, `snapshot-registers` and `snapshot-device-pages` for M7 (a snapshot put back without its timer chip, without the CPU's registers, or by KVM's list of written pages alone), `disk-host-time` and `net-thread` for what M6 keeps out (a disk as slow as the host's clock says, and frames carried by a second thread), `no-step` for what M5 closed (a stop is made where the counter's interrupt leaves the guest), `host-work` for what M4 closed (the counter then also runs while the host works for the guest), `host-time` and `host-tsc` for M3, `rdrand` and `host-cpuid` for M2. On a machine with stock KVM, `--leak host-tsc` is the only way a guest runs at all.
+**A campaign searches for a run that fails.** `explore` boots the guest once, to where it says that its set-up is complete, and takes a snapshot there. Every run after that is a branch of a snapshot with three seeds of its own: what the guest takes for random, how long its devices take, and where `--preempt` switches its threads. The runs are planned 32 at a time from `--campaign-seed`, run on every fast core at once, and their results are taken in the order of the plan, so the same seed gives the same campaign whatever the cores do. Where a guest writes a line to its log or reports an assertion that no run before did, the run leaves a snapshot, and later runs begin there: a failure that lies behind a rare state is searched for from that state. A run fails when an assertion does not hold, when the test ends with another exit code than 0, when the guest stops, and when the test does not end within `--budget-ms` of the guest's time. `--out` writes the campaign's report and a recipe for each failing run, and `replay` takes a recipe from the boot to the failure again, on any core.
+
+`--leak` puts one source of difference back, to prove that the comparison can fail: `arrival-order` for M8 (a campaign takes its results in the order its workers finish), `snapshot-timer`, `snapshot-registers` and `snapshot-device-pages` for M7 (a snapshot put back without its timer chip, without the CPU's registers, or by KVM's list of written pages alone), `disk-host-time` and `net-thread` for what M6 keeps out (a disk as slow as the host's clock says, and frames carried by a second thread), `no-step` for what M5 closed (a stop is made where the counter's interrupt leaves the guest), `host-work` for what M4 closed (the counter then also runs while the host works for the guest), `host-time` and `host-tsc` for M3, `rdrand` and `host-cpuid` for M2. On a machine with stock KVM, `--leak host-tsc` is the only way a guest runs at all.
 
 On any other machine, a Mac included:
 
@@ -130,20 +144,23 @@ crates/detvm-net       the switch between a guest's network cards. No system cal
 crates/detvm-kvm       the virtual CPU on KVM
 crates/detvm-progress  the count of a guest's work, from a hardware counter
 crates/detvm-snap      snapshots: taken, put back in place, sealed and branched
+crates/detvm-explore   the orchestrator: commands, workers, campaigns, the tree, recipes
 bins/detvm             the command
 bins/guest-cpuid       a program that runs inside the guest and prints its CPUID
 bins/guest-race        a program that runs inside the guest: two threads and a race
 guest/                 the Linux guest: kernel configuration and build, the first initramfs. For the test
                        with a database: agent/ (its first program), dst-kmod/ (/dev/dst, GPL-2.0), dst/
                        (the library for it), workload/ (the client), uring/, redis/ (the server's build,
-                       its configuration, the plans, the second initramfs), disk/ (the disk a node starts with)
+                       its configuration, the plans, the second initramfs), disk/ (the disk a node starts with),
+                       planted/ (a program with a race in it, for a campaign to find)
 host/                  the KVM patch (GPL-2.0), the rig's kernel, and the modules for a real machine
 guests/                assembly sources of the built-in flat guests
 scripts/               test-kvm.sh (Linux), qemu-rig/ (anywhere), cli-checks.sh (shared), hostile-twin.sh,
                        host-check.sh (the host's settings), e1.sh (is the count exact?), e2.sh (does a
                        stop land on its count?), preempt-seeds.sh (a hundred seeds), redis-seeds.sh (the
                        database over a hundred seeds), redis-replay.sh (recorded runs again), e5.sh (E4, E5
-                       and the speed under the database), snapshots.sh (snapshots under the database)
+                       and the speed under the database), snapshots.sh (snapshots under the database), explore.sh
+                       (campaigns on a planted race)
 docs/                  one write-up per milestone
 ```
 
@@ -154,7 +171,7 @@ There are two dependencies outside this repository: `libc`, for the system calls
 ## Rules for the code
 
 - **Nothing reaches the guest unless it is a function of the image, the configuration, the seed, the fault schedule and the guest's own past.** No wall clock, no host randomness, no second thread.
-- **The crates that decide what a guest sees cannot read the host's clock.** A lint forbids the calls in the whole workspace, and a test reads the source of `detvm-core`, `detvm-devices`, `detvm-net`, `detvm-boot` and `detvm-snap`.
+- **The crates that decide what a guest sees cannot read the host's clock.** A lint forbids the calls in the whole workspace, and a test reads the source of `detvm-core`, `detvm-devices`, `detvm-net`, `detvm-boot`, `detvm-snap` and `detvm-explore`.
 - **One thread runs the virtual CPU and every device.** The types that hold KVM state cannot be sent to another thread. A second thread exists for one purpose: it ends a run whose guest has stopped causing exits, and touches no guest. A disk's answer and a frame's arrival are events at a virtual time, never something a thread or the host's kernel finishes when it gets to it.
 - **A run never changes the files it starts from.** The kernel, the initramfs and every disk image are read before the run. What a guest writes to its disk stays in memory until it is asked for.
 - **Every determinism check has a planted leak that turns it red.** A check that has never failed proves nothing.
@@ -175,7 +192,7 @@ There are two dependencies outside this repository: `libc`, for the system calls
 | M5 | Stop the guest at an exact instruction. A seed chooses where threads are switched | Done 2026-12-03 |
 | M6 | virtio disk and network. A database running inside, identical on every run | Done 2026-12-03 |
 | M7 | Snapshots, and many branches from one snapshot | Done 2026-12-03 |
-| M8 | A control socket, so a test orchestrator can drive it | Next |
+| M8 | An orchestrator: many runs at once from one tree of snapshots, and a recipe that replays the run that fails | Next |
 | M9 | Faults: packet loss, disk errors, power cuts at an exact instruction | |
 | M10 | An own VT-x kernel module in place of KVM | |
 

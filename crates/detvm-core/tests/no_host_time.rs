@@ -14,7 +14,8 @@ use std::path::{Path, PathBuf};
 /// `detvm-snap` is the newest of them (milestone M7): a snapshot that held a host time, or
 /// a restore that took as long as the host's clock said, would put the host into the guest
 /// by another door. It reaches KVM through `detvm-kvm` and makes no system call of its own.
-const CRATES: &[&str] = &["detvm-core", "detvm-devices", "detvm-net", "detvm-boot", "detvm-snap"];
+const CRATES: &[&str] =
+    &["detvm-core", "detvm-devices", "detvm-net", "detvm-boot", "detvm-snap", "detvm-explore"];
 
 /// Words that code which reads or waits on the host's time has to use.
 const FORBIDDEN: &[&str] = &[

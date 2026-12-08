@@ -1,7 +1,8 @@
 #!/bin/sh
 # Builds the initramfs of the guest that runs a test on several nodes: the agent as the
 # first program, the channel to the monitor, the Redis server and its client, a small
-# program that tries io_uring, busybox, and the plans of the tests.
+# program that tries io_uring, a program with a bug planted in it (milestone M8), busybox,
+# and the plans of the tests.
 #
 #   guest/redis/initramfs.sh
 #
@@ -39,7 +40,7 @@ fi
 
 guest_target="x86_64-unknown-linux-musl"
 (cd "$repo" && cargo build --quiet --profile guest --locked --target "$guest_target" \
-    -p detvm-guest-agent -p detvm-guest-workload -p detvm-guest-uring)
+    -p detvm-guest-agent -p detvm-guest-workload -p detvm-guest-uring -p detvm-guest-planted)
 built="$repo/target/$guest_target/guest"
 
 rm -rf "$root"
@@ -48,16 +49,18 @@ tar -xzOf "$busybox_apk" bin/busybox.static 2>/dev/null > "$root/bin/busybox"
 cp "$built/agent" "$root/init"
 cp "$built/workload" "$root/bin/workload"
 cp "$built/uring" "$root/bin/uring"
+cp "$built/planted" "$root/bin/planted"
 cp "$out/redis-server" "$root/bin/redis-server"
 cp "$out/dst.ko" "$root/lib/dst.ko"
 cp "$here/etc/redis.conf" "$root/etc/redis.conf"
-cp "$here"/etc/*.plan "$here/etc/file.sh" "$root/etc/detvm/"
+cp "$here"/etc/*.plan "$here/etc/file.sh" "$repo"/guest/planted/etc/*.plan "$root/etc/detvm/"
 chmod 755 "$root/init" "$root/bin/busybox" "$root/bin/workload" "$root/bin/uring" \
-    "$root/bin/redis-server"
+    "$root/bin/planted" "$root/bin/redis-server"
 chmod 644 "$root/lib/dst.ko" "$root/etc/redis.conf" "$root"/etc/detvm/*
 
 sh "$repo/scripts/mkcpio.sh" "$root" > "$out/redis.cpio"
 rm -rf "$root"
 echo "guest initramfs: the agent has sha256 $(sha256 "$built/agent")"
 echo "guest initramfs: the workload has sha256 $(sha256 "$built/workload")"
+echo "guest initramfs: the planted bug has sha256 $(sha256 "$built/planted")"
 echo "guest initramfs: $out/redis.cpio ($(wc -c < "$out/redis.cpio" | tr -d ' ') bytes, sha256 $(sha256 "$out/redis.cpio"))"

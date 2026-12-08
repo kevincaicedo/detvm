@@ -24,4 +24,7 @@ mod machine;
 
 pub use image::{MemoryImage, PageCopy};
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-pub use machine::{Branch, Forget, PutBack, Sealed, Seeds, Snapshot, Snapshots, Taken};
+pub use machine::{Branch, Forget, PutBack, Sealed, Snapshot, Snapshots, Taken};
+
+/// The seeds of a branch that is to go its own way.
+pub use detvm_core::Seeds;

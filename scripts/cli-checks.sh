@@ -425,6 +425,43 @@ if [ "$exact" -eq 1 ]; then
     said  "the three seeds gave three runs" '^at once: 3 branches on [0-9]+ CPUs in [0-9]+ ms, 3 different runs'
 fi
 
+# ---- Milestone M8: a campaign, on a flat guest ---------------------------------------------
+#
+# `explore` runs a campaign: many runs of one guest, each a branch of a snapshot with seeds
+# of its own, planned from one seed. A flat guest has no test in it, so every run of it
+# counts as failed: it halts and never says how its test ended. That is enough to show the
+# command at work on any host: the workers, the report, a recipe and its replay.
+
+# same <name> <file> <file>: the two files are the same.
+same() {
+    if [ -f "$2" ] && cmp -s "$2" "$3"; then
+        echo "ok: $1"
+    else
+        echo "FAILED: $1"
+        diff "$2" "$3" | head -6
+        failed=1
+    fi
+}
+# The first of the CPUs that guests run on here.
+first_cpu="${DETVM_CPUS:-$("$detvm" cores | tr ' ' ',')}"
+first_cpu="${first_cpu%%,*}"
+
+check "a campaign of nine runs of hello, from its boot" 4 \
+    "$detvm" explore hello --root boot --most-runs 9 --generation 4 --keep-going --out "$work/flat" $tsc $clock $cpus
+said  "the campaign counts its runs and its generations" '^9 runs in 3 generations\. 1 nodes in the tree'
+said  "a guest that halts has not passed a test" '^run 8 FAILED: the guest stopped before the test ended: halted$'
+check "the same campaign on one CPU" 4 \
+    "$detvm" explore hello --root boot --most-runs 9 --generation 4 --keep-going --out "$work/flat-one" $tsc $clock --cpu "$first_cpu"
+same  "one seed is one campaign, on one CPU and on all of them" "$work/flat/campaign.report" "$work/flat-one/campaign.report"
+check "the recipe of one of its runs replays from the boot" 0 \
+    "$detvm" replay "$work/flat/run-5.recipe" $cpus
+said  "the replay is the run" "^identical: the replay on CPU [0-9]+ is the campaign's run 5: "
+check "a campaign is refused a clock the host moves" 2 \
+    "$detvm" explore hello --root boot --leak host-time $tsc $clock $cpus
+check "a campaign of a guest that never says its set-up is complete needs another root" 2 \
+    "$detvm" explore hello --most-runs 3 $tsc $clock $cpus
+said  "the refusal says what was waited for" 'the guest never said that its set-up was complete'
+
 # ---- Milestones M1 to M5: Linux -----------------------------------------------------------------
 
 if [ -n "$guest" ]; then
@@ -979,6 +1016,90 @@ if [ -n "$guest" ] && [ -f "$nodes" ] && [ -f "$disk" ] && [ "$virtual" -eq 1 ];
         "^branch with the first machine's seeds, on CPU [0-9]+: the first machine from the snapshot on"
     said  "the three seeds gave three runs" '^at once: 3 branches on [0-9]+ CPUs in [0-9]+ ms, 3 different runs'
     said  "each branch alone is the branch it was among the others" '^identical: each of the 3 branches, run again alone'
+fi
+
+# ---- Milestone M8: a campaign, on a planted race ----------------------------------------------
+#
+# The guest is the program of guest/planted: two threads pass through a section that
+# nothing guards, and on one CPU both are in it only when the kernel switches threads
+# inside a window of a few instructions. Seeded preemption decides where threads are
+# switched, so this needs a host that stops a guest at an exact count of its work.
+# In short here. scripts/explore.sh does the milestone's campaigns and its ten thousand runs.
+
+# Left unquoted where it is used: the words every campaign on this guest is given.
+race="--kernel ${kernel:-none} --initrd $nodes --net 1 --budget-ms 2000"
+if [ -n "$guest" ] && [ -f "$nodes" ] && [ "$virtual" -eq 1 ] && [ "$exact" -eq 0 ]; then
+    # A host that cannot stop a guest at a count of its work. No seed switches the guest's
+    # threads here, so a campaign cannot find this race. It is still a campaign: a root
+    # where the guest's set-up is complete, branches with seeds of their own, a report, and
+    # one seed is one campaign.
+    check "a campaign on the planted program, on a host where no seed switches threads" 0 \
+        "$detvm" explore $race --append "detvm.plan=planted detvm.rounds=200" \
+        --most-runs 9 --generation 4 --out "$work/unswitched" $clock $cpus
+    said  "nine runs, and none of them failed" '^9 runs in 3 generations\. 1 nodes in the tree.* 0 runs failed\.$'
+    said  "the plain run's lines are what the campaign knows" '^new in run 0: assertion held: one thread at a time in the section$'
+    check "the same campaign on one CPU" 0 \
+        "$detvm" explore $race --append "detvm.plan=planted detvm.rounds=200" \
+        --most-runs 9 --generation 4 --out "$work/unswitched-one" $clock --cpu "$first_cpu"
+    same  "one seed is one campaign, on one CPU and on all of them" \
+        "$work/unswitched/campaign.report" "$work/unswitched-one/campaign.report"
+fi
+
+if [ -n "$guest" ] && [ -f "$nodes" ] && [ "$virtual" -eq 1 ] && [ "$exact" -eq 1 ]; then
+    check "seeds from one snapshot find the race when its first clash is the failure" 4 \
+        "$detvm" explore $race --append "detvm.plan=planted detvm.rounds=5000 detvm.stages=1" \
+        --preempt 10000000 --search seeds --most-runs 2000 --out "$work/race" $cpus
+    said  "the campaign ended with the generation in which a run failed" '^[0-9]+ runs in [0-9]+ generations\. .* [1-9][0-9]* runs failed\.$'
+    said  "the report names the assertion" '^run [0-9]+ FAILED: an assertion did not hold: one thread at a time in the section$'
+    said  "the failing run has a recipe" '^the recipe of run [0-9]+ is '
+    recipe="$(ls "$work/race"/run-*.recipe 2>/dev/null | head -n 1)"
+    check "the recipe replays from the boot" 0 "$detvm" replay "${recipe:-no-recipe}" --cpu "$first_cpu"
+    said  "the replay is the run" "^identical: the replay on CPU [0-9]+ is the campaign's run [0-9]+: FAILED: an assertion did not hold"
+    # The planted fault of the replay: the last of a run's three seeds decides where its
+    # threads are switched, and with another one there it is another run.
+    sed 's/^\(last seeds: [0-9]* [0-9]* \)[0-9]*$/\11/' "${recipe:-/dev/null}" > "$work/wrong.recipe"
+    check "planted fault: a recipe with another seed for its last stretch is another run" 1 \
+        "$detvm" replay "$work/wrong.recipe" --cpu "$first_cpu"
+    said  "the replay says so" '^DIFFERENT: '
+
+    # The tree, on the race in two stages: the first clash is a line of the log, and only a
+    # second one, later in the same run, is the failure. A run that shows the first leaves
+    # a snapshot there, and the runs that begin at it are halfway. Preempted four times as
+    # often as above, so that a few generations are enough.
+    check "a campaign with a tree finds the race in two stages" 4 \
+        "$detvm" explore $race --append "detvm.plan=planted detvm.rounds=5000" --preempt 2500000 \
+        --campaign-seed 7 --most-runs 3000 --out "$work/tree" $cpus
+    said  "a run that showed the first clash left a node" '^[0-9]+ runs in [0-9]+ generations\. ([2-9]|[1-9][0-9]+) nodes in the tree'
+    said  "the first clash is something new" '^new in run [0-9]+: log two threads were in the first section at once'
+    said  "the second clash is the failure" '^run [0-9]+ FAILED: an assertion did not hold: one thread at a time in the section$'
+    check "the same campaign on one CPU" 4 \
+        "$detvm" explore $race --append "detvm.plan=planted detvm.rounds=5000" --preempt 2500000 \
+        --campaign-seed 7 --most-runs 3000 --out "$work/tree-one" --cpu "$first_cpu"
+    same  "one seed is one campaign, on one CPU and on all of them" "$work/tree/campaign.report" "$work/tree-one/campaign.report"
+    # The planted leak of M8. Results taken in the order the workers finish: which run gets
+    # which number then follows from which worker was fast. With one CPU there is one order.
+    if [ "$("$detvm" cores | wc -w)" -gt 1 ] && [ "${DETVM_CPUS:-0,1}" != "$first_cpu" ]; then
+        check "planted leak: a campaign that takes its results in the order they arrive" 4 \
+            "$detvm" explore $race --append "detvm.plan=planted detvm.rounds=5000" --preempt 2500000 \
+            --campaign-seed 7 --most-runs 3000 --leak arrival-order --out "$work/tree-leak" $cpus
+        if [ -f "$work/tree-leak/campaign.report" ] && ! cmp -s "$work/tree/campaign.report" "$work/tree-leak/campaign.report"; then
+            echo "ok: the leaking campaign is another campaign than the one with its seed"
+        else
+            echo "FAILED: the leaking campaign wrote the report of the campaign with its seed"
+            failed=1
+        fi
+    fi
+    # A guest that does not get to the end of its test is a finding, not an error. Five
+    # milliseconds are not enough for this test, so every run counts as failed.
+    check "a run that does not end within its budget of the guest's time has failed" 4 \
+        "$detvm" explore $race --append "detvm.plan=planted detvm.rounds=5000" --preempt 10000000 \
+        --most-runs 5 --generation 4 --keep-going --budget-ms 5 $cpus
+    said  "the verdict says so" '^run 4 FAILED: the test did not end within its budget of time$'
+    check "the guarded program: a campaign finds nothing where nothing is" 0 \
+        "$detvm" explore $race --append "detvm.plan=planted detvm.rounds=5000 detvm.guard=1" --preempt 2500000 \
+        --campaign-seed 7 --most-runs 200 --out "$work/guarded" $cpus
+    said  "no run failed" '^200 runs in [0-9]+ generations\. .* 0 runs failed\.$'
+    unsaid "no two threads were in a section at once" 'two threads were in the first section'
 fi
 
 exit "$failed"

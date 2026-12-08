@@ -11,6 +11,7 @@ publish.workspace = true
 detvm-boot.workspace = true
 detvm-core.workspace = true
 detvm-devices.workspace = true
+detvm-explore.workspace = true
 detvm-kvm.workspace = true
 detvm-net.workspace = true
 

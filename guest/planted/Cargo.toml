@@ -1,0 +1,18 @@
+[package]
+name = "detvm-guest-planted"
+description = "Runs inside a detvm guest: two threads and a bug that shows only when one is switched out in a window of a few instructions"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "planted"
+path = "src/main.rs"
+
+[dependencies]
+detvm-guest-dst.workspace = true
+
+[lints]
+workspace = true

@@ -62,6 +62,7 @@ dependencies = [
  "detvm-boot",
  "detvm-core",
  "detvm-devices",
+ "detvm-explore",
  "detvm-kvm",
  "detvm-net",
  "detvm-progress",
@@ -92,6 +93,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "detvm-explore"
+version = "0.0.0"
+dependencies = [
+ "detvm-core",
+ "detvm-devices",
+ "detvm-kvm",
+ "detvm-snap",
+]
+
+[[package]]
 name = "detvm-guest-agent"
 version = "0.0.0"
 dependencies = [
@@ -109,6 +120,13 @@ dependencies = [
 [[package]]
 name = "detvm-guest-dst"
 version = "0.0.0"
+
+[[package]]
+name = "detvm-guest-planted"
+version = "0.0.0"
+dependencies = [
+ "detvm-guest-dst",
+]
 
 [[package]]
 name = "detvm-guest-race"

@@ -6,6 +6,8 @@
 #![forbid(unsafe_code)]
 
 mod devices;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod explore;
 mod report;
 mod saved;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -23,9 +25,10 @@ use detvm_core::twin::short;
 use detvm_core::{Pace, Preempt, RunRecord, Seed, Stop, WorkUnit, first_difference, msr};
 use detvm_devices::Disk;
 use detvm_devices::disk::{BadDisk, SECTOR};
+use detvm_explore::{Root, Search};
 
 const USAGE: &str = "\
-detvm, a deterministic virtual machine monitor (milestone M7)
+detvm, a deterministic virtual machine monitor (milestone M8)
 
 Usage:
   detvm run <guest> [--trace] [--max-exits N] [--long] [--pc]
@@ -72,6 +75,33 @@ Usage:
 
   For both, a flat guest gets the devices of a PC, as with --pc.
 
+  detvm explore --kernel <vmlinux> ... [--campaign-seed N] [--most-runs N]
+                [--generation N] [--budget-ms N] [--search weighted|tree|seeds]
+                [--root setup|boot] [--tree-mib N] [--burst N] [--keep-going]
+                [--cpu LIST] [--out DIR]
+      A campaign: many runs of one guest, in search of one that fails. Boot the guest
+      once, to where it tells the monitor that its set-up is complete (--root boot:
+      not at all), and take a snapshot there: the root of a tree. Every run after
+      that is a branch of a node of the tree with three seeds of its own: what the
+      guest takes for random, how long its devices take, and where --preempt switches
+      its threads. Where a run's guest says something through the DST port that no
+      run before said, the run leaves a snapshot, which becomes a node that later
+      runs begin at. A run fails when an assertion of the guest's does not hold, when
+      the test ends with an exit code other than 0, and when it has not ended after
+      --budget-ms of the guest's time (default 10000).
+      The runs are planned --generation at a time (default 32) from --campaign-seed
+      (default 0), run on every core of `detvm cores` at once (or of --cpu), and
+      their results are taken in the order of the plan: the same seed gives the same
+      campaign on one core and on eight. The campaign ends with the generation in
+      which a run failed (--keep-going: not before --most-runs, default 1000).
+      --search says where runs begin: at a node drawn by weight (the default), at any
+      node alike (tree), or always at the root (seeds: no tree, the search a tree has
+      to beat). --tree-mib is the memory the tree's snapshots may hold (default
+      4096). --burst is how many exits lie between two places where a machine can be
+      stopped and saved (default 4).
+      With --out, writes DIR/campaign.report, and DIR/run-N.recipe for every run
+      that failed. Exit status 4 when a run failed.
+
   detvm count [--rounds N] [--spins N] [--length BYTES] [--pages N] [--cpu LIST]
               [--storm CYCLES] [--neighbour HZ] [--forget-every N] [--keep N]
       Experiment E1: is the count of guest work exact on this CPU? Run the `count`
@@ -104,6 +134,14 @@ Usage:
       N the number of the run in it (default 1). The record says what was run and how,
       and on which CPU model with which microcode. On another model, another microcode
       or another kind of core the replay is refused.
+
+  detvm replay <file.recipe> [--cpu LIST] [--out DIR]
+      Run one run of a campaign again, from the boot: <file.recipe> is a recipe that
+      `detvm explore --out` wrote. It names the guest's files by their hashes, the
+      machine, and the way from the boot to the run's end: with which seeds, as far
+      as which exit. The replay must end where the run ended, with the same verdict
+      and the same hash of the machine's state. With --out, writes the run's serial
+      output to DIR/replay.console. Exit status 1 when it is another run.
 
   detvm cpu [--host]
       Describe the CPU every guest gets: its CPUID table and what each model-specific
@@ -221,6 +259,8 @@ can be given more than once:
   --leak snapshot-device-pages
                         For rewind: put back only the pages of memory that KVM lists
                         as written, which leaves out the ones only a device wrote.
+  --leak arrival-order  For explore: take the results of a generation in the order
+                        the workers finish, and not in the order of the plan.
   --no-rng-seed         Boot the kernel without a seed for its random numbers.
 
 Exit status: 0 the guest ran and halted, or ended the run with exit code 0. 1 twin
@@ -305,6 +345,7 @@ fn command(args: &[String]) -> Result<ExitCode, String> {
         "replay" => replay(&Options::parse(rest)?),
         "rewind" => rewind(&Options::parse(rest)?),
         "branch" => branch(&Options::parse(rest)?),
+        "explore" => explore_command(&Options::parse(rest)?),
         "image" => image(&Options::parse(rest)?),
         "cpu" => cpu(&Options::parse(rest)?),
         "cores" => {
@@ -392,6 +433,33 @@ struct Options {
     run: u64,
     /// For `rewind` and `branch`.
     snap: SnapOptions,
+    /// For `explore`.
+    explore: ExploreOptions,
+}
+
+/// The options of `explore`: the campaign's own, beside those of its guest's machine.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ExploreOptions {
+    /// The campaign's seed.
+    seed: u64,
+    /// The most runs.
+    runs: u64,
+    /// How many runs a generation has.
+    width: u64,
+    /// How much of the guest's time one run may take, in milliseconds.
+    budget_ms: u64,
+    /// How much of the guest's time the first machine may take to get to the root.
+    boot_ms: u64,
+    /// How the campaign chooses where its runs begin.
+    search: Search,
+    /// Where the tree begins.
+    root: Root,
+    /// How much memory the tree's snapshots may hold, in MiB.
+    tree_mib: u64,
+    /// Go on after a run has failed.
+    keep_going: bool,
+    /// How many exits pass between two places where a machine can be stopped and saved.
+    burst: u64,
 }
 
 /// The options of the snapshot commands, `rewind` and `branch`.
@@ -525,6 +593,18 @@ impl Options {
                 branches: 8,
                 for_ms: None,
             },
+            explore: ExploreOptions {
+                seed: 0,
+                runs: 1_000,
+                width: 32,
+                budget_ms: 10_000,
+                boot_ms: 60_000,
+                search: Search::Weighted,
+                root: Root::SetupComplete,
+                tree_mib: 4_096,
+                keep_going: false,
+                burst: 4,
+            },
         }
     }
 
@@ -609,6 +689,35 @@ impl Options {
                 "--at-ms" => options.snap.at_ms = Some(number(arg, args.next())?),
                 "--branches" => options.snap.branches = number(arg, args.next())?,
                 "--for-ms" => options.snap.for_ms = Some(number(arg, args.next())?),
+                "--campaign-seed" => options.explore.seed = number(arg, args.next())?,
+                "--most-runs" => options.explore.runs = number(arg, args.next())?,
+                "--generation" => options.explore.width = number(arg, args.next())?,
+                "--budget-ms" => options.explore.budget_ms = number(arg, args.next())?,
+                "--boot-ms" => options.explore.boot_ms = number(arg, args.next())?,
+                "--tree-mib" => options.explore.tree_mib = number(arg, args.next())?,
+                "--burst" => options.explore.burst = number(arg, args.next())?,
+                "--keep-going" => options.explore.keep_going = true,
+                "--search" => {
+                    options.explore.search = match text(arg, args.next())?.as_str() {
+                        "seeds" => Search::Seeds,
+                        "tree" => Search::Tree,
+                        "weighted" => Search::Weighted,
+                        other => {
+                            return Err(format!(
+                                "--search takes `seeds`, `tree` or `weighted`, got `{other}`"
+                            ));
+                        }
+                    };
+                }
+                "--root" => {
+                    options.explore.root = match text(arg, args.next())?.as_str() {
+                        "boot" => Root::Boot,
+                        "setup" => Root::SetupComplete,
+                        other => {
+                            return Err(format!("--root takes `boot` or `setup`, got `{other}`"));
+                        }
+                    };
+                }
                 "--leak" => options.leaks.plant(&text(arg, args.next())?)?,
                 flag if flag.starts_with("--") => return Err(format!("unknown option `{flag}`")),
                 name if options.guest.is_none() => options.guest = Some(name.to_owned()),
@@ -623,6 +732,12 @@ impl Options {
         }
         if options.snap.branches == 0 {
             return Err("--branches needs at least 1".to_owned());
+        }
+        let explore = options.explore;
+        if explore.runs == 0 || explore.width == 0 || explore.burst == 0 || explore.budget_ms == 0 {
+            return Err(
+                "--most-runs, --generation, --burst and --budget-ms need at least 1".to_owned()
+            );
         }
         if options.clock == ClockKind::Exits && options.pace.is_some() {
             return Err("--pace is what work is worth on the clock, and --clock exits does not \
@@ -997,6 +1112,8 @@ struct Leaks {
     net_thread: bool,
     /// A restore leaves one piece of the snapshot out.
     snapshot: Option<SnapshotLeak>,
+    /// A campaign takes the results of a generation in the order they arrive.
+    arrival_order: bool,
 }
 
 /// A piece of state that a restore leaves out on purpose: for `rewind`.
@@ -1034,6 +1151,7 @@ impl Leaks {
         names.extend(self.disk_time.then_some("disk-host-time"));
         names.extend(self.net_thread.then_some("net-thread"));
         names.extend(self.snapshot.map(SnapshotLeak::name));
+        names.extend(self.arrival_order.then_some("arrival-order"));
         if names.is_empty() { "none".to_owned() } else { names.join(" ") }
     }
 
@@ -1046,6 +1164,7 @@ impl Leaks {
             "no-step" => self.no_step = true,
             "disk-host-time" => self.disk_time = true,
             "net-thread" => self.net_thread = true,
+            "arrival-order" => self.arrival_order = true,
             _ if SnapshotLeak::ALL.iter().any(|leak| leak.name() == name) => {
                 let leak = SnapshotLeak::ALL.into_iter().find(|leak| leak.name() == name);
                 if self.snapshot.is_some_and(|planted| Some(planted) != leak) {
@@ -1060,8 +1179,8 @@ impl Leaks {
                     format!(
                         "--leak takes `rdrand`, `host-cpuid`, `host-tsc`, `host-time`, \
                          `host-work`, `no-step`, `disk-host-time`, `net-thread`, \
-                         `snapshot-timer`, `snapshot-registers` or `snapshot-device-pages`, \
-                         got `{name}`"
+                         `snapshot-timer`, `snapshot-registers`, `snapshot-device-pages` or \
+                         `arrival-order`, got `{name}`"
                     )
                 })?;
                 if self.cpu.is_some_and(|planted| planted != leak) {
@@ -1497,20 +1616,34 @@ fn note_stops(ran: &Ran) {
 /// What a run was, as its record says it: the machine that made it, what was run and how,
 /// and how it ended.
 fn record_of(options: &Options, guest: &Guest, kind: Kind, ran: &Ran) -> saved::Header {
-    let yes_no = |flag: bool| if flag { "yes" } else { "no" };
-    let mut record = saved::Header::new();
-    record.set("command", kind.name());
+    let mut record = machine_lines(options, guest, kind);
     record.set("host cpu", ran.host.cpu.as_str());
     record.set("host microcode", ran.host.microcode.as_str());
     record.set("host core", ran.host.core.as_str());
+    record.set("ran on cpu", ran.cpu.to_string());
+    record.set("work counter", ran.work_counter.as_str());
+
+    record.set("stop", ran.record.stop.to_string());
+    record.set("exits", ran.record.exits.to_string());
+    record.set("work at end", ran.record.work.to_string());
+    record.set("clock at end ns", ran.clock_ns.to_string());
+    record.set("fingerprint", saved::hex(&ran.record.fingerprint()));
+    record
+}
+
+/// What a record says of the guest and of the machine it ran in: everything a later run
+/// needs to make the same machine again. The host's CPU and the run's end are added by
+/// whoever knows them.
+fn machine_lines(options: &Options, guest: &Guest, kind: Kind) -> saved::Header {
+    let yes_no = |flag: bool| if flag { "yes" } else { "no" };
+    let mut record = saved::Header::new();
+    record.set("command", kind.name());
     let kernel = std::fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default();
     record.set("host kernel", kernel.trim());
-    record.set("ran on cpu", ran.cpu.to_string());
 
     record.set("counter", if options.leaks.host_tsc { "host" } else { "virtual" });
     record.set("clock", if options.clock == ClockKind::Work { "work" } else { "exits" });
     record.set("work", options.unit().map_or("none", WorkUnit::name));
-    record.set("work counter", ran.work_counter.as_str());
     record.set("pace", options.clock_pace().to_string());
     record.set("ns per exit", options.ns_per_exit.to_string());
     let or_none = |number: Option<u64>| number.map_or_else(|| "none".to_owned(), |n| n.to_string());
@@ -1549,13 +1682,36 @@ fn record_of(options: &Options, guest: &Guest, kind: Kind, ran: &Ran) -> saved::
     record.set("leaks", options.leaks.names());
     record.set("max exits", options.max_exits.unwrap_or(guest.default_max_exits()).to_string());
     record.set("checkpoint every", options.checkpoint_every.to_string());
-
-    record.set("stop", ran.record.stop.to_string());
-    record.set("exits", ran.record.exits.to_string());
-    record.set("work at end", ran.record.work.to_string());
-    record.set("clock at end ns", ran.clock_ns.to_string());
-    record.set("fingerprint", saved::hex(&ran.record.fingerprint()));
     record
+}
+
+/// Refuses a guest that is not, byte for byte, the one a record was made with. A file of
+/// the same name is not enough.
+fn same_guest(recorded: &saved::Header, guest: &Guest) -> Result<(), String> {
+    let hashes: Vec<(&str, String)> = match guest {
+        Guest::Flat { image, .. } => vec![("image hash", saved::hash_hex(image))],
+        Guest::Linux { kernel, initrd, disks, .. } => {
+            let mut hashes = vec![
+                ("kernel hash", saved::hash_hex(kernel)),
+                ("initrd hash", initrd.as_deref().map(saved::hash_hex).unwrap_or_default()),
+            ];
+            if !disks.is_empty() {
+                let disks: Vec<String> = disks.iter().map(DiskSource::hash).collect();
+                hashes.push(("disk hashes", disks.join(" ")));
+            }
+            hashes
+        }
+    };
+    for (name, now) in hashes {
+        let then = recorded.need(name)?;
+        if then != now {
+            return Err(format!(
+                "the guest is not the one the record was made with: `{name}` was {then} and \
+                 is now {now}"
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Writes one run to files in the directory `--out` names, if it was given: its record and
@@ -1601,7 +1757,14 @@ fn save_disks(options: &Options, index: u64, ran: &Ran) -> Result<(), String> {
 
 /// `detvm replay`: run a recorded run again, on the same kind of CPU, and compare.
 fn replay(own: &Options) -> Result<ExitCode, String> {
-    let dir = own.guest.as_deref().ok_or("which record? Give the directory that --out wrote.")?;
+    let dir = own.guest.as_deref().ok_or(
+        "which record? Give the directory that --out wrote, or a recipe that `detvm explore` \
+         wrote.",
+    )?;
+    // A file is a recipe: the way to one run of a campaign.
+    if Path::new(dir).is_file() {
+        return replay_recipe(own, Path::new(dir));
+    }
     let file = |kind: &str| Path::new(dir).join(format!("run-{}.{kind}", own.run));
     let read = |kind: &str| {
         let path = file(kind);
@@ -1632,29 +1795,7 @@ fn replay(own: &Options) -> Result<ExitCode, String> {
 
     // The guest must be the bytes the record was made with, not only a file of that name.
     let guest = options.guest()?;
-    let hashes: Vec<(&str, String)> = match &guest {
-        Guest::Flat { image, .. } => vec![("image hash", saved::hash_hex(image))],
-        Guest::Linux { kernel, initrd, disks, .. } => {
-            let mut hashes = vec![
-                ("kernel hash", saved::hash_hex(kernel)),
-                ("initrd hash", initrd.as_deref().map(saved::hash_hex).unwrap_or_default()),
-            ];
-            if !disks.is_empty() {
-                let disks: Vec<String> = disks.iter().map(DiskSource::hash).collect();
-                hashes.push(("disk hashes", disks.join(" ")));
-            }
-            hashes
-        }
-    };
-    for (name, now) in hashes {
-        let then = recorded.need(name)?;
-        if then != now {
-            return Err(format!(
-                "the guest is not the one the record was made with: `{name}` was {then} and \
-                 is now {now}"
-            ));
-        }
-    }
+    same_guest(&recorded, &guest)?;
 
     // A record is written by a run with --out, and such a run keeps its trace, which its
     // fingerprint covers. So the replay keeps it too, with or without an --out of its own:
@@ -1787,6 +1928,18 @@ fn rewind(options: &Options) -> Result<ExitCode, String> {
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn branch(options: &Options) -> Result<ExitCode, String> {
     snapshots::branch(options)
+}
+
+/// `detvm explore`: a campaign of many runs from one tree of snapshots.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn explore_command(options: &Options) -> Result<ExitCode, String> {
+    explore::explore(options)
+}
+
+/// `detvm replay` of a recipe: one run of a campaign, from the boot again.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn replay_recipe(own: &Options, file: &Path) -> Result<ExitCode, String> {
+    explore::replay(own, file)
 }
 
 /// `detvm count`: experiment E1.
@@ -2839,6 +2992,16 @@ fn rewind(_options: &Options) -> Result<ExitCode, String> {
 
 #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
 fn branch(_options: &Options) -> Result<ExitCode, String> {
+    Err(NO_KVM.to_owned())
+}
+
+#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+fn explore_command(_options: &Options) -> Result<ExitCode, String> {
+    Err(NO_KVM.to_owned())
+}
+
+#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+fn replay_recipe(_own: &Options, _file: &Path) -> Result<ExitCode, String> {
     Err(NO_KVM.to_owned())
 }
 

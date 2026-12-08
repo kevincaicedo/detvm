@@ -1,0 +1,22 @@
+[package]
+name = "detvm-explore"
+description = "The orchestrator of detvm: what it asks of a machine, and the workers that own the machines"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+detvm-core.workspace = true
+
+# The machines of a campaign are machines under KVM. On any other system the crate still
+# builds, with everything that is not a machine: the commands, the workers, and a machine
+# made of arithmetic to try them on.
+[target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dependencies]
+detvm-devices.workspace = true
+detvm-kvm.workspace = true
+detvm-snap.workspace = true
+
+[lints]
+workspace = true

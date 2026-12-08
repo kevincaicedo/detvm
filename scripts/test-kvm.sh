@@ -86,6 +86,13 @@ if [ "$patched" -eq 1 ]; then
 fi
 
 if [ "$patched" -eq 1 ] && [ "$exact" -eq 1 ]; then
+    echo "=== campaigns on a planted race: how rare it is, one seed is one campaign, the search, the recipes"
+    # Three campaign seeds, and a thousand runs to say how rare the race is. The milestone's
+    # run is this script with its defaults: twenty seeds and ten thousand runs.
+    CAMPAIGNS=3 RUNS=1000 BOOT_RUNS=100 sh scripts/explore.sh target/release/detvm guest/out
+fi
+
+if [ "$patched" -eq 1 ] && [ "$exact" -eq 1 ]; then
     echo "=== all checks passed"
 elif [ "$patched" -eq 1 ] && [ "$counted" -eq 1 ]; then
     echo "=== all checks passed that a host can run which cannot stop a guest at an exact count"

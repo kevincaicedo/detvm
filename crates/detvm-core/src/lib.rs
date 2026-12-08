@@ -38,7 +38,7 @@ pub use machine::{Limits, Stop, run, run_counted, run_limited};
 pub use memory::{Memory, VecMemory};
 pub use pages::{MemoryHash, PAGE, PageSet, PageTerm};
 pub use preempt::Preemption;
-pub use seed::{Seed, Stream};
+pub use seed::{Seed, Seeds, Stream};
 pub use state::StateBytes;
 pub use trace::{ExitKind, Trace, TraceEvent, TraceMark};
 pub use twin::{

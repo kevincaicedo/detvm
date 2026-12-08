@@ -159,16 +159,19 @@ if [ -n "$kernel_dir" ] && [ ! -f "$kernel_dir/vmlinuz" ]; then
     mv "$kernel_dir.part" "$kernel_dir"
 fi
 
-# Build detvm and the KVM tests as static Linux programs. The tests are those of the two
-# crates that have tests under KVM: detvm-kvm, and since M7 detvm-snap.
+# Build detvm and the KVM tests as static Linux programs. The tests are those of the
+# crates that have tests under KVM: detvm-kvm, since M7 detvm-snap, and since M8
+# detvm-explore. Of detvm-explore only `commands` goes in. Its other file, `search`, runs
+# campaigns on machines made of arithmetic with eight busy threads: no KVM in it, and many
+# minutes of it on the test machine's one emulated CPU. `cargo test` runs it anywhere.
 echo "qemu-rig: building for $target" >&2
 cd "$repo"
 cargo build --release --locked --target "$target" -p detvm
 # Without colour: the names are read from cargo's own lines, and a host that asks cargo for
 # colour (CARGO_TERM_COLOR=always, as the CI workflow does) would put codes in front of them.
 test_binaries="$(
-    cargo test --color never --release --locked --target "$target" -p detvm-kvm -p detvm-snap --no-run 2>&1 \
-        | sed -n 's|^ *Executable tests/\(.*\)\.rs (\(.*\))$|\1 \2|p'
+    cargo test --color never --release --locked --target "$target" -p detvm-kvm -p detvm-snap -p detvm-explore --no-run 2>&1 \
+        | sed -n 's|^ *Executable tests/\(.*\)\.rs (\(.*\))$|\1 \2|p' | { grep -v '^search ' || true; }
 )"
 [ -n "$test_binaries" ] || { echo "qemu-rig: could not find the test binaries" >&2; exit 2; }
 

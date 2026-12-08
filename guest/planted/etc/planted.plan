@@ -1,0 +1,8 @@
+# The planted bug of milestone M8: one node runs two threads that pass through a section
+# with nothing to guard it. guest/agent reads this: see its plan.rs. The program is
+# guest/planted, and says what its numbers mean.
+#
+# Words in braces come from the kernel's command line (detvm.rounds=N and so on), or have
+# the value after the colon.
+
+test  planted  10.0.0.1  /bin/planted --rounds {rounds:20000} --spin {spin:2000} --window {window:2} --stages {stages:2} --guard {guard:0}

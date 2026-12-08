@@ -2,7 +2,7 @@
 
 use std::rc::Rc;
 
-use detvm_core::{Memory, PAGE, Recorder, RecorderMark, Seed, VirtualClock};
+use detvm_core::{Memory, PAGE, Recorder, RecorderMark, Seeds, VirtualClock};
 use detvm_devices::{BoardState, PcBoard};
 use detvm_kvm::{
     CpuState, Error, KvmVcpu, Machine, MemoryTracker, SealedMemory, Setup, branch_machine,
@@ -47,6 +47,18 @@ impl Snapshot {
     #[must_use]
     pub fn memory(&self) -> &MemoryImage {
         &self.memory
+    }
+
+    /// The same moment, from which the machine goes another way: every generator starts the
+    /// row of its new seed. Putting this one back, or branching from it, gives a run that
+    /// differs from the first from here on, and the same seeds give the same run again.
+    #[must_use]
+    pub fn with_seeds(&self, seeds: Seeds) -> Self {
+        Self {
+            board: self.board.clone().reseeded(seeds.seed, seeds.timing),
+            mark: self.mark.clone().reseeded(seeds.preempt, self.cpu.work()),
+            ..self.clone()
+        }
     }
 
     /// Makes the snapshot ready to branch: its memory is written to a file that lives in
@@ -236,18 +248,6 @@ impl Snapshots {
     }
 }
 
-/// The seeds of a branch that is to go its own way.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Seeds {
-    /// For what the guest takes for random: the entropy device's bytes, and the numbers
-    /// its programs ask the monitor for.
-    pub seed: Seed,
-    /// For how long disk requests and frames take.
-    pub timing: Seed,
-    /// For the preemption points, in a run that has them.
-    pub preempt: Seed,
-}
-
 /// A snapshot made ready to branch: see [`Snapshot::seal`].
 ///
 /// Every thread may read it. Each branch is made on the thread that is to run it.
@@ -302,18 +302,15 @@ impl Sealed {
     pub fn branch(&self, setup: Setup, seeds: Option<Seeds>) -> Result<Branch, Error> {
         let machine = branch_machine(&self.memory, &self.snapshot.cpu, setup)?;
         let ram: Rc<dyn Memory> = machine.vcpu.vm().shared_ram();
-        let (board, mark) = match seeds {
-            Some(seeds) => (
-                self.snapshot.board.clone().reseeded(seeds.seed, seeds.timing),
-                self.snapshot.mark.clone().reseeded(seeds.preempt, self.snapshot.cpu.work()),
-            ),
-            None => (self.snapshot.board.clone(), self.snapshot.mark.clone()),
+        let from = match seeds {
+            Some(seeds) => self.snapshot.with_seeds(seeds),
+            None => self.snapshot.clone(),
         };
-        let snapshots = Snapshots::starting_from(&machine.vcpu, self.snapshot.memory.clone());
+        let snapshots = Snapshots::starting_from(&machine.vcpu, from.memory);
         Ok(Branch {
-            board: PcBoard::from_state(Some(ram), &board),
-            clock: self.snapshot.clock,
-            mark,
+            board: PcBoard::from_state(Some(ram), &from.board),
+            clock: from.clock,
+            mark: from.mark,
             snapshots,
             machine,
         })
