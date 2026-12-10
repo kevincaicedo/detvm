@@ -97,6 +97,13 @@ impl Serial {
         &self.output
     }
 
+    /// The machine lost its power: the port is in its reset state again. What it sent is
+    /// on the other end of the line, and stays.
+    pub fn power_cut(&mut self) {
+        let output = std::mem::take(&mut self.output);
+        *self = Self { output, ..Self::default() };
+    }
+
     /// The level of the port's interrupt line (IRQ 4 on a PC).
     #[must_use]
     pub fn interrupt(&self) -> bool {

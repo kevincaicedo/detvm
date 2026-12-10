@@ -1,6 +1,5 @@
 //! Everything the agent asks of the kernel.
 
-use std::collections::BTreeMap;
 use std::ffi::CString;
 use std::fs::File;
 use std::io;
@@ -28,6 +27,15 @@ const PATIENCE: Duration = Duration::from_secs(30);
 const LOOK_EVERY: Duration = Duration::from_millis(10);
 /// The exit code when the agent itself could not do its job.
 const AGENT_FAILED: u8 = 70;
+/// How long the agent sleeps between two times it asks the monitor for orders, when
+/// orders may come. Short, so that a fault of the schedule is carried out close to its
+/// time, and long enough that asking is a small part of what the guest does.
+const ORDERS_EVERY: Duration = Duration::from_millis(1);
+/// Where the kernel shows its control groups, when it has them.
+const GROUPS: &str = "/sys/fs/cgroup";
+/// The slot of the monitor's the agent keeps the test's seed in, across power cuts: the
+/// last one. See [`Dst::keep`].
+const SEED_SLOT: u8 = detvm_guest_dst::SLOTS - 1;
 
 /// The agent's own log: every line goes to the console, and to the monitor when there is a
 /// channel to it.
@@ -75,6 +83,28 @@ fn mount_the_usual() -> io::Result<()> {
     mount("proc", "/proc", "proc")?;
     mount("sys", "/sys", "sysfs")?;
     mount("dev", "/dev", "devtmpfs")
+}
+
+/// Mounts the kernel's control groups and lets a group limit its memory. Returns whether
+/// that worked: a kernel built without them has no limit to set, and nodes run as before.
+fn mount_the_groups() -> bool {
+    mount("cgroup2", GROUPS, "cgroup2").is_ok()
+        && std::fs::write(format!("{GROUPS}/cgroup.subtree_control"), "+memory").is_ok()
+}
+
+/// The control group of node `index`.
+fn group_of(index: usize) -> String {
+    format!("{GROUPS}/node{index}")
+}
+
+/// Whether the kernel has ended a process of node `index` because the node's memory was
+/// at its limit and nothing more could be freed.
+fn out_of_memory(index: usize) -> bool {
+    std::fs::read_to_string(format!("{}/memory.events", group_of(index)))
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| line.strip_prefix("oom_kill "))
+        .any(|count| count.trim() != "0")
 }
 
 /// Loads a kernel module from a file.
@@ -225,10 +255,17 @@ fn move_interface(socket: &File, index: u32, pid: u32) -> io::Result<()> {
 }
 
 /// The disk of node `index`: `/dev/vda` for node 0, `/dev/vdb` for node 1, and so on.
+/// `None` when the machine has no such disk, and when the disk holds no file system: a
+/// bare disk is nobody's `/data`, and any node may open it by its name.
 fn disk_of(index: usize) -> Option<String> {
+    use std::os::unix::fs::FileExt;
+    /// Where a file system of the ext family keeps the two bytes that say it is one.
+    const MARK_AT: u64 = 1080;
     let letter = char::from(b'a' + u8::try_from(index).ok().filter(|index| *index < 26)?);
     let path = format!("/dev/vd{letter}");
-    std::path::Path::new(&path).exists().then_some(path)
+    let mut mark = [0; 2];
+    File::open(&path).ok()?.read_exact_at(&mut mark, MARK_AT).ok()?;
+    (mark == [0x53, 0xef]).then_some(path)
 }
 
 /// Turns the calling process into node number `index`: namespaces of its own for the
@@ -278,13 +315,25 @@ fn become_node(index: usize, node: &Node) -> io::Result<()> {
     if let Some(disk) = disk_of(index) {
         mount(&disk, DATA, "ext4")?;
     }
+    // The node's control group, on a kernel that has them: everything the node's
+    // processes hold in memory is counted there, and the monitor can order a limit.
+    let group = group_of(index);
+    if std::path::Path::new(GROUPS).join("cgroup.procs").exists() {
+        match std::fs::create_dir(&group) {
+            Err(error) if error.kind() != io::ErrorKind::AlreadyExists => return Err(error),
+            _ => {}
+        }
+        std::fs::write(format!("{group}/cgroup.procs"), std::process::id().to_string())?;
+    }
     Ok(())
 }
 
 /// Starts node number `index` and returns its process number.
 fn start(index: usize, node: &Node) -> io::Result<u32> {
     let mut command = Command::new(&node.command[0]);
-    command.args(&node.command[1..]).current_dir("/");
+    // The node's first process leads a group of its own, which every process it starts
+    // is in: a signal to the group reaches the whole node.
+    command.args(&node.command[1..]).current_dir("/").process_group(0);
     let for_child = node.clone();
     // SAFETY: the closure runs in the child, between `fork` and `exec`. The agent has one
     // thread, so the child holds no lock of another thread and may allocate and call the
@@ -344,25 +393,61 @@ fn reap(block: bool) -> Option<(u32, u8)> {
     }
 }
 
+/// A node of the plan, as the agent keeps it while the plan runs.
+struct Slot {
+    node: Node,
+    /// Whether it is the plan's test.
+    test: bool,
+    /// Its first process, while that runs. The process leads the node's group.
+    pid: Option<u32>,
+    /// The exit code of its first process, once that has ended by itself.
+    ended: Option<u8>,
+}
+
+/// Sends `signal` to every process of the node whose first process is `pid`.
+fn signal_node(pid: u32, signal: libc::c_int) -> bool {
+    // SAFETY: the call takes two numbers. A negative first one names a process group.
+    unsafe { libc::kill(-(pid as libc::pid_t), signal) == 0 }
+}
+
+/// Notes that process `pid` has ended with `code`, if it was a node's first process.
+fn note_end(slots: &mut [Slot], pid: u32, code: u8, log: &mut Log) {
+    let Some(index) = slots.iter().position(|slot| slot.pid == Some(pid)) else { return };
+    let slot = &mut slots[index];
+    slot.pid = None;
+    slot.ended = Some(code);
+    if !slot.test {
+        let why = if out_of_memory(index) {
+            ": the kernel ended it, its memory was at the limit"
+        } else {
+            ""
+        };
+        log.line(&format!("node {} ended early, with exit code {code}{why}", slot.node.name));
+    }
+}
+
 /// Tells every node still running to end, and waits for all of them. A node that does not
 /// end in time is ended.
-fn stop_nodes(nodes: &mut BTreeMap<u32, String>, log: &mut Log) {
+fn stop_nodes(slots: &mut [Slot], log: &mut Log) {
     for (signal, patience) in [(libc::SIGTERM, PATIENCE), (libc::SIGKILL, PATIENCE)] {
-        for &pid in nodes.keys() {
+        for pid in slots.iter().filter_map(|slot| slot.pid) {
+            // A node that was paused has to run to hear that it should end.
+            signal_node(pid, libc::SIGCONT);
             // SAFETY: the call takes two numbers. The process is a child of ours that has
             // not been waited for, so the number still names it.
             unsafe { libc::kill(pid as libc::pid_t, signal) };
         }
         let mut waited = Duration::ZERO;
-        while !nodes.is_empty() && waited < patience {
+        while slots.iter().any(|slot| slot.pid.is_some()) && waited < patience {
             match reap(false) {
                 Some((0, _)) => {
                     std::thread::sleep(LOOK_EVERY);
                     waited += LOOK_EVERY;
                 }
                 Some((pid, code)) => {
-                    if let Some(name) = nodes.remove(&pid) {
-                        log.line(&format!("node {name} ended with exit code {code}"));
+                    if let Some(slot) = slots.iter_mut().find(|slot| slot.pid == Some(pid)) {
+                        slot.pid = None;
+                        log.line(&format!("node {} ended with exit code {code}", slot.node.name));
                     }
                 }
                 None => return,
@@ -371,28 +456,156 @@ fn stop_nodes(nodes: &mut BTreeMap<u32, String>, log: &mut Log) {
     }
 }
 
-/// Runs the plan. Returns the exit code of its test.
-fn run(steps: &[Step], log: &mut Log) -> Result<u8, String> {
-    // The nodes that keep running until the test is over, by process number.
-    let mut nodes: BTreeMap<u32, String> = BTreeMap::new();
-    let mut last: Option<(u32, [u8; 4])> = None;
-    let mut index = 0;
+/// Kills node `index` and starts it again: what a crash of its program is. Every process
+/// of the node is ended at once, with no chance to finish anything. The kernel goes on,
+/// so what the node had written to its files is still written: this is not a power cut.
+fn kill_and_start_again(index: usize, slots: &mut [Slot], log: &mut Log) -> Result<(), String> {
+    let name = slots[index].node.name.clone();
+    let Some(pid) = slots[index].pid.take() else {
+        return Err(format!("node {name} is not running"));
+    };
+    signal_node(pid, libc::SIGKILL);
+    let mut status = 0;
+    // SAFETY: the pointer is to a number the kernel writes the child's status into. The
+    // process is a child of ours, and a kill that cannot be refused is on its way to it.
+    unsafe { libc::waitpid(pid as libc::pid_t, &mut status, 0) };
+    // The node is gone when the last process of its group is: its network and its mounts
+    // go with that one, and the card comes back to where the next start looks for it.
+    let card = format!("eth{index}");
+    let has_card = CARDS.get().is_some_and(|cards| cards.contains(&card));
+    let mut waited = Duration::ZERO;
+    loop {
+        while let Some((other, code)) = reap(false).filter(|(other, _)| *other != 0) {
+            note_end(slots, other, code, log);
+        }
+        let gone = !signal_node(pid, 0);
+        let card_back = !has_card || interface_index(&card).is_some();
+        if gone && card_back {
+            break;
+        }
+        if waited >= PATIENCE {
+            return Err(format!("node {name} was killed, and did not go away"));
+        }
+        std::thread::sleep(ORDERS_EVERY);
+        waited += ORDERS_EVERY;
+    }
+    let node = slots[index].node.clone();
+    let pid = start(index, &node).map_err(|error| format!("node {name}: {error}"))?;
+    slots[index].pid = Some(pid);
+    slots[index].ended = None;
+    log.line(&format!("node {name} was killed on the monitor's order, and started again"));
+    Ok(())
+}
+
+/// The network cards the machine has, by name, as the agent found them before any node
+/// took one into a network of its own.
+static CARDS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+
+/// The names of the network cards in the agent's own network.
+fn cards() -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir("/sys/class/net") else { return Vec::new() };
+    entries
+        .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+        .filter(|name| name.starts_with("eth"))
+        .collect()
+}
+
+/// Carries out one order of the monitor's: a fault of the schedule that only the guest
+/// can do to itself.
+///
+/// - `kill N`: every process of node N is ended at once, and the node is started again.
+/// - `pause N` and `resume N`: every process of node N is stopped where it is, and later
+///   goes on.
+/// - `memory N BYTES`: node N may hold that many bytes of memory, and no more.
+fn obey(order: &str, slots: &mut [Slot], log: &mut Log) {
+    let mut words = order.split(' ');
+    let what = words.next().unwrap_or_default();
+    let Some(index) = words.next().and_then(|index| index.parse::<usize>().ok()) else {
+        log.line(&format!("an order the agent cannot read: `{order}`"));
+        return;
+    };
+    let Some(slot) = slots.get(index) else {
+        log.line(&format!("order `{order}`: the plan has no node {index} that runs"));
+        return;
+    };
+    let name = slot.node.name.clone();
+    let done = match (what, slot.pid) {
+        ("kill", _) if slot.test => Err(format!("node {name} is the test, which is not killed")),
+        ("kill", _) => kill_and_start_again(index, slots, log),
+        ("pause", Some(pid)) => {
+            signal_node(pid, libc::SIGSTOP);
+            log.line(&format!("node {name} is paused, on the monitor's order"));
+            Ok(())
+        }
+        ("resume", Some(pid)) => {
+            signal_node(pid, libc::SIGCONT);
+            log.line(&format!("node {name} goes on, on the monitor's order"));
+            Ok(())
+        }
+        ("pause" | "resume", None) => Err(format!("node {name} is not running")),
+        ("memory", _) => match words.next() {
+            Some(bytes) => std::fs::write(format!("{}/memory.max", group_of(index)), bytes)
+                .map(|()| {
+                    log.line(&format!(
+                        "node {name} may hold {bytes} bytes of memory, on the monitor's order"
+                    ));
+                })
+                .map_err(|error| format!("the limit could not be set: {error}")),
+            None => Err("how many bytes?".to_owned()),
+        },
+        _ => Err("the agent knows no such order".to_owned()),
+    };
+    if let Err(why) = done {
+        log.line(&format!("order `{order}`: {why}"));
+    }
+}
+
+/// Waits for the test, which is node `index`, and returns its exit code.
+///
+/// When orders may come (`orders`), the agent asks the monitor for them every
+/// [`ORDERS_EVERY`] while it waits, and carries each one out. Otherwise it sleeps in the
+/// kernel until a child ends, as it always did: asking takes the guest's time, and a run
+/// with no such fault is to be the run it was.
+fn wait_for_test(index: usize, slots: &mut [Slot], orders: bool, log: &mut Log) -> u8 {
+    loop {
+        if let Some(code) = slots[index].ended {
+            return code;
+        }
+        match reap(!orders) {
+            Some((0, _)) => {
+                while let Some(order) = log.dst.as_mut().and_then(|dst| dst.orders().ok().flatten())
+                {
+                    obey(&order, slots, log);
+                }
+                std::thread::sleep(ORDERS_EVERY);
+            }
+            // A node that ends meanwhile is noted: the test will find out soon enough.
+            Some((pid, code)) => note_end(slots, pid, code, log),
+            None => return slots[index].ended.unwrap_or(AGENT_FAILED),
+        }
+    }
+}
+
+/// Runs the plan. Returns the exit code of its test. `orders` says whether the monitor
+/// may have orders for the agent while a test runs.
+fn run(steps: &[Step], orders: bool, log: &mut Log) -> Result<u8, String> {
+    // Every node that was started, in the order of the plan's lines: a node's place here
+    // is its number.
+    let mut slots: Vec<Slot> = Vec::new();
     let mut setup_reported = false;
     let mut code = 0;
 
     for step in steps {
         match step {
             Step::Node(node) => {
-                let pid =
-                    start(index, node).map_err(|error| format!("node {}: {error}", node.name))?;
+                let pid = start(slots.len(), node)
+                    .map_err(|error| format!("node {}: {error}", node.name))?;
                 log.line(&format!("node {} started: {}", node.name, node.command.join(" ")));
-                nodes.insert(pid, node.name.clone());
-                last = Some((pid, node.address));
-                index += 1;
+                slots.push(Slot { node: node.clone(), test: false, pid: Some(pid), ended: None });
             }
             Step::Ready(port) => {
-                let Some((pid, address)) = last else { continue };
-                wait_until_ready(pid, address, *port)
+                let Some(Slot { node, pid: Some(pid), .. }) = slots.last() else { continue };
+                wait_until_ready(*pid, node.address, *port)
                     .map_err(|error| format!("waiting for port {port}: {error}"))?;
                 log.line(&format!("port {port} accepts connections"));
             }
@@ -402,25 +615,12 @@ fn run(steps: &[Step], log: &mut Log) -> Result<u8, String> {
                 {
                     let _ = dst.setup_complete();
                 }
+                let index = slots.len();
                 let test =
                     start(index, node).map_err(|error| format!("test {}: {error}", node.name))?;
                 log.line(&format!("test {} started: {}", node.name, node.command.join(" ")));
-                index += 1;
-                // Wait for the test. A node that ends meanwhile is noted: the test will
-                // find out soon enough.
-                code = loop {
-                    match reap(true) {
-                        Some((pid, code)) if pid == test => break code,
-                        Some((pid, code)) => {
-                            if let Some(name) = nodes.remove(&pid) {
-                                log.line(&format!(
-                                    "node {name} ended early, with exit code {code}"
-                                ));
-                            }
-                        }
-                        None => break AGENT_FAILED,
-                    }
-                };
+                slots.push(Slot { node: node.clone(), test: true, pid: Some(test), ended: None });
+                code = wait_for_test(index, &mut slots, orders, log);
                 log.line(&format!("test {} ended with exit code {code}", node.name));
                 if code != 0 {
                     break;
@@ -428,25 +628,47 @@ fn run(steps: &[Step], log: &mut Log) -> Result<u8, String> {
             }
         }
     }
-    stop_nodes(&mut nodes, log);
+    stop_nodes(&mut slots, log);
     Ok(code)
 }
 
-/// The steps of the plan the kernel's command line names.
-fn read_plan(log: &mut Log) -> Result<Vec<Step>, String> {
+/// The seed of whatever the test draws, from the monitor. The agent asks for it in the
+/// machine's first boot and leaves it with the monitor, so that the boot after a power
+/// cut runs the test with the same seed.
+fn seed_from(dst: &mut Dst, boots: u64) -> Option<u64> {
+    if boots > 0
+        && let Ok(kept) = dst.kept(SEED_SLOT)
+        && let Ok(bytes) = <[u8; 8]>::try_from(kept.as_slice())
+    {
+        return Some(u64::from_le_bytes(bytes));
+    }
+    let seed = dst.random().ok()?;
+    let _ = dst.keep(SEED_SLOT, &seed.to_le_bytes());
+    Some(seed)
+}
+
+/// The steps of the plan the kernel's command line names, and whether the monitor may
+/// have orders for the agent (`detvm.orders`).
+fn read_plan(log: &mut Log) -> Result<(Vec<Step>, bool), String> {
     let cmdline = std::fs::read_to_string("/proc/cmdline").map_err(|error| error.to_string())?;
     let mut words = plan::words(&cmdline);
     let name = words.get("plan").cloned().unwrap_or_else(|| DEFAULT_PLAN.to_owned());
     let path = format!("{PLANS}/{name}.plan");
     let text = std::fs::read_to_string(&path).map_err(|error| format!("{path}: {error}"))?;
+    // How many times the machine has lost its power: `{boot}` in a plan.
+    let boots = log.dst.as_mut().and_then(|dst| dst.boots().ok()).unwrap_or(0);
+    words.insert("boot".to_owned(), boots.to_string());
     // The seed of whatever the test draws: the monitor's, unless the command line has one.
     if !words.contains_key("seed")
-        && let Some(seed) = log.dst.as_mut().and_then(|dst| dst.random().ok())
+        && let Some(seed) = log.dst.as_mut().and_then(|dst| seed_from(dst, boots))
     {
         words.insert("seed".to_owned(), seed.to_string());
     }
+    if boots > 0 {
+        log.line(&format!("the machine has lost its power {boots} time(s), and boots again"));
+    }
     log.line(&format!("plan {name}"));
-    plan::parse(&text, &words)
+    Ok((plan::parse(&text, &words)?, words.contains_key("orders")))
 }
 
 pub fn main() -> ExitCode {
@@ -469,8 +691,11 @@ pub fn main() -> ExitCode {
         Ok(dst) => log.dst = Some(dst),
         Err(error) => log.line(&format!("no channel to the monitor: {error}")),
     }
+    // A kernel without control groups runs the nodes as before, and has no limit to set.
+    let _ = mount_the_groups();
+    let _ = CARDS.set(cards());
 
-    let code = match read_plan(&mut log).and_then(|steps| run(&steps, &mut log)) {
+    let code = match read_plan(&mut log).and_then(|(steps, orders)| run(&steps, orders, &mut log)) {
         Ok(code) => code,
         Err(error) => {
             log.line(&format!("failed: {error}"));

@@ -85,6 +85,12 @@ impl<E> EventQueue<E> {
         self.events.remove(&id).map(|event| (id.at_ns, event))
     }
 
+    /// Drops every waiting event that `keep` does not accept. Those that stay keep their
+    /// times and their order.
+    pub fn retain(&mut self, mut keep: impl FnMut(&E) -> bool) {
+        self.events.retain(|_, event| keep(event));
+    }
+
     /// How many events are waiting.
     #[must_use]
     pub fn len(&self) -> usize {

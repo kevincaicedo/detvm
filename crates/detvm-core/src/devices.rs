@@ -53,6 +53,20 @@ pub trait Board: PortIo {
         false
     }
 
+    /// Whether the machine has lost its power: a fault that was planted for this moment
+    /// (milestone M9). The run ends there with [`crate::Stop::PowerCut`], before the guest
+    /// runs another instruction. What comes after is up to whoever runs the machine.
+    fn power_lost(&self) -> bool {
+        false
+    }
+
+    /// Something to do to the clock, when a fault that was planted for this moment asks
+    /// for it: each order is handed over once. The run loop asks whenever the board has
+    /// caught up with the clock.
+    fn clock_order(&mut self) -> Option<crate::clock::ClockOrder> {
+        None
+    }
+
     /// The guest reads from an address that no guest memory backs. A board with an answer
     /// fills `data` and returns `true`. A board with none returns `false`, and the run ends
     /// there.

@@ -89,6 +89,7 @@ version = "0.0.0"
 dependencies = [
  "blake3",
  "detvm-core",
+ "detvm-guest-dst",
  "detvm-net",
 ]
 
@@ -120,6 +121,14 @@ dependencies = [
 [[package]]
 name = "detvm-guest-dst"
 version = "0.0.0"
+
+[[package]]
+name = "detvm-guest-faulty"
+version = "0.0.0"
+dependencies = [
+ "detvm-guest-dst",
+ "libc",
+]
 
 [[package]]
 name = "detvm-guest-planted"

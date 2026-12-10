@@ -52,6 +52,13 @@ impl Entropy {
         self.given
     }
 
+    /// The machine lost its power: the device is what it is at power-on, with no driver.
+    /// The row of bytes goes on from where it was, so the next boot gets other bytes
+    /// than the first.
+    pub fn power_cut(&mut self) {
+        self.transport = Transport::new(DEVICE_ID, 0, 1);
+    }
+
     /// The driver put requests on the queue: fill every one.
     pub fn notify(&mut self, memory: &dyn Memory) {
         if self.fill(memory).is_err() {

@@ -116,3 +116,9 @@ CONFIG_MEMBARRIER=y
 # dst.ko, the module behind /dev/dst (guest/dst-kmod), is loaded by the guest's first
 # program.
 CONFIG_MODULES=y
+
+# From milestone M9: a limit on the memory of one node, which the monitor can lower in the
+# middle of a run (the fault `memory`). The agent puts each node into a control group of
+# its own, and the kernel counts the node's pages there.
+CONFIG_CGROUPS=y
+CONFIG_MEMCG=y

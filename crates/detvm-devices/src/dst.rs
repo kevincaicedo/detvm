@@ -16,6 +16,28 @@
 //!
 //! The monitor keeps a journal of everything said. It is part of a run's record: two runs
 //! with the same seed say the same things at the same times.
+//!
+//! **Since milestone M9 the channel also carries what faults need.**
+//!
+//! - *Orders.* A fault that only the guest can carry out, such as killing a node's
+//!   processes, waits here from the moment it is due until the guest's agent asks for its
+//!   orders ([`command::ORDERS`]). The guest asks, at an instruction of its own, so an
+//!   order reaches it as deterministically as everything else does.
+//! - *What outlasts a power cut.* A test has to know afterwards what it was told before
+//!   the power went: which writes a database acknowledged. The guest's memory is gone
+//!   then, and so is anything it did not get onto a disk. So a program can leave a few
+//!   bytes with the monitor ([`command::KEEP`]) and ask for them back
+//!   ([`command::KEPT`]). They stand for the notebook of a client on another machine,
+//!   one that did not lose its power.
+//! - *How many power cuts there have been* ([`command::BOOTS`]), so that a program can
+//!   tell its first start from a start after a cut.
+//!
+//! A question that changes nothing leaves no line in the journal: asking for orders when
+//! there are none, for kept bytes, for the number of power cuts. Bytes that are kept leave
+//! none either. They are a note from a program to itself, and a test that counts writes
+//! keeps a new number for every one of them: a search that takes each new line of the
+//! journal for a new state would take every write for one. The bytes are in the state
+//! hash, so two runs that keep other bytes still differ.
 
 use std::collections::{BTreeMap, VecDeque};
 
@@ -51,7 +73,25 @@ pub mod command {
     pub const EXIT: u8 = 6;
     /// Eight random bytes, from the run's seed, as the reply.
     pub const RANDOM: u8 = 7;
+    /// The next order of a fault that is due, as the reply: a line of text such as
+    /// `kill 0`. No reply when none is due.
+    pub const ORDERS: u8 = 8;
+    /// Keep bytes that outlast a power cut. The message is a slot's number, one byte
+    /// below [`super::SLOTS`], and then at most [`super::KEPT_MAX`] bytes, which take the
+    /// place of what the slot held.
+    pub const KEEP: u8 = 9;
+    /// The bytes a slot holds, as the reply. The message is the slot's number.
+    pub const KEPT: u8 = 10;
+    /// How many times the machine has lost its power, as the reply: eight bytes, lowest
+    /// first.
+    pub const BOOTS: u8 = 11;
 }
+
+/// How many slots there are for bytes that outlast a power cut.
+pub const SLOTS: u8 = 16;
+/// The most bytes one slot holds. A reply is at most 64 bytes long, as the guest's
+/// module reads it.
+pub const KEPT_MAX: usize = 56;
 
 /// What the guest's random numbers are derived for.
 const PURPOSE: &str = "detvm 2026: random numbers the guest's programs ask the monitor for";
@@ -81,6 +121,12 @@ pub struct Dst {
     /// It grows with the run, so it is a list whose copies share their lines.
     journal: Log<String>,
     assertions: BTreeMap<String, Verdicts>,
+    /// The orders that are due and that the guest has not asked for yet, oldest first.
+    orders: VecDeque<String>,
+    /// What the guest left with the monitor, by slot.
+    kept: BTreeMap<u8, Vec<u8>>,
+    /// How many times the machine has lost its power.
+    power_cuts: u64,
 }
 
 impl Dst {
@@ -102,7 +148,46 @@ impl Dst {
             exit_code: None,
             journal: Log::new(),
             assertions: BTreeMap::new(),
+            orders: VecDeque::new(),
+            kept: BTreeMap::new(),
+            power_cuts: 0,
         }
+    }
+
+    /// An order of a fault is due: it waits until the guest asks for its orders.
+    pub fn order(&mut self, order: String) {
+        self.orders.push_back(order);
+    }
+
+    /// How many orders are waiting for the guest to ask.
+    #[must_use]
+    pub fn orders_waiting(&self) -> usize {
+        self.orders.len()
+    }
+
+    /// How many times the machine has lost its power.
+    #[must_use]
+    pub fn power_cuts(&self) -> u64 {
+        self.power_cuts
+    }
+
+    /// What the guest left in slot `slot`.
+    #[must_use]
+    pub fn kept(&self, slot: u8) -> &[u8] {
+        self.kept.get(&slot).map_or(&[], Vec::as_slice)
+    }
+
+    /// The machine lost its power at virtual time `now_ns`. What the guest was in the
+    /// middle of saying is gone, and so are the orders nobody asked for: whoever they
+    /// were for is no more. The journal, the assertions, what was kept and the row of
+    /// random numbers go on, and the journal gets a line.
+    pub fn power_cut(&mut self, now_ns: u64) {
+        self.message.clear();
+        self.overflowed = false;
+        self.reply.clear();
+        self.orders.clear();
+        self.power_cuts += 1;
+        self.journal.push(format!("t={now_ns} power cut {}", self.power_cuts));
     }
 
     /// The exit code the guest ended the run with, once it has.
@@ -159,6 +244,29 @@ impl Dst {
         let cut = if std::mem::take(&mut self.overflowed) { " (cut short)" } else { "" };
         // A new command's reply replaces whatever the guest left unread.
         self.reply.clear();
+        // The questions first: they change nothing, and leave no line.
+        match command {
+            command::ORDERS if self.orders.is_empty() => return,
+            command::KEPT => {
+                let slot = message.first().copied().unwrap_or(0);
+                self.reply.extend(self.kept(slot).to_vec());
+                return;
+            }
+            command::BOOTS => {
+                self.reply.extend(self.power_cuts.to_le_bytes());
+                return;
+            }
+            command::KEEP => {
+                if let Some((&slot, bytes)) = message.split_first()
+                    && slot < SLOTS
+                    && bytes.len() <= KEPT_MAX
+                {
+                    self.kept.insert(slot, bytes.to_vec());
+                    return;
+                }
+            }
+            _ => {}
+        }
         let said = match command {
             command::SETUP_COMPLETE => {
                 self.setup_complete_ns.get_or_insert(now_ns);
@@ -187,6 +295,16 @@ impl Dst {
                 self.reply.extend(number.to_le_bytes());
                 format!("random {number:#018x}")
             }
+            command::ORDERS => {
+                let order = self.orders.pop_front().unwrap_or_default();
+                self.reply.extend(order.bytes().take(63));
+                format!("order taken: {order}")
+            }
+            // Only a request that was refused gets here: see above.
+            command::KEEP => format!(
+                "nothing kept: {} bytes are no slot below {SLOTS} and at most {KEPT_MAX} bytes",
+                message.len()
+            ),
             other => format!("unknown command {other:#04x} with {} bytes", message.len()),
         };
         self.journal.push(format!("t={now_ns} {said}"));
@@ -217,6 +335,17 @@ impl Dst {
                 .bytes(name.as_bytes())
                 .u64(verdicts.passed)
                 .u64(verdicts.failed);
+        }
+        // What milestone M9 added is left out of a channel that has none of it, so that
+        // such a channel's state is the bytes it always was.
+        if self.power_cuts > 0 {
+            bytes = bytes.name("power cuts").u64(self.power_cuts);
+        }
+        for order in &self.orders {
+            bytes = bytes.name("order waiting").bytes(order.as_bytes());
+        }
+        for (slot, kept) in &self.kept {
+            bytes = bytes.name(format!("kept in slot {slot}")).u64(u64::from(*slot)).bytes(kept);
         }
         bytes
     }
@@ -351,6 +480,123 @@ mod tests {
         assert_ne!(first, stayed);
     }
 
+    /// The reply that is waiting, read to its end.
+    fn reply(dst: &mut Dst) -> Vec<u8> {
+        (0..dst.read(REPLY_LEN)).map(|_| dst.read(DATA)).collect()
+    }
+
+    #[test]
+    fn an_order_waits_until_the_guest_asks_and_is_handed_over_once() {
+        let mut dst = Dst::new(Seed(0));
+        // Nothing is due: no reply, and no line.
+        say(&mut dst, command::ORDERS, &[], 10);
+        assert!(reply(&mut dst).is_empty());
+        assert!(dst.journal().is_empty());
+
+        dst.order("kill 0".to_owned());
+        dst.order("pause 1".to_owned());
+        assert_eq!(dst.orders_waiting(), 2);
+        say(&mut dst, command::ORDERS, &[], 20);
+        assert_eq!(reply(&mut dst), b"kill 0");
+        say(&mut dst, command::ORDERS, &[], 30);
+        assert_eq!(reply(&mut dst), b"pause 1");
+        say(&mut dst, command::ORDERS, &[], 40);
+        assert!(reply(&mut dst).is_empty());
+        assert_eq!(
+            dst.journal().to_vec(),
+            ["t=20 order taken: kill 0", "t=30 order taken: pause 1"]
+        );
+    }
+
+    #[test]
+    fn what_the_guest_keeps_outlasts_a_power_cut_and_what_it_was_saying_does_not() {
+        let mut dst = Dst::new(Seed(0));
+        say(&mut dst, command::KEEP, &[3, 0xaa, 0xbb], 10);
+        say(&mut dst, command::KEEP, &[4], 11);
+        say(&mut dst, command::BOOTS, &[], 12);
+        assert_eq!(reply(&mut dst), 0u64.to_le_bytes());
+        // Half a message, an unread reply and an order nobody asked for.
+        dst.order("kill 0".to_owned());
+        dst.write(DATA, b'h', 13);
+        say(&mut dst, command::RANDOM, &[], 14);
+        dst.write(DATA, b'x', 15);
+
+        dst.power_cut(20);
+        assert_eq!((dst.power_cuts(), dst.orders_waiting()), (1, 0));
+        assert_eq!(dst.read(REPLY_LEN), 0);
+        say(&mut dst, command::LOG, b"second boot", 30);
+        say(&mut dst, command::KEPT, &[3], 31);
+        assert_eq!(reply(&mut dst), [0xaa, 0xbb]);
+        say(&mut dst, command::KEPT, &[4], 32);
+        assert!(reply(&mut dst).is_empty(), "a slot that was given no bytes");
+        say(&mut dst, command::KEPT, &[9], 33);
+        assert!(reply(&mut dst).is_empty(), "a slot that was never used");
+        say(&mut dst, command::BOOTS, &[], 34);
+        assert_eq!(reply(&mut dst), 1u64.to_le_bytes());
+        // A slot holds its last bytes.
+        say(&mut dst, command::KEEP, &[3, 0xcc], 35);
+        assert_eq!(dst.kept(3), [0xcc]);
+        // Keeping and asking leave no line: the journal has the rest.
+        let journal = dst.journal().to_vec();
+        assert!(journal[0].starts_with("t=14 random "), "{journal:?}");
+        assert_eq!(journal[1..], ["t=20 power cut 1", "t=30 log second boot"]);
+    }
+
+    #[test]
+    fn what_is_no_slot_or_too_long_is_not_kept() {
+        let mut dst = Dst::new(Seed(0));
+        say(&mut dst, command::KEEP, &[SLOTS, 1], 0);
+        say(&mut dst, command::KEEP, &[], 1);
+        let mut long = vec![0];
+        long.extend([7; KEPT_MAX + 1]);
+        say(&mut dst, command::KEEP, &long, 2);
+        assert!(dst.journal().iter().all(|line| line.contains(" nothing kept: ")));
+        assert!((0..=SLOTS).all(|slot| dst.kept(slot).is_empty()));
+        // The longest that fits, in the last slot.
+        long.pop();
+        long[0] = SLOTS - 1;
+        say(&mut dst, command::KEEP, &long, 3);
+        assert_eq!(dst.kept(SLOTS - 1), [7; KEPT_MAX]);
+        say(&mut dst, command::KEPT, &[SLOTS - 1], 4);
+        assert_eq!(reply(&mut dst), [7; KEPT_MAX]);
+    }
+
+    /// The guest's library speaks to this end of the channel, and has its own copy of
+    /// the numbers: `guest/dst`. The two must be the same.
+    #[test]
+    fn the_guest_library_has_the_same_numbers() {
+        use detvm_guest_dst::command as theirs;
+        assert_eq!(
+            [
+                theirs::SETUP_COMPLETE,
+                theirs::LOG,
+                theirs::ASSERT_PASSED,
+                theirs::ASSERT_FAILED,
+                theirs::EXIT,
+                theirs::RANDOM,
+                theirs::ORDERS,
+                theirs::KEEP,
+                theirs::KEPT,
+                theirs::BOOTS,
+            ],
+            [
+                command::SETUP_COMPLETE,
+                command::LOG,
+                command::ASSERT_PASSED,
+                command::ASSERT_FAILED,
+                command::EXIT,
+                command::RANDOM,
+                command::ORDERS,
+                command::KEEP,
+                command::KEPT,
+                command::BOOTS,
+            ]
+        );
+        assert_eq!(detvm_guest_dst::MESSAGE_MAX, MESSAGE_MAX);
+        assert_eq!(detvm_guest_dst::KEPT_MAX, KEPT_MAX);
+        assert_eq!(detvm_guest_dst::SLOTS, SLOTS);
+    }
+
     #[test]
     fn a_reply_nobody_read_does_not_leak_into_the_next() {
         let mut dst = Dst::new(Seed(1));
@@ -410,5 +656,16 @@ mod tests {
         let mut dst = Dst::new(Seed(0));
         dst.write(DATA, b'h', 0);
         assert_ne!(dst.state().finish(), fresh);
+        // An order that waits, bytes that are kept, a power cut.
+        let mut dst = Dst::new(Seed(0));
+        dst.order("kill 0".to_owned());
+        assert_ne!(dst.state().finish(), fresh);
+        assert_ne!(state_after(command::KEEP, &[1, 2]), state_after(command::KEEP, &[2, 2]));
+        assert_ne!(state_after(command::KEEP, &[1, 2]), state_after(command::KEEP, &[1, 3]));
+        let mut dst = Dst::new(Seed(0));
+        dst.power_cut(0);
+        let once = dst.state().finish();
+        dst.power_cut(0);
+        assert_ne!(dst.state().finish(), once);
     }
 }

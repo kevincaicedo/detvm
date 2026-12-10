@@ -26,7 +26,7 @@ impl Seed {
 }
 
 /// The seeds of a run that is to go its own way from some point on: one for each thing a
-/// run draws from. Two runs from the same point with the same three are the same run.
+/// run draws from. Two runs from the same point with the same four are the same run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Seeds {
     /// For what the guest takes for random: the entropy device's bytes, and the numbers
@@ -36,6 +36,9 @@ pub struct Seeds {
     pub timing: Seed,
     /// For the preemption points, in a run that has them.
     pub preempt: Seed,
+    /// For the faults the monitor plants, in a run whose faults are drawn from a menu:
+    /// see [`crate::faults::Menu`]. It does nothing in any other run.
+    pub faults: Seed,
 }
 
 /// An endless row of numbers that a seed and a purpose decide: the same two always give the

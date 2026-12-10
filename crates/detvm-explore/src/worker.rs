@@ -288,11 +288,37 @@ struct Serving<E: Engine> {
     made: u64,
     /// What arrived during a run and has to wait for its end, in the order it came.
     backlog: VecDeque<Envelope<E>>,
+    /// A machine whose run was closed, kept for the next branch: see [`Serving::branch`].
+    spare: Option<E::Machine>,
 }
 
 impl<E: Engine> Serving<E> {
     fn new(engine: Arc<E>, cpu: usize, inbox: Receiver<Envelope<E>>) -> Self {
-        Self { engine, cpu, inbox, machines: BTreeMap::new(), made: 0, backlog: VecDeque::new() }
+        Self {
+            engine,
+            cpu,
+            inbox,
+            machines: BTreeMap::new(),
+            made: 0,
+            backlog: VecDeque::new(),
+            spare: None,
+        }
+    }
+
+    /// A machine for a branch of `from`.
+    ///
+    /// The machine of the last run that was closed is used again when there is one: the
+    /// snapshot is put into it. Making a machine and taking one apart are what a short
+    /// run costs most of, on a real host, and a worker that runs one branch after another
+    /// then does neither. The run is the same run either way: see [`Engine::rebase`].
+    fn branch(&mut self, from: &E::Sealed, seeds: Option<Seeds>) -> Result<E::Machine, E::Error> {
+        match self.spare.take() {
+            Some(mut machine) => {
+                self.engine.rebase(&mut machine, from, seeds)?;
+                Ok(machine)
+            }
+            None => self.engine.branch(from, self.cpu, seeds),
+        }
     }
 
     /// Serves commands until nobody holds the worker any more.
@@ -331,7 +357,7 @@ impl<E: Engine> Serving<E> {
                 Ok(Reply::Machine(self.keep(machine)))
             }
             Command::Branch { from, seeds } => {
-                let machine = self.engine.branch(&from, self.cpu, seeds).map_err(Error::Engine)?;
+                let machine = self.branch(&from, seeds).map_err(Error::Engine)?;
                 Ok(Reply::Machine(self.keep(machine)))
             }
             Command::Run { machine, until, at_most_ns } => {
@@ -380,12 +406,17 @@ impl<E: Engine> Serving<E> {
                 Ok(Reply::Sealed(Arc::new(sealed)))
             }
             Command::Close { machine } => {
-                let held = self.machines.remove(&machine).ok_or(Error::NoMachine(machine))?;
+                let mut held = self.machines.remove(&machine).ok_or(Error::NoMachine(machine))?;
                 // A machine that is closed before its run is over was stopped by a limit
                 // that is not the guest's: the record says so the way a run does that
                 // was given a number of exits.
                 let stop = held.ended.unwrap_or(Stop::ExitLimit);
-                Ok(Reply::Closed(held.machine.finish(stop).map_err(Error::Engine)?))
+                let record = held.machine.finish(stop).map_err(Error::Engine)?;
+                // One machine is kept for the next branch. Any other is taken apart.
+                if self.spare.is_none() {
+                    self.spare = Some(held.machine);
+                }
+                Ok(Reply::Closed(record))
             }
         }
     }
@@ -407,6 +438,7 @@ impl<E: Engine> Serving<E> {
         let mut read = first.lines;
         let mut bursts = 0;
         let mut stopped = false;
+        let jumped_before = held.machine.jumped_ns();
         // Whoever asked for a snapshot during the run and has not got it yet.
         let mut wanted: Vec<Sender<Answer<E>>> = Vec::new();
 
@@ -463,7 +495,11 @@ impl<E: Engine> Serving<E> {
             if reached {
                 break Ok(Why::Reached);
             }
-            if at_most_ns.is_some_and(|most| now.now_ns.saturating_sub(from.now_ns) >= most) {
+            // The budget is of time the guest could do something in: what a fault made
+            // the clock jump is left out.
+            let jumped = held.machine.jumped_ns().saturating_sub(jumped_before);
+            let spent = now.now_ns.saturating_sub(from.now_ns).saturating_sub(jumped);
+            if at_most_ns.is_some_and(|most| spent >= most) {
                 break Ok(Why::OutOfTime);
             }
         };
@@ -475,7 +511,13 @@ impl<E: Engine> Serving<E> {
             self.backlog.push_front(Envelope { command, reply });
         }
         let why = why?;
-        Ok(Reply::Ran(Ran { why, bursts, point: held.machine.point(), seen: held.machine.seen() }))
+        Ok(Reply::Ran(Ran {
+            why,
+            bursts,
+            point: held.machine.point(),
+            seen: held.machine.seen(),
+            jumped_ns: held.machine.jumped_ns().saturating_sub(jumped_before),
+        }))
     }
 
     /// Takes in what has arrived while a machine ran, at a burst boundary of its run.
@@ -548,7 +590,7 @@ mod tests {
     }
 
     fn other_seeds() -> Seeds {
-        Seeds { seed: Seed(70), timing: Seed(80), preempt: Seed(90) }
+        Seeds { seed: Seed(70), timing: Seed(80), preempt: Seed(90), faults: Seed(0) }
     }
 
     /// A toy machine driven by hand: what the worker's runs are compared with.

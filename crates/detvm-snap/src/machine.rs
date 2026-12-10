@@ -2,7 +2,10 @@
 
 use std::rc::Rc;
 
-use detvm_core::{Memory, PAGE, Recorder, RecorderMark, Seeds, VirtualClock};
+use detvm_core::{
+    Clock as _, Fault, Memory, PAGE, Recorder, RecorderMark, Recording, RunRecord, Seeds, Stop,
+    VirtualClock,
+};
 use detvm_devices::{BoardState, PcBoard};
 use detvm_kvm::{
     CpuState, Error, KvmVcpu, Machine, MemoryTracker, SealedMemory, Setup, branch_machine,
@@ -59,6 +62,17 @@ impl Snapshot {
             mark: self.mark.clone().reseeded(seeds.preempt, self.cpu.work()),
             ..self.clone()
         }
+    }
+
+    /// The same moment with `faults` planted in the machine, next to whatever it had
+    /// planted already: see [`PcBoard::plant`]. Putting this one back, or branching from
+    /// it, gives a run in which those things break at their times.
+    #[must_use]
+    pub fn planted(&self, faults: &[Fault]) -> Self {
+        if faults.is_empty() {
+            return self.clone();
+        }
+        Self { board: self.board.clone().planted(faults), ..self.clone() }
     }
 
     /// Makes the snapshot ready to branch: its memory is written to a file that lives in
@@ -209,33 +223,7 @@ impl Snapshots {
             vcpu.restore(&to.cpu)?;
         }
 
-        // Memory: the pages that changed since the last snapshot taken or put back, and
-        // the pages in which that snapshot differs from this one.
-        let (mut changed, by_devices) = self.memory.take_changed_apart()?;
-        if forget != Forget::DeviceWrites {
-            changed.add(&by_devices);
-        }
-        let mut pages = 0;
-        let mut put = |page: usize| -> Result<(), Error> {
-            pages += 1;
-            match to.memory.get(page) {
-                Some(copy) => self.memory.put_back(page, Some(&copy.bytes), copy.term),
-                None => self.memory.put_back(page, None, None),
-            }
-        };
-        for page in changed.iter() {
-            put(page)?;
-        }
-        let mut differing = Vec::new();
-        self.head.differences(&to.memory, |page| {
-            if !changed.contains(page) {
-                differing.push(page);
-            }
-        });
-        for page in differing {
-            put(page)?;
-        }
-        self.head = to.memory.clone();
+        let pages = self.put_memory(&to.memory, forget != Forget::DeviceWrites)?;
 
         if forget == Forget::Timer {
             board.restore(&to.board.clone().without_timer(board));
@@ -246,6 +234,133 @@ impl Snapshots {
         let on_the_path = recorder.rewind(&to.mark);
         Ok(PutBack { pages, on_the_path })
     }
+}
+
+impl Snapshots {
+    /// Makes the machine's memory hold `image`: writes the pages that changed since the
+    /// last snapshot taken or put back, and the pages in which that snapshot differs from
+    /// `image`. Returns how many pages were written.
+    ///
+    /// Without `whole` the pages only a device wrote are left as they are: the planted
+    /// leak of [`Forget::DeviceWrites`].
+    fn put_memory(&mut self, image: &MemoryImage, whole: bool) -> Result<usize, Error> {
+        let (mut changed, by_devices) = self.memory.take_changed_apart()?;
+        if whole {
+            changed.add(&by_devices);
+        }
+        let mut pages = 0;
+        let mut put = |page: usize| -> Result<(), Error> {
+            pages += 1;
+            match image.get(page) {
+                Some(copy) => self.memory.put_back(page, Some(&copy.bytes), copy.term),
+                None => self.memory.put_back(page, None, None),
+            }
+        };
+        for page in changed.iter() {
+            put(page)?;
+        }
+        let mut differing = Vec::new();
+        self.head.differences(image, |page| {
+            if !changed.contains(page) {
+                differing.push(page);
+            }
+        });
+        for page in differing {
+            put(page)?;
+        }
+        self.head = image.clone();
+        Ok(pages)
+    }
+
+    /// The machine lost its power ([`detvm_core::Stop::PowerCut`]), and the power comes
+    /// back: the machine boots again (milestone M9).
+    ///
+    /// `cold` is a snapshot of this guest's machine from before its first instruction,
+    /// taken of this machine or of the one it is a branch of. What a power cut leaves of
+    /// a machine is put together from the two:
+    ///
+    /// - **From `cold`:** the CPU and all of memory. The guest begins again at its first
+    ///   instruction, and W is counted from the beginning again.
+    /// - **From the machine as it stands:** what its disks kept, and everything outside
+    ///   the machine. [`PcBoard::power_cycle`] says which is which.
+    /// - **The clock goes on.** It reads what it read when the power went, and the time
+    ///   the power stays off more. Inside it is a cold machine's clock that has skipped
+    ///   that far, as if the guest had been idle: the time is in the warp.
+    /// - **The recording goes on.** It holds both boots, and its exits are counted on.
+    ///
+    /// Returns how many pages were written, or `None`, with nothing done, when the
+    /// board's power has not gone.
+    ///
+    /// # Errors
+    ///
+    /// Fails when KVM refuses a call.
+    pub fn power_cycle(
+        &mut self,
+        cold: &Snapshot,
+        vcpu: &mut KvmVcpu,
+        board: &mut PcBoard,
+        clock: &mut VirtualClock,
+        recorder: &mut Recorder,
+    ) -> Result<Option<usize>, Error> {
+        let Some(off_ns) = board.power_cycle() else { return Ok(None) };
+        // The CPU first, as for a restore: giving up what it was in the middle of can
+        // write to the guest's memory one last time.
+        vcpu.restore(&cold.cpu)?;
+        let pages = self.put_memory(&cold.memory, true)?;
+
+        let back_at_ns = clock.now_ns().saturating_add(off_ns);
+        let mut cold_clock = cold.clock;
+        let skipped = back_at_ns.saturating_sub(cold_clock.now_ns());
+        cold_clock.jump(skipped);
+        *clock = cold_clock;
+        recorder.power_cycled(cold.cpu.work());
+        Ok(Some(pages))
+    }
+}
+
+/// Runs a guest from before its first instruction to its stop, in bursts, as
+/// [`detvm_core::record`] does, and through every power cut on the way: where the run
+/// loop stops for one, the machine is made a cold one with what its disks kept
+/// ([`Snapshots::power_cycle`]), and the run goes on as the next boot.
+///
+/// The machine must not have run yet: a snapshot of it as it stands is what the power
+/// comes back to. `after_burst` is called at every burst boundary, with the guest
+/// standing still.
+///
+/// The record's `memory` is left empty, as by [`detvm_core::record`].
+///
+/// # Errors
+///
+/// Fails when KVM refuses a call, and when the machine cannot be saved where it stands,
+/// which a machine that has not run always can.
+pub fn record_through_power_cuts(
+    vcpu: &mut KvmVcpu,
+    board: &mut PcBoard,
+    clock: &mut VirtualClock,
+    how: Recording,
+    mut after_burst: impl FnMut(&PcBoard),
+) -> Result<RunRecord, Error> {
+    let mut recorder = Recorder::new(how);
+    let mut snapshots = Snapshots::of(vcpu);
+    let Some(cold) = snapshots.take(vcpu, board, clock, &recorder)? else {
+        return Err(Error::Unsettled(
+            "a machine that is to boot again after a power cut has to be saved before its \
+             first instruction, and this one has run",
+        ));
+    };
+    let cold = cold.snapshot;
+    let stop = loop {
+        let stop = recorder.burst(vcpu, board, clock)?;
+        after_burst(board);
+        match stop {
+            Some(Stop::PowerCut) => {
+                snapshots.power_cycle(&cold, vcpu, board, clock, &mut recorder)?;
+            }
+            Some(stop) => break stop,
+            None => {}
+        }
+    };
+    recorder.finish(stop, vcpu, board, clock)
 }
 
 /// A snapshot made ready to branch: see [`Snapshot::seal`].
@@ -294,18 +409,26 @@ impl Sealed {
     /// from the snapshot on. With `seeds` every generator starts the row of its new seed:
     /// the branch goes its own way, and the same seeds give the same way again.
     ///
+    /// `faults` are planted in the branch's machine: see [`Snapshot::planted`].
+    ///
     /// `setup` must be the first machine's.
     ///
     /// # Errors
     ///
     /// Fails when KVM fails, or refuses the state.
-    pub fn branch(&self, setup: Setup, seeds: Option<Seeds>) -> Result<Branch, Error> {
+    pub fn branch(
+        &self,
+        setup: Setup,
+        seeds: Option<Seeds>,
+        faults: &[Fault],
+    ) -> Result<Branch, Error> {
         let machine = branch_machine(&self.memory, &self.snapshot.cpu, setup)?;
         let ram: Rc<dyn Memory> = machine.vcpu.vm().shared_ram();
         let from = match seeds {
             Some(seeds) => self.snapshot.with_seeds(seeds),
             None => self.snapshot.clone(),
-        };
+        }
+        .planted(faults);
         let snapshots = Snapshots::starting_from(&machine.vcpu, from.memory);
         Ok(Branch {
             board: PcBoard::from_state(Some(ram), &from.board),

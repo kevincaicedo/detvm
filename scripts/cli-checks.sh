@@ -1102,4 +1102,129 @@ if [ -n "$guest" ] && [ -f "$nodes" ] && [ "$virtual" -eq 1 ] && [ "$exact" -eq 
     unsaid "no two threads were in a section at once" 'two threads were in the first section'
 fi
 
+# ---- Milestone M9: faults -------------------------------------------------------------------
+#
+# What the monitor breaks on purpose: the power, the network, a disk, the clock, and
+# through the guest's agent a node of the plan. The guest is the pair of guest/faulty: a
+# server that writes what it is sent to a file and acknowledges, and a client that checks
+# after everything that each acknowledged write is in the file. In short here.
+# scripts/faults.sh does the milestone's checks, every kind of fault among them.
+
+# What cannot happen is refused before anything runs.
+check "a line that is no fault is refused" 2 \
+    "$detvm" boot --kernel "${kernel:-none}" --fault "at noon power cut" $tsc $clock $cpus
+said  "the refusal says what a fault is" 'is no fault: .noon. is no length of time'
+check "a flat guest has nothing to break" 2 "$detvm" run hello --fault "at 1ms power cut" $tsc $clock $cpus
+said  "the refusal says why" 'a flat guest has no disk, no network and no agent'
+check "a fault of the network needs a network" 2 \
+    "$detvm" boot --kernel "${kernel:-none}" --fault "at 1ms net drop 10% for 1ms" $tsc $clock $cpus
+said  "the refusal says why" 'is a fault of the network, and no --net was given'
+check "a fault of a disk needs that disk" 2 \
+    "$detvm" boot --kernel "${kernel:-none}" --disk blank:1 --fault "at 1ms disk 1 full for 1ms" $tsc $clock $cpus
+said  "the refusal says why" 'is a fault of disk 1, and the machine has 1 disk'
+check "a fault that lasts needs to be told for how long" 2 \
+    "$detvm" boot --kernel "${kernel:-none}" --net 1 --fault "at 1ms net drop 10%" $tsc $clock $cpus
+said  "the refusal says why" 'lasts for a time: add .for TIME.'
+check "kinds of fault to draw from need their devices too" 2 \
+    "$detvm" explore --kernel "${kernel:-none}" --net 1 --fault-kinds all $tsc $clock $cpus
+said  "the refusal says why" 'a fault of a disk, and no --disk was given'
+check "the leak of the faults needs a fault" 2 \
+    "$detvm" twin --kernel "${kernel:-none}" --net 1 --leak fault-host-time $tsc $clock $cpus
+said  "the refusal says why" 'and none was given'
+
+if [ -n "$guest" ] && [ -f "$nodes" ] && [ -f "$disk" ]; then
+    # Left unquoted where it is used: the words every run of this guest is given.
+    toy="--kernel $kernel --initrd $nodes --disk $disk --net 2"
+
+    # On every host: the power goes while the kernel boots, long before the test. The
+    # guest boots a second time, and the test runs in that boot.
+    check "a guest that loses its power while it boots, boots again and runs its test" 0 \
+        "$detvm" boot $toy --append "detvm.plan=toy" --fault "at 5ms power cut" \
+        --out "$work/cut" $tsc $clock $cpus
+    boots="$(grep -a -c 'Linux version' "$output")"
+    if [ "$boots" -eq 2 ]; then
+        echo "ok: the kernel started twice"
+    else
+        echo "FAILED: the kernel started $boots times, not twice"
+        failed=1
+    fi
+    said  "the test ran in the second boot, and every acknowledged write is in the file" \
+        "^FAULTY: client: the file holds 200 of 200 writes, 200 were acknowledged, over 1 connection\\(s\\), in boot 1\\."
+    said  "the monitor says what it broke" '^detvm: 1 faults were planted, and the machine lost its power 1 time\(s\)'
+    said  "and when" '^detvm:   t=50[0-9]+ power cut for 10ms$'
+    said  "the trace has the cut" '^detvm: exits and injected interrupts by kind: .* power-cut 1,'
+    if grep -q '^faults: at 5ms power cut for 10ms$' "$work/cut/run-1.record" 2>/dev/null; then
+        echo "ok: the record has the fault"
+    else
+        echo "FAILED: the record of the run does not have its fault"
+        failed=1
+    fi
+    if [ "$virtual" -eq 1 ]; then
+        check "a run with a power cut replays from its record" 0 "$detvm" replay "$work/cut" $cpus
+        said  "the replay is the run" '^identical: the replay is the recorded run'
+    fi
+fi
+
+if [ -n "$guest" ] && [ -f "$nodes" ] && [ -f "$disk" ] && [ "$virtual" -eq 1 ] && [ "$counted" -eq 1 ]; then
+    # From here on the faults fall inside the test, at times of a clock that the guest's
+    # work moves: the test takes about 0.4 s of it.
+    cat > "$work/some.faults" <<'FAULTS'
+# The network, the disk, the clock, a node and the power, in one test.
+at 80ms net drop 20% for 40ms
+at 100ms disk 0 slow 10 for 40ms
+at 120ms pause 0 for 20ms    # node 0 is the server
+at 150ms clock jump 1s
+at 1200ms kill 0
+at 1400ms power cut
+FAULTS
+    check "one run with six faults in it" 0 \
+        "$detvm" boot $toy --append "detvm.plan=toy" --faults "$work/some.faults" $clock $cpus
+    said  "the monitor says what it broke, and when" '^detvm:   t=[0-9]+ net drop 20% for 40ms$'
+    said  "the switch counts what it did to frames" '^detvm: the switch, because of faults: [0-9]+ copies lost, '
+    said  "each fault that lasts has its end" '^detvm:   t=[0-9]+ over: disk 0 slow 10 for 40ms$'
+    said  "the agent stopped a node and let it go on" '^DETVM-AGENT: node server goes on, on the monitor.s order'
+    said  "the agent got its orders" '^DETVM-AGENT: node server was killed on the monitor.s order, and started again'
+    said  "the machine lost its power" 'the machine lost its power 1 time\(s\)'
+    said  "every acknowledged write is in the file all the same" '^FAULTY: client: the file holds 200 of 200 writes'
+    check "the same run twice, on two cores" 0 \
+        "$detvm" twin $toy --append "detvm.plan=toy" --faults "$work/some.faults" $clock $cpus
+    said  "the two runs are one run" '^identical: '
+    check "planted leak: every fault begins late, by the host's clock" 1 \
+        "$detvm" twin $toy --append "detvm.plan=toy" --faults "$work/some.faults" \
+        --leak fault-host-time $clock $cpus
+    said  "the check says where the runs part" '^DIFFERENT: run 2 is not run 1\. First difference: '
+
+    # The bug the power cut is for. A server that acknowledges a write before it has
+    # synced it loses that write when the power goes in between. A campaign draws a
+    # moment for the cut in each run, and a run in which the client finds an
+    # acknowledged write missing has failed.
+    check "a campaign with power cuts finds the server that acknowledges before it syncs" 4 \
+        "$detvm" explore $toy --append "detvm.plan=toy detvm.sync=after" --budget-ms 3000 \
+        --fault-kinds power-cut --faults-most 1 --fault-window-ms 400 \
+        --most-runs 400 --out "$work/unsynced" $clock $cpus
+    said  "the report names the assertion" \
+        '^run [0-9]+ FAILED: an assertion did not hold: every write the server acknowledged is in its file$'
+    said  "the campaign's runs have a fourth seed" 'fourth seed'
+    recipe="$(ls "$work/unsynced"/run-*.recipe 2>/dev/null | head -n 1)"
+    check "its recipe replays from the boot, power cut and all" 0 \
+        "$detvm" replay "${recipe:-no-recipe}" --cpu "$first_cpu"
+    said  "the replay is the run" "^identical: the replay on CPU [0-9]+ is the campaign's run [0-9]+: FAILED: an assertion did not hold"
+    said  "the replay says when the power went" '^detvm:   t=[0-9]+ power cut for 10ms$'
+    # The write that is gone was in the disk's cache or still in the kernel's memory, so
+    # the disk may have lost none of its own.
+    said  "and what became of the writes the disk had not made durable" \
+        '^detvm:   t=[0-9]+ disk 0: [0-9]+ writes were not durable: [0-9]+ kept, [0-9]+ lost'
+    # The planted fault of the replay: the fourth of a run's seeds draws its faults, and
+    # with another one there the power goes at another moment.
+    sed 's/^\(last seeds: [0-9]* [0-9]* [0-9]* \)[0-9]*$/\11/' "${recipe:-/dev/null}" > "$work/wrong.recipe"
+    check "planted fault: a recipe with another fourth seed is another run" 1 \
+        "$detvm" replay "$work/wrong.recipe" --cpu "$first_cpu"
+    said  "the replay says so" '^DIFFERENT: '
+    check "the server that syncs first: the same campaign finds nothing" 0 \
+        "$detvm" explore $toy --append "detvm.plan=toy" --budget-ms 3000 \
+        --fault-kinds power-cut --faults-most 1 --fault-window-ms 400 \
+        --most-runs 100 --keep-going $clock $cpus
+    said  "no run failed" '^100 runs in [0-9]+ generations\. .* 0 runs failed\.$'
+fi
+
 exit "$failed"

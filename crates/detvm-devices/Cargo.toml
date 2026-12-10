@@ -12,5 +12,9 @@ detvm-core.workspace = true
 detvm-net.workspace = true
 blake3.workspace = true
 
+[dev-dependencies]
+# The guest's own copy of the channel's numbers, for the test that they are the same.
+detvm-guest-dst.workspace = true
+
 [lints]
 workspace = true

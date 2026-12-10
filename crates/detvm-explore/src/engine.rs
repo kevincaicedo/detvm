@@ -63,6 +63,14 @@ pub trait Machine {
     /// Where the machine stands.
     fn point(&self) -> Point;
 
+    /// How far faults have moved the machine's clock on at a stroke, in all (milestone
+    /// M9). That time passed for the guest, and the guest spent it on nothing: a run's
+    /// budget of time does not count it, or one jump of an hour would end every run it
+    /// happens in.
+    fn jumped_ns(&self) -> u64 {
+        0
+    }
+
     /// What the guest has reported so far.
     fn seen(&self) -> Seen;
 
@@ -94,12 +102,16 @@ pub trait Machine {
     /// Fails only when the host side fails.
     fn restore(&mut self, to: &Self::Snapshot, seeds: Option<Seeds>) -> Result<(), Self::Error>;
 
-    /// Ends the machine and gives the record of its run, which ended with `stop`.
+    /// Ends the machine's run, which ended with `stop`, and gives its record.
+    ///
+    /// The machine itself stays. Its run is over, and nothing of it is left to ask for:
+    /// the one thing still to do with it is to make it the machine of another run, with
+    /// [`Engine::rebase`].
     ///
     /// # Errors
     ///
     /// Fails only when the host side fails.
-    fn finish(self, stop: Stop) -> Result<Self::Record, Self::Error>;
+    fn finish(&mut self, stop: Stop) -> Result<Self::Record, Self::Error>;
 }
 
 /// What makes machines: one guest, and the way to boot it and to branch it.
@@ -148,6 +160,24 @@ pub trait Engine: Send + Sync + 'static {
         cpu: usize,
         seeds: Option<Seeds>,
     ) -> Result<Self::Machine, Self::Error>;
+
+    /// Makes a machine whose run is over into a branch: the machine [`Engine::branch`]
+    /// would have made new from `from` with `seeds`, in the place of the old one. The
+    /// machine is one of this engine's, on the thread that made it.
+    ///
+    /// The run that follows is the run of a new branch, exit for exit. What it saves is
+    /// the host's time: a new machine has to be made and the old one taken apart, and
+    /// under KVM those two cost more than a short run does.
+    ///
+    /// # Errors
+    ///
+    /// Fails only when the host side fails. The machine is then good for nothing.
+    fn rebase(
+        &self,
+        machine: &mut Self::Machine,
+        from: &Self::Sealed,
+        seeds: Option<Seeds>,
+    ) -> Result<(), Self::Error>;
 
     /// How many bytes of the host's memory a sealed snapshot holds for as long as it is
     /// kept. The same for the same snapshot on every host.

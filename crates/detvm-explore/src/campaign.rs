@@ -102,6 +102,10 @@ pub struct Options {
     pub stop_at_failure: bool,
     /// In which order the results of a generation are taken.
     pub order: Order,
+    /// Whether a run gets a fourth seed, for the faults the monitor plants in it
+    /// (milestone M9). Without it that seed is 0 in every run, and the campaign draws
+    /// what it drew before there were faults.
+    pub faults: bool,
 }
 
 impl Options {
@@ -122,6 +126,7 @@ impl Options {
             memory: 4 << 30,
             stop_at_failure: true,
             order: Order::Plan,
+            faults: false,
         }
     }
 }
@@ -297,9 +302,13 @@ impl Report {
 fn written(seeds: Option<Seeds>) -> String {
     match seeds {
         None => "the first machine's seeds".to_owned(),
-        Some(Seeds { seed, timing, preempt }) => {
+        Some(Seeds { seed, timing, preempt, faults: Seed(0) }) => {
             format!("seeds {:#018x} {:#018x} {:#018x}", seed.0, timing.0, preempt.0)
         }
+        Some(Seeds { seed, timing, preempt, faults }) => format!(
+            "seeds {:#018x} {:#018x} {:#018x} {:#018x}",
+            seed.0, timing.0, preempt.0, faults.0
+        ),
     }
 }
 
@@ -565,8 +574,11 @@ impl<E: Engine> Campaign<E> {
         };
         self.report.nodes[node].tried += 1;
         let mut seed = || Seed(self.stream.next_u64());
-        let seeds = Seeds { seed: seed(), timing: seed(), preempt: seed() };
-        Planned { node, seeds: Some(seeds) }
+        let (seed, timing, preempt) = (seed(), seed(), seed());
+        // The fourth seed is drawn only by a campaign that plants faults, so that one
+        // that does not is the campaign it always was.
+        let faults = if self.options.faults { Seed(self.stream.next_u64()) } else { Seed(0) };
+        Planned { node, seeds: Some(Seeds { seed, timing, preempt, faults }) }
     }
 
     /// Hands the runs of a plan to the workers and gathers what they come to, in the

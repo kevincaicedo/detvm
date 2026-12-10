@@ -95,6 +95,13 @@ impl Preemption {
         true
     }
 
+    /// The guest's count of work begins again at `work`: its machine lost its power and
+    /// boots again. The next point is one gap after that, drawn from where the row has
+    /// got to, so the points of the second boot are not those of the first.
+    pub fn begin_again_at(&mut self, work: u64) {
+        self.next_at = work.saturating_add(self.gap());
+    }
+
     /// The state that decides every point still to come, for the state hash.
     #[must_use]
     pub fn state(&self) -> StatePart {

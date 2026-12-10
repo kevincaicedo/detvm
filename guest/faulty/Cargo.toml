@@ -1,0 +1,22 @@
+[package]
+name = "detvm-guest-faulty"
+description = "Runs inside a detvm guest in which the monitor breaks things: two toy servers, one of which loses writes at a power cut, and probes that show each kind of fault from the inside"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "faulty"
+path = "src/main.rs"
+
+[dependencies]
+detvm-guest-dst.workspace = true
+
+# Reading and writing a disk past the kernel's cache is asked for with a flag of Linux's.
+[target.'cfg(target_os = "linux")'.dependencies]
+libc.workspace = true
+
+[lints]
+workspace = true

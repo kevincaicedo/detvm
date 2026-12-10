@@ -73,6 +73,24 @@ fn planted_leak_results_taken_in_the_order_they_arrive() {
     assert!(differing > 0, "five leaking campaigns on eight workers were all the right one");
 }
 
+/// The planted leak of a machine that is used again: it keeps something of the run it did
+/// before. Which run that was depends on which worker took which run of a generation, so
+/// the campaign is no longer the same on one worker and on eight.
+#[test]
+fn planted_leak_a_used_machine_keeps_something_of_its_last_run() {
+    let few =
+        |seed, workers| Options { runs: 200, stop_at_failure: false, ..options(seed, workers) };
+    // Without the leak, machines are used again all the same, and nothing shows.
+    let right = campaign(&guest(), few(7, 1));
+    assert!(campaign(&guest(), few(7, 8)) == right);
+
+    let leaking = Toy { stale: true, slow: 200, ..guest() };
+    let alone = campaign(&leaking, few(7, 1));
+    assert!(alone != right, "the leak changed nothing, so the check below shows nothing");
+    let differing = (0..5).filter(|_| campaign(&leaking, few(7, 8)) != alone).count();
+    assert!(differing > 0, "five leaking campaigns on eight workers were the one on one worker");
+}
+
 /// What the tree is for: the campaign gets to a bug that lies six rare steps deep, and
 /// runs with other seeds from the root do not.
 #[test]
@@ -154,7 +172,7 @@ fn the_path_of_a_failing_run_replays_from_the_boot() {
 
     // Other seeds in the last step: the machine goes elsewhere, or ends otherwise.
     let mut other = path.clone();
-    other.last = Some(Seeds { seed: Seed(1), timing: Seed(2), preempt: Seed(3) });
+    other.last = Some(Seeds { seed: Seed(1), timing: Seed(2), preempt: Seed(3), faults: Seed(0) });
     let elsewhere = replay(&*guest, &worker, &other).ok().map(|(ending, _)| ending);
     assert_ne!(elsewhere, Some(ending));
     // A step that ends at a place the machine never is.

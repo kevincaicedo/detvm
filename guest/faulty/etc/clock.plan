@@ -1,0 +1,5 @@
+# A probe of the clock (milestone M9): the same computation is timed again and again by
+# the guest's clock. A clock that runs fast, or jumps, makes the computation look slow.
+# guest/agent reads this: see its plan.rs.
+
+test  watch  10.0.0.1  /bin/faulty clock --for-ms {ms:300} --spin {spin:200000}

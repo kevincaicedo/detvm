@@ -53,6 +53,12 @@ pub struct Report {
     pub failed_devices: usize,
     /// The pages written to, stretch by stretch, when the run counted them.
     pub dirty: Vec<DirtySample>,
+    /// How many faults were planted in the run.
+    pub planted: usize,
+    /// How many times the machine lost its power.
+    pub power_cuts: u64,
+    /// What the monitor broke and when, one line each.
+    pub broke: Vec<String>,
 }
 
 impl Report {
@@ -81,6 +87,9 @@ impl Report {
                 .collect(),
             failed_devices: board.failed_devices(),
             dirty: Vec::new(),
+            planted: board.planted().len(),
+            power_cuts: board.power_cuts(),
+            broke: board.broke().to_vec(),
         }
     }
 
@@ -126,6 +135,13 @@ impl Report {
                 disk.changed_bytes,
                 short(&disk.hash)
             );
+            if served.faulted > 0 {
+                let _ = writeln!(
+                    out,
+                    "detvm: disk {index}: {} of its requests failed because of a fault",
+                    served.faulted
+                );
+            }
         }
         if !self.cards.is_empty() {
             let switch = self.switch;
@@ -140,6 +156,14 @@ impl Report {
                 switch.refused,
                 switch.unwanted
             );
+            if switch.lost + switch.doubled + switch.held_back > 0 {
+                let _ = writeln!(
+                    out,
+                    "detvm: the switch, because of faults: {} copies lost, {} sent a second \
+                     time, {} held back",
+                    switch.lost, switch.doubled, switch.held_back
+                );
+            }
             for (index, card) in self.cards.iter().enumerate() {
                 let _ = writeln!(
                     out,
@@ -159,6 +183,17 @@ impl Report {
                  make no sense",
                 self.failed_devices
             );
+        }
+        if self.planted > 0 {
+            let _ = writeln!(
+                out,
+                "detvm: {} faults were planted, and the machine lost its power {} time(s). \
+                 What the monitor broke:",
+                self.planted, self.power_cuts
+            );
+            for line in &self.broke {
+                let _ = writeln!(out, "detvm:   {line}");
+            }
         }
         out.push_str(&self.dirty_lines());
         out
@@ -244,6 +279,20 @@ pub mod leaks {
         #[allow(clippy::disallowed_methods)]
         let started = Instant::now();
         move || (started.elapsed().as_nanos() % DELAY_SPAN_NS) as u64
+    }
+
+    /// A delay for every planted fault that comes from the host's clock: how far into the
+    /// current half millisecond of real time the run happened to be set up. A fault then
+    /// begins when the monitor got to it, and not at a time of the guest's clock.
+    pub fn host_fault_delay() -> impl FnMut() -> u64 {
+        // This is the leak: the host's clock, read on purpose.
+        #[allow(clippy::disallowed_methods)]
+        let started = Instant::now();
+        #[allow(clippy::disallowed_methods)]
+        let since_1970 = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |time| time.as_nanos());
+        move || ((since_1970 + started.elapsed().as_nanos()) % DELAY_SPAN_NS) as u64
     }
 
     /// Frames that travel through a second thread: the board hands one over, the thread

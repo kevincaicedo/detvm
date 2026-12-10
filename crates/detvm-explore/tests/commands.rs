@@ -9,10 +9,13 @@
 
 use std::sync::Arc;
 
+use detvm_core::faults::Kind;
 use detvm_core::guest::{CPUID, Devices, FlatImage, HELLO64, HELLO64_TEXT, MSR, Mode, TICK, TSC};
-use detvm_core::{Preempt, Recording, RunRecord, Seed, Seeds, Stop, first_difference};
+use detvm_core::{
+    ExitKind, Fault, Menu, Preempt, Recording, RunRecord, Seed, Seeds, Stop, first_difference,
+};
 use detvm_devices::PcBoard;
-use detvm_explore::kvm::{Guest, OnKvm, Started};
+use detvm_explore::kvm::{Forget, Guest, OnKvm, Started};
 use detvm_explore::{Command, Engine, Error as Refused, Machine, Point, Reply, Until, Why, Worker};
 use detvm_kvm::{Counter, Error, Setup, Stops, cores_for_guests, flat_machine, on_cpu};
 
@@ -203,7 +206,12 @@ fn other_seeds_give_another_run_by_any_of_the_three_ways() {
     let engine = engine(TICK, how);
     let first = Worker::start(Arc::clone(&engine), cores[0]).expect("a thread");
     let second = Worker::start(engine, cores[cores.len() - 1]).expect("a thread");
-    let seeds = |seed: u64| Seeds { seed: Seed(seed), timing: Seed(seed), preempt: Seed(seed) };
+    let seeds = |seed: u64| Seeds {
+        seed: Seed(seed),
+        timing: Seed(seed),
+        preempt: Seed(seed),
+        faults: Seed(0),
+    };
 
     // One machine to a snapshot, and from there with seed 11: put back in place.
     let machine = first.boot().expect("booted");
@@ -237,6 +245,99 @@ fn other_seeds_give_another_run_by_any_of_the_three_ways() {
     let other = run_branch(12);
     assert_ne!(other.end, branched.end, "two seeds, one run");
     same("one seed, twice", &run_branch(12), &other);
+}
+
+/// The tail of a branch of `sealed` on `worker`: its record, from the snapshot to the end.
+fn tail(
+    worker: &Worker<OnKvm<Flat>>,
+    sealed: &Arc<<OnKvm<Flat> as Engine>::Sealed>,
+    seeds: Option<Seeds>,
+) -> RunRecord {
+    let branch = worker.branch(sealed, seeds).expect("branched");
+    worker.run(branch, Until::End).expect("ran");
+    worker.close(branch).expect("closed")
+}
+
+/// A worker keeps the machine of a run that was closed and puts the next branch into it
+/// (milestone M9, for the cost M8 measured: making and unmaking a VM was two thirds of a
+/// short run). The run of a machine that is used again is the run of a new machine: the
+/// same record, whatever the machine did before.
+#[test]
+fn a_machine_that_is_used_again_runs_the_run_of_a_new_one() {
+    let cores = cores();
+    for guest in guests() {
+        let how = how_for(&guest);
+        let engine = engine(guest, how);
+        let first = Worker::start(Arc::clone(&engine), cores[0]).expect("a thread");
+        let second = Worker::start(Arc::clone(&engine), cores[cores.len() - 1]).expect("a thread");
+
+        // The first worker's machine runs to the end of the guest, and is closed there:
+        // as far from the snapshot as a machine of this guest gets.
+        let machine = first.boot().expect("booted");
+        first.run(machine, Until::Bursts(3)).expect("ran");
+        let (snapshot, _) = first.snapshot(machine).expect("saved");
+        let sealed = first.seal(&snapshot).expect("sealed");
+        first.run(machine, Until::End).expect("ran");
+        first.close(machine).expect("closed");
+
+        // A new machine on the second worker, which has made none yet. Then the first
+        // worker's used one, and the second worker's, now used as well.
+        let new = tail(&second, &sealed, None);
+        same(guest.name, &tail(&first, &sealed, None), &new);
+        same(guest.name, &tail(&second, &sealed, None), &new);
+        same(guest.name, &tail(&first, &sealed, None), &new);
+    }
+}
+
+/// The same with seeds, and the planted leak. The guest is the one a timer interrupts,
+/// with preemption points from a seed, so both a seed and the timer chip show in what it
+/// does. That takes a host that can stop a guest at an exact count of its work.
+#[test]
+fn a_used_machine_follows_its_seeds_and_a_stale_timer_shows() {
+    if host().stops != Stops::Exact {
+        eprintln!(
+            "note: this host cannot stop a guest at an exact count of work, so a seed does \
+             not show in these guests. The test is left out."
+        );
+        return;
+    }
+    let cores = cores();
+    let how = Recording { preempt: Some(Preempt { seed: Seed(1), mean_gap: 20_000 }), ..HOW };
+    let seeds = |seed: u64| {
+        Some(Seeds { seed: Seed(seed), timing: Seed(seed), preempt: Seed(seed), faults: Seed(0) })
+    };
+    // What a machine did before a run: nothing, a run with other seeds, or two.
+    let runs = |engine: Arc<OnKvm<Flat>>| {
+        let first = Worker::start(Arc::clone(&engine), cores[0]).expect("a thread");
+        let second = Worker::start(Arc::clone(&engine), cores[cores.len() - 1]).expect("a thread");
+        let machine = first.boot().expect("booted");
+        first.run(machine, Until::Bursts(3)).expect("ran");
+        let (snapshot, _) = first.snapshot(machine).expect("saved");
+        let sealed = first.seal(&snapshot).expect("sealed");
+        // The second worker's first branch is a new machine. The boot's machine stays
+        // open, so the first worker's first branch is a new machine too.
+        let new = tail(&second, &sealed, seeds(11));
+        let other = tail(&first, &sealed, seeds(12));
+        let after_one = tail(&first, &sealed, seeds(11));
+        tail(&second, &sealed, seeds(13));
+        let after_two = tail(&second, &sealed, seeds(11));
+        first.close(machine).expect("closed");
+        (new, other, after_one, after_two)
+    };
+
+    let (new, other, after_one, after_two) = runs(engine(TICK, how));
+    assert_ne!(other.end, new.end, "two seeds, one run");
+    same("after a run with other seeds", &after_one, &new);
+    same("after two runs", &after_two, &new);
+
+    // The planted leak: a used machine keeps its timer chip as its last run left it.
+    let leaking = Arc::new(OnKvm::new(Flat { image: TICK, how }).keeping(Forget::Timer));
+    let (new, _, after_one, after_two) = runs(leaking);
+    assert!(
+        first_difference(&after_one, &new).is_some()
+            || first_difference(&after_two, &new).is_some(),
+        "a machine that kept its timer from the run before ran the run of a new machine"
+    );
 }
 
 /// Done-when 1, second half, on a real machine: a command that arrives while the guest
@@ -538,4 +639,131 @@ fn a_run_can_last_for_an_amount_of_time_or_of_work_and_until_the_guest_sleeps() 
     let ran = worker.run(machine, Until::End).expect("ran");
     assert_eq!(ran.why, Why::Ended(Stop::Halted));
     same("a run that ran out of time and went on", &worker.close(machine).expect("closed"), &plain);
+}
+
+// ---- Faults (milestone M9) -------------------------------------------------------------
+
+/// A built-in guest in which things break: faults planted in its first machine, and a
+/// menu that each run's fourth seed draws more from.
+struct Breaking {
+    image: FlatImage,
+    planted: Vec<Fault>,
+    menu: Option<Menu>,
+}
+
+impl Guest for Breaking {
+    fn start(&self, _cpu: usize) -> Result<Started, Error> {
+        let machine = flat_machine(&self.image.image(), self.image.mode, Setup::best_here()?)?;
+        let mut board = PcBoard::new();
+        board.plant(&self.planted);
+        Ok(Started { board, clock: machine.clock(), machine })
+    }
+
+    fn setup(&self) -> Result<Setup, Error> {
+        Setup::best_here()
+    }
+
+    fn recording(&self) -> Recording {
+        HOW
+    }
+
+    fn menu(&self) -> Option<&Menu> {
+        self.menu.as_ref()
+    }
+}
+
+/// How many times a record's machine lost its power.
+fn power_cuts(record: &RunRecord) -> usize {
+    record.trace.events().iter().filter(|event| event.kind == ExitKind::PowerCut).count()
+}
+
+/// A run's fourth seed draws what breaks in it, from the guest's menu, for the time from
+/// where the run begins. Here the menu holds power cuts, and the guest is one that a
+/// timer interrupts for eight milliseconds: a run with a fourth seed loses its power
+/// once, starts over, and ends. The same seed is the same run, another seed cuts the
+/// power at another moment, and a campaign without a menu draws nothing.
+#[test]
+fn a_runs_fourth_seed_draws_its_faults_from_the_guests_menu() {
+    if host().stops != Stops::Exact {
+        eprintln!(
+            "note: this host cannot stop a guest at an exact count of work, so the guest \
+             that a timer interrupts cannot run. The test is left out."
+        );
+        return;
+    }
+    let cores = cores();
+    let menu = Menu {
+        kinds: vec![Kind::PowerCut],
+        most: 1,
+        window_ns: 4_000_000,
+        ports: 0,
+        disks: 0,
+        nodes: 1,
+    };
+    let seeds = |faults: u64| Seeds {
+        seed: Seed(1),
+        timing: Seed(1),
+        preempt: Seed(1),
+        faults: Seed(faults),
+    };
+    let tail_with = |menu: Option<Menu>, cpu: usize, seeds: Seeds| {
+        let engine = Arc::new(OnKvm::new(Breaking { image: TICK, planted: Vec::new(), menu }));
+        let worker = Worker::start(engine, cpu).expect("a thread");
+        // The first machine to its second burst, and a branch from there.
+        let machine = worker.boot().expect("booted");
+        worker.run(machine, Until::Bursts(2)).expect("ran");
+        let (snapshot, _) = worker.snapshot(machine).expect("saved");
+        let sealed = worker.seal(&snapshot).expect("sealed");
+        let branch = worker.branch(&sealed, Some(seeds)).expect("branched");
+        let ran = worker.run(branch, Until::End).expect("ran");
+        assert_eq!(ran.why, Why::Ended(Stop::Halted));
+        worker.close(branch).expect("closed")
+    };
+
+    let first = tail_with(Some(menu.clone()), cores[0], seeds(7));
+    assert_eq!(power_cuts(&first), 1, "the menu holds power cuts, and a run gets one fault");
+    // The same seeds, on another core: the same run.
+    let again = tail_with(Some(menu.clone()), cores[cores.len() - 1], seeds(7));
+    same("one fourth seed, twice", &first, &again);
+    // Another fourth seed, and nothing else changed: the power goes at another moment.
+    let other = tail_with(Some(menu.clone()), cores[0], seeds(8));
+    assert_eq!(power_cuts(&other), 1);
+    assert_ne!(other.fingerprint(), first.fingerprint(), "two fourth seeds, one run");
+    // The schedule is the menu's for that seed.
+    let drawn = menu.draw(Seed(7), 0);
+    assert_eq!(drawn.len(), 1);
+    assert_ne!(drawn, menu.draw(Seed(8), 0));
+    // No menu: the fourth seed draws nothing, and the run is the one of any other.
+    let none = tail_with(None, cores[0], seeds(7));
+    assert_eq!(power_cuts(&none), 0);
+    same("no menu, two fourth seeds", &none, &tail_with(None, cores[0], seeds(8)));
+}
+
+/// A run's budget is of time the guest could do something in. When a fault makes the
+/// clock jump ten seconds, a run that is given a tenth of a second still gets to its end.
+#[test]
+fn what_a_fault_makes_the_clock_jump_is_not_time_a_run_has_spent() {
+    if host().stops != Stops::Exact {
+        eprintln!(
+            "note: this host cannot stop a guest at an exact count of work, so the guest \
+             that a timer interrupts cannot run. The test is left out."
+        );
+        return;
+    }
+    let jump = Fault::parse("at 2ms clock jump 10s").expect("a line of a schedule");
+    let engine = Arc::new(OnKvm::new(Breaking { image: TICK, planted: vec![jump], menu: None }));
+    let worker = Worker::start(engine, cores()[0]).expect("a thread");
+    let machine = worker.boot().expect("booted");
+    let run = Command::Run { machine, until: Until::End, at_most_ns: Some(100_000_000) };
+    let Ok(Reply::Ran(ran)) = worker.ask(run) else { panic!("the worker did not run") };
+    assert_eq!(ran.why, Why::Ended(Stop::Halted));
+    assert_eq!(ran.jumped_ns, 10_000_000_000);
+    assert!(ran.point.now_ns > 10_000_000_000, "the guest's clock did jump: {}", ran.point);
+
+    // The same budget is spent by a guest that only takes its time: the guest's eight
+    // milliseconds do not fit in two.
+    let machine = worker.boot().expect("booted");
+    let run = Command::Run { machine, until: Until::End, at_most_ns: Some(2_000_000) };
+    let Ok(Reply::Ran(ran)) = worker.ask(run) else { panic!("the worker did not run") };
+    assert_eq!(ran.why, Why::OutOfTime);
 }

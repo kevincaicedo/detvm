@@ -489,6 +489,16 @@ impl Recorder {
         on_the_path.is_some()
     }
 
+    /// Follows a machine that lost its power and boots again: its count of work begins
+    /// again at `work`, where a cold machine of the guest stands. The recording goes on.
+    /// Its exits are counted on, its trace holds both boots, and the preemption points
+    /// are counted from `work`.
+    pub fn power_cycled(&mut self, work: u64) {
+        if let Some(preemption) = &mut self.preemption {
+            preemption.begin_again_at(work);
+        }
+    }
+
     /// The record of the run, which ended with `stop`.
     ///
     /// The record's `memory` is left empty: the core does not know where guest memory is.

@@ -1,0 +1,6 @@
+# A probe of what a power cut leaves of a write (milestone M9): one block of the
+# machine's second disk is written over and over, each time whole. In the boot after a
+# power cut the probe reads the block and says whether it is whole or torn.
+# guest/agent reads this: see its plan.rs.
+
+test  probe  10.0.0.1  /bin/faulty torn --device {device:/dev/vdb} --sectors {sectors:64} --writes {writes:5000}

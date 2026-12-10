@@ -16,11 +16,25 @@
 //!   the first `test` the agent tells the monitor that set-up is complete.
 //!
 //! Nodes are numbered in the order of their lines. Node `k` gets the machine's `k`-th
-//! network card and its `k`-th disk, when the machine has them.
+//! network card and its `k`-th disk, when the machine has them. The disk is mounted on
+//! the node's `/data` when it holds a file system. A bare disk is left alone, and a
+//! program may open it by its name, `/dev/vdb` for the second.
 //!
 //! **Words in braces** are filled in. `{ops:400}` is the value of the word `detvm.ops=N`
 //! on the kernel's command line, or 400 without that word. `{seed}` is a number the agent
-//! asks the monitor for, unless the command line has `detvm.seed=N`.
+//! asks the monitor for, unless the command line has `detvm.seed=N`. `{boot}` is how many
+//! times the machine has lost its power: 0 in its first boot.
+//!
+//! **A plan runs once per boot.** After a power cut (milestone M9) the kernel boots again
+//! and the agent runs the same plan from its first line, with the same `{seed}` and the
+//! next `{boot}`. What a test has to know across the cut it leaves with the monitor: see
+//! `Dst::keep` in `guest/dst`.
+//!
+//! **A node's number is what a fault names.** `kill 0` in a fault schedule ends every
+//! process of the plan's first node and starts its program again, `pause 0` stops them
+//! where they are until `resume 0`, and `memory 0 8M` is a limit on what they may hold.
+//! The agent asks the monitor for such orders while a test runs, when the kernel's
+//! command line has the word `detvm.orders`, which the monitor adds by itself.
 
 use std::collections::BTreeMap;
 

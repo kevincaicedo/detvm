@@ -12,8 +12,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use detvm_core::twin::short;
-use detvm_core::{Recording, Seed, Seeds, VirtualClock};
-use detvm_explore::kvm::{Guest as Campaigned, OnKvm, Started};
+use detvm_core::{Menu, Recording, Seed, Seeds, VirtualClock};
+use detvm_explore::kvm::{Forget, Guest as Campaigned, OnKvm, Started};
 use detvm_explore::{
     Astray, Campaign, Ending, Options as Plan, Order, Path as Way, Point, Report, Step, Stuck,
     Worker,
@@ -36,6 +36,8 @@ struct Kernel {
     /// kept page by page. A replay does. A campaign's runs do not: it would cost each of
     /// them the time to hash everything the guest's memory holds.
     checks_memory: bool,
+    /// What each run's own faults are drawn from, when the campaign draws any.
+    menu: Option<Menu>,
 }
 
 impl Campaigned for Kernel {
@@ -59,6 +61,14 @@ impl Campaigned for Kernel {
 
     fn checks_memory(&self) -> bool {
         self.checks_memory
+    }
+
+    fn menu(&self) -> Option<&Menu> {
+        self.menu.as_ref()
+    }
+
+    fn power_cuts(&self) -> bool {
+        self.guest.has_power_cut() || self.menu.as_ref().is_some_and(Menu::has_power_cuts)
     }
 }
 
@@ -132,8 +142,24 @@ pub fn explore(options: &Options) -> Result<ExitCode, String> {
         memory: asked.tree_mib.saturating_mul(1 << 20),
         stop_at_failure: !asked.keep_going,
         order: if options.leaks.arrival_order { Order::Arrival } else { Order::Plan },
+        faults: options.menu().is_some(),
     };
-    let engine = Arc::new(OnKvm::new(Kernel { guest, mode, checks_memory: false }));
+    if let Some(menu) = options.menu() {
+        let many = match menu.most {
+            1 => "one fault".to_owned(),
+            most => format!("1 to {most} faults"),
+        };
+        eprintln!(
+            "detvm: each run gets a fourth seed, which draws what the monitor breaks in it: \
+             {many} of the kinds {}, within {} ms of the run's start.",
+            menu.kinds_text(),
+            menu.window_ns / 1_000_000,
+        );
+    }
+    let stale = if options.leaks.stale_machine { Forget::Timer } else { Forget::Nothing };
+    let kernel = Kernel { guest, mode, checks_memory: false, menu: options.menu() };
+    let power_cuts = kernel.power_cuts();
+    let engine = Arc::new(OnKvm::new(kernel).keeping(stale));
 
     let started = now();
     let mut campaign = Campaign::start(Arc::clone(&engine), plan).map_err(|error| stuck(&error))?;
@@ -193,10 +219,25 @@ pub fn explore(options: &Options) -> Result<ExitCode, String> {
         .map(|run| run.end.now_ns.saturating_sub(report.nodes[run.from].point.now_ns))
         .sum();
     let seconds = took.as_secs_f64().max(1e-9);
+    // The guest's time counts what it slept through, which costs the host nothing, so
+    // it flatters a campaign whose guests wait a lot. The guest's work is what the host
+    // had to execute. A machine that loses its power counts its work from the boot
+    // again, so a campaign with power cuts has no such sum.
+    let worked = match (options.unit(), power_cuts) {
+        (Some(unit), false) => {
+            let work: u64 = report
+                .runs
+                .iter()
+                .map(|run| run.end.work.saturating_sub(report.nodes[run.from].point.work))
+                .sum();
+            format!(" and {:.0} million of its {}", work as f64 / 1e6 / seconds, unit.name())
+        }
+        _ => String::new(),
+    };
     eprintln!(
         "detvm: {} runs in {:.1} s on {} cores: {:.0} runs a minute, {:.2} s of the guest's \
-         time for one of ours. A state hash was taken at the end of each run, and none on \
-         the way.",
+         time{worked} for one of ours. A state hash was taken at the end of each run, and \
+         none on the way.",
         report.runs.len(),
         seconds,
         cpus.len(),
@@ -215,7 +256,14 @@ fn place(point: Point) -> String {
 fn seeds(seeds: Option<Seeds>) -> String {
     match seeds {
         None => "none".to_owned(),
-        Some(Seeds { seed, timing, preempt }) => format!("{} {} {}", seed.0, timing.0, preempt.0),
+        // A run of a campaign that draws no faults has three seeds, as before there
+        // were faults.
+        Some(Seeds { seed, timing, preempt, faults: Seed(0) }) => {
+            format!("{} {} {}", seed.0, timing.0, preempt.0)
+        }
+        Some(Seeds { seed, timing, preempt, faults }) => {
+            format!("{} {} {} {}", seed.0, timing.0, preempt.0, faults.0)
+        }
     }
 }
 
@@ -264,11 +312,21 @@ fn way_of(recipe: &saved::Header) -> Result<Way, String> {
         if recipe.need(name)? == "none" {
             return Ok(None);
         }
-        match numbers(name)?.as_slice() {
-            &[seed, timing, preempt] => {
-                Ok(Some(Seeds { seed: Seed(seed), timing: Seed(timing), preempt: Seed(preempt) }))
-            }
-            _ => Err(format!("the recipe's `{name}` is not three seeds")),
+        // Three seeds, or four: a campaign that draws no faults writes no fourth one.
+        match *numbers(name)?.as_slice() {
+            [seed, timing, preempt] => Ok(Some(Seeds {
+                seed: Seed(seed),
+                timing: Seed(timing),
+                preempt: Seed(preempt),
+                faults: Seed(0),
+            })),
+            [seed, timing, preempt, faults] => Ok(Some(Seeds {
+                seed: Seed(seed),
+                timing: Seed(timing),
+                preempt: Seed(preempt),
+                faults: Seed(faults),
+            })),
+            _ => Err(format!("the recipe's `{name}` is not three seeds, or four")),
         }
     };
     let mut steps = Vec::new();
@@ -317,7 +375,8 @@ pub fn replay(own: &Options, file: &Path) -> Result<ExitCode, String> {
     let mode = mode_of(&options, &guest, options.checkpoint_every);
     debug_assert!(kind == Kind::Twin);
 
-    let engine = Arc::new(OnKvm::new(Kernel { guest, mode, checks_memory: true }));
+    let kernel = Kernel { guest, mode, checks_memory: true, menu: options.menu() };
+    let engine = Arc::new(OnKvm::new(kernel));
     let worker = Worker::start(Arc::clone(&engine), cpu)
         .map_err(|error| format!("could not start a thread: {error}"))?;
     let (ending, record) = match detvm_explore::replay(&*engine, &worker, &way) {
@@ -329,6 +388,15 @@ pub fn replay(own: &Options, file: &Path) -> Result<ExitCode, String> {
             return Ok(ExitCode::from(DIFFERENT));
         }
     };
+    // What the monitor broke in the run. The recipe holds the seed that drew the faults
+    // and not the faults, so this is where a person reads when the power went.
+    let broke = record.journals.iter().find(|journal| journal.name == detvm_devices::BROKE);
+    if let Some(broke) = broke.filter(|broke| !broke.lines.is_empty()) {
+        eprintln!("detvm: what the monitor broke in this run:");
+        for line in &broke.lines {
+            eprintln!("detvm:   {line}");
+        }
+    }
     if let Some(dir) = &own.out {
         let dir = Path::new(dir);
         std::fs::create_dir_all(dir)

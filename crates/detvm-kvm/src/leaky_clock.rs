@@ -82,6 +82,11 @@ impl Clock for LeakyClock {
         // The clean part only. The leak is what the guest reads, and it shows there.
         self.inner.state()
     }
+
+    fn obey(&mut self, order: detvm_core::ClockOrder) {
+        // A fault of the clock is done to the clean part.
+        self.inner.obey(order);
+    }
 }
 
 #[cfg(test)]

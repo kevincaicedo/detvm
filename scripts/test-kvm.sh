@@ -93,6 +93,15 @@ if [ "$patched" -eq 1 ] && [ "$exact" -eq 1 ]; then
 fi
 
 if [ "$patched" -eq 1 ] && [ "$exact" -eq 1 ]; then
+    echo "=== faults: every kind, one schedule is one run, the power cut and the unsynced write, torn writes"
+    # In short. The milestone's run is this script with its defaults: a hundred runs of the
+    # schedule with every kind of fault, twenty replays, and ten thousand runs of the server
+    # that syncs first. InfinityDB is a guest only where guest/infinity/build.sh was run.
+    SAME=16 SAME_CAMPAIGNS=1 SAME_RUNS=40 REPLAYS=4 SEEDS=300 TORN_SEEDS=12 INFINITY_RUNS=100 \
+        sh scripts/faults.sh target/release/detvm guest/out
+fi
+
+if [ "$patched" -eq 1 ] && [ "$exact" -eq 1 ]; then
     echo "=== all checks passed"
 elif [ "$patched" -eq 1 ] && [ "$counted" -eq 1 ]; then
     echo "=== all checks passed that a host can run which cannot stop a guest at an exact count"

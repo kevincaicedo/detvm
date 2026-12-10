@@ -1,0 +1,12 @@
+# Every kind of fault in one run (milestone M9): the toy database, and around it the
+# probes of the network, of a disk, of the clock, and a node that holds memory.
+# guest/agent reads this: see its plan.rs. The programs are guest/faulty.
+#
+# The machine this is for has three network cards and two disks: the first with a file
+# system, for the server, and a bare second one for the probe of the disk.
+#   --net 3 --disk guest/out/disk.img --disk blank:8
+
+node   server  10.0.0.1  /bin/faulty server --sync {sync:before}
+ready  7000
+node   far     10.0.0.2  /bin/sh /etc/detvm/all-far.sh {mib:24}
+test   near    10.0.0.3  /bin/sh /etc/detvm/all-near.sh {ops:200}

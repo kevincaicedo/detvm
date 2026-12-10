@@ -1,0 +1,5 @@
+# A probe of a disk (milestone M9): writes, reads and flushes past the kernel's cache, on
+# the machine's second disk, which holds no file system. The ones that fail are counted
+# and the slowest write is timed. guest/agent reads this: see its plan.rs.
+
+test  probe  10.0.0.1  /bin/faulty disk --device {device:/dev/vdb} --ops {ops:300} --every-us {every:500}

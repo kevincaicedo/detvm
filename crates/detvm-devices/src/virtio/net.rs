@@ -92,6 +92,13 @@ impl Card {
         self.traffic
     }
 
+    /// The machine lost its power: the card is what it is at power-on, with no driver
+    /// and no frame held. Its address and what it counted stay.
+    pub fn power_cut(&mut self) {
+        self.transport = Transport::new(DEVICE_ID, MAC, 2);
+        self.held.clear();
+    }
+
     /// The device's own configuration, read byte by byte from `offset`: the card's address.
     pub fn config(&self, offset: u64, data: &mut [u8]) {
         for (at, byte) in (offset..).zip(data.iter_mut()) {

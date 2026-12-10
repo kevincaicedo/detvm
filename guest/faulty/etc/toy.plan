@@ -1,0 +1,11 @@
+# The toy database of milestone M9: a server that keeps numbered writes in a file on its
+# disk, and a client on another node that makes the writes and checks, whenever it finds
+# the server again, that every write the server acknowledged is in the file.
+# guest/agent reads this: see its plan.rs. The programs are guest/faulty.
+#
+# detvm.sync=after picks the server with the bug: it acknowledges a write before the
+# write is durable. Only a power cut between the two shows it.
+
+node   server  10.0.0.1  /bin/faulty server --sync {sync:before}
+ready  7000
+test   client  10.0.0.2  /bin/faulty client --server 10.0.0.1:7000 --ops {ops:200}

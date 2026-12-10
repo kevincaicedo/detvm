@@ -36,7 +36,20 @@ pub mod command {
     pub const EXIT: u8 = 6;
     /// Eight random bytes from the run's seed.
     pub const RANDOM: u8 = 7;
+    /// The next order of a fault that is due: a line of text, or nothing.
+    pub const ORDERS: u8 = 8;
+    /// Keep bytes that outlast a power cut: a slot's number, then the bytes.
+    pub const KEEP: u8 = 9;
+    /// The bytes a slot holds. One byte of message: the slot's number.
+    pub const KEPT: u8 = 10;
+    /// How many times the machine has lost its power: eight bytes.
+    pub const BOOTS: u8 = 11;
 }
+
+/// How many slots there are for bytes that outlast a power cut.
+pub const SLOTS: u8 = 16;
+/// The most bytes one slot holds.
+pub const KEPT_MAX: usize = 56;
 
 /// The channel, open.
 #[derive(Debug)]
@@ -109,6 +122,69 @@ impl Dst {
         let reply = self.say(command::RANDOM, &[])?;
         let bytes: [u8; 8] = reply.as_slice().try_into().map_err(|_| {
             io::Error::new(io::ErrorKind::InvalidData, "the monitor's random number is not 8 bytes")
+        })?;
+        Ok(u64::from_le_bytes(bytes))
+    }
+
+    /// The next order of a fault that is due, as the monitor writes it: `kill 0`,
+    /// `pause 1`, `resume 1`, `memory 0 8388608`. `None` when nothing is due. Each order
+    /// is handed over once. Only the guest's agent should ask.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the device does.
+    pub fn orders(&mut self) -> io::Result<Option<String>> {
+        let reply = self.say(command::ORDERS, &[])?;
+        Ok((!reply.is_empty()).then(|| String::from_utf8_lossy(&reply).into_owned()))
+    }
+
+    /// Leaves `bytes` with the monitor in slot `slot`, in the place of what the slot
+    /// held. They outlast a power cut of this machine: [`Dst::kept`] gives them back to
+    /// whoever asks after the machine has booted again. At most [`KEPT_MAX`] bytes, in a
+    /// slot below [`SLOTS`].
+    ///
+    /// This is for what a test has to remember across a power cut that no disk of the
+    /// machine can be trusted with, since the disks are what is being tested: how many
+    /// writes a database has acknowledged.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the device does, and when the slot or the length is out of range.
+    pub fn keep(&mut self, slot: u8, bytes: &[u8]) -> io::Result<()> {
+        if slot >= SLOTS || bytes.len() > KEPT_MAX {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "the monitor keeps at most 56 bytes in each of 16 slots",
+            ));
+        }
+        let mut message = Vec::with_capacity(1 + bytes.len());
+        message.push(slot);
+        message.extend_from_slice(bytes);
+        self.say(command::KEEP, &message).map(|_| ())
+    }
+
+    /// What slot `slot` holds: the bytes of the last [`Dst::keep`] for it, by any
+    /// program, before or after a power cut. Empty when nothing was ever kept there.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the device does.
+    pub fn kept(&mut self, slot: u8) -> io::Result<Vec<u8>> {
+        self.say(command::KEPT, &[slot])
+    }
+
+    /// How many times this machine has lost its power: 0 in a machine's first boot.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the device does, or when the monitor's reply is not eight bytes.
+    pub fn boots(&mut self) -> io::Result<u64> {
+        let reply = self.say(command::BOOTS, &[])?;
+        let bytes: [u8; 8] = reply.as_slice().try_into().map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "the monitor's count of boots is not 8 bytes",
+            )
         })?;
         Ok(u64::from_le_bytes(bytes))
     }

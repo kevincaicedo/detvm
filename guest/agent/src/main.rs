@@ -18,6 +18,12 @@
 //! 5. When the test ends it stops the other nodes, writes everything to the disks, and
 //!    ends the run with the test's exit code, through `/dev/dst`.
 //!
+//! While the test runs, the agent is also the monitor's hand inside the guest (milestone
+//! M9): some faults of a schedule only the guest can do to itself. The agent asks the
+//! monitor for orders and carries them out: it kills a node and starts it again, pauses
+//! one and lets it go on, and limits the memory a node may hold, through the node's
+//! control group.
+//!
 //! `guest/redis/initramfs.sh` puts it into an initramfs as `/init`.
 
 mod plan;

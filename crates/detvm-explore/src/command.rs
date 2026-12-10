@@ -90,6 +90,9 @@ pub struct Ran {
     pub point: Point,
     /// What the guest has reported by now.
     pub seen: Seen,
+    /// How far faults made the machine's clock jump while it ran: time of the guest's
+    /// that a budget leaves out. See [`crate::engine::Machine::jumped_ns`].
+    pub jumped_ns: u64,
 }
 
 /// What an orchestrator asks of a worker.

@@ -89,6 +89,10 @@ pub enum ExitKind {
     /// the time up to the guest's next timer deadline pass at once. See
     /// [`Preemption`](crate::Preemption).
     Preempted,
+    /// Not an exit: the machine lost its power here, by a fault that was planted for this
+    /// moment. The line says where the guest stood. What follows in the trace is the
+    /// machine's next boot, with W counted from the beginning again.
+    PowerCut,
     /// The guest faulted three times in a row.
     Shutdown,
     /// The CPU refused to enter guest mode.
@@ -126,6 +130,7 @@ impl ExitKind {
             Self::Injected { .. } => "inject",
             Self::Stopped => "stop",
             Self::Preempted => "preempt",
+            Self::PowerCut => "power-cut",
             Self::Shutdown => "shutdown",
             Self::FailEntry { .. } => "fail-entry",
             Self::InternalError { .. } => "internal-error",
@@ -136,11 +141,11 @@ impl ExitKind {
 
 impl ExitKind {
     /// Whether this is something the monitor did, and no exit of the guest's: an injected
-    /// interrupt, or a stop at a chosen W. Such events are in the trace, and do not count as
-    /// exits.
+    /// interrupt, a stop at a chosen W, or a power cut. Such events are in the trace, and
+    /// do not count as exits.
     #[must_use]
     pub fn is_the_monitors(&self) -> bool {
-        matches!(self, Self::Injected { .. } | Self::Stopped | Self::Preempted)
+        matches!(self, Self::Injected { .. } | Self::Stopped | Self::Preempted | Self::PowerCut)
     }
 }
 
@@ -311,6 +316,7 @@ impl fmt::Display for ExitKind {
             Self::Injected { vector } => write!(f, "inject vector={vector:#x}"),
             Self::Stopped => f.write_str("stop"),
             Self::Preempted => f.write_str("preempt"),
+            Self::PowerCut => f.write_str("power-cut"),
             Self::Shutdown => f.write_str("shutdown"),
             Self::FailEntry { hardware_reason } => {
                 write!(f, "fail-entry reason={hardware_reason:#x}")

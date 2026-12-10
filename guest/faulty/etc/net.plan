@@ -1,0 +1,6 @@
+# A probe of the network (milestone M9): one node sends numbered datagrams to another,
+# which sends each back, and counts the answers that are lost, come twice, come out of
+# order or come late. guest/agent reads this: see its plan.rs.
+
+node  echo   10.0.0.1  /bin/faulty echo
+test  probe  10.0.0.2  /bin/faulty net --to 10.0.0.1:7001 --rounds {rounds:200} --burst {burst:4} --every-us {every:2000}

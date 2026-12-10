@@ -1,10 +1,12 @@
 //! The board: the devices of a small PC, wired together.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::rc::Rc;
 
+use detvm_core::faults::What;
 use detvm_core::{
-    Board, EventId, EventQueue, Journal, Memory, PortIo, Seed, StateBytes, StatePart, msr,
+    Board, ClockOrder, EventId, EventQueue, Fault, Journal, Log, Memory, PortIo, Seed, StateBytes,
+    StatePart, msr,
 };
 use detvm_net::Switch;
 
@@ -101,10 +103,16 @@ impl Devices {
     }
 }
 
+/// The name of the board's journal of faults: each fault as it begins and ends, and what
+/// a power cut did to each disk.
+pub const BROKE: &str = "what the monitor broke";
+
 /// One virtio device of a board.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Device {
-    Disk(Block),
+    /// A disk. In a box, because it is several times the size of the others: it holds
+    /// the answers on their way and what a power cut may still lose.
+    Disk(Box<Block>),
     /// A card, and the port of the switch it is plugged into.
     Card(Card, usize),
     Entropy(Entropy),
@@ -143,6 +151,27 @@ impl Device {
             Self::Entropy(entropy) => entropy.reset(),
         }
     }
+}
+
+/// What a board keeps of the faults planted in it (milestone M9): the list, what is still
+/// to be done about those whose time has come, and a journal of what was broken.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Faults {
+    /// Every fault that was planted, in the order they were. An event of the board names
+    /// one by its place here.
+    planted: Vec<Fault>,
+    /// For how long the power stays off, when it has gone and the machine has not been
+    /// made a cold one yet.
+    power_off_ns: Option<u64>,
+    /// How many times the machine has lost its power.
+    power_cuts: u64,
+    /// What faults want done to the clock, which the run loop has not asked for yet.
+    clock_orders: VecDeque<ClockOrder>,
+    /// How far faults have moved the clock on at a stroke, in all.
+    jumped_ns: u64,
+    /// What was broken and when, one line each. It grows with the run, so it is a list
+    /// whose copies share their lines.
+    journal: Log<String>,
 }
 
 /// A way for frames to leave the board and come back that is not the board's own event
@@ -191,6 +220,8 @@ pub struct PcBoard {
     relay: Option<Box<dyn PacketRelay>>,
     /// How many frames the relay holds.
     relayed: usize,
+    /// The faults planted in this run.
+    faults: Faults,
     unanswered: BTreeSet<u16>,
     unanswered_addresses: BTreeSet<u64>,
     msr_accesses: BTreeMap<MsrAccess, u64>,
@@ -230,9 +261,24 @@ pub struct BoardState {
     switch: Switch,
     card_devices: Vec<usize>,
     relayed: usize,
+    faults: Faults,
     unanswered: BTreeSet<u16>,
     unanswered_addresses: BTreeSet<u64>,
     msr_accesses: BTreeMap<MsrAccess, u64>,
+}
+
+/// Adds `faults` to a board's list and to its queue: each begins at its time, and one
+/// that lasts ends that much later. A time that has passed is due at once.
+fn plant(planted: &mut Vec<Fault>, events: &mut EventQueue<BoardEvent>, faults: &[Fault]) {
+    for fault in faults {
+        let index = planted.len();
+        events.schedule(fault.at_ns, BoardEvent::FaultBegins { index });
+        if let Some(for_ns) = fault.what.for_ns() {
+            let ends_ns = fault.at_ns.saturating_add(for_ns);
+            events.schedule(ends_ns, BoardEvent::FaultEnds { index });
+        }
+        planted.push(fault.clone());
+    }
 }
 
 impl BoardState {
@@ -259,6 +305,14 @@ impl BoardState {
             }
         }
         self.switch.reseed(timing);
+        self
+    }
+
+    /// The same state with `faults` planted in it, next to whatever it had planted
+    /// already: see [`PcBoard::plant`]. A branch gets the faults of its own run this way.
+    #[must_use]
+    pub fn planted(mut self, faults: &[Fault]) -> Self {
+        plant(&mut self.faults.planted, &mut self.events, faults);
         self
     }
 
@@ -311,6 +365,16 @@ enum BoardEvent {
         /// The frame's number in the switch.
         id: u64,
     },
+    /// A planted fault's time has come.
+    FaultBegins {
+        /// The fault's place in the board's list.
+        index: usize,
+    },
+    /// A planted fault that lasts is over.
+    FaultEnds {
+        /// The fault's place in the board's list.
+        index: usize,
+    },
 }
 
 impl BoardEvent {
@@ -323,6 +387,8 @@ impl BoardEvent {
                 ("disk answer", ((device as u64) << 48) | serial)
             }
             Self::FrameArrives { id } => ("frame arrives", id),
+            Self::FaultBegins { index } => ("fault begins", index as u64),
+            Self::FaultEnds { index } => ("fault ends", index as u64),
         }
     }
 }
@@ -351,7 +417,7 @@ impl PcBoard {
         let mut devices = Vec::new();
         let mut card_devices = Vec::new();
         for (index, disk) in wanted.disks.into_iter().enumerate() {
-            devices.push(Device::Disk(Block::new(index, disk, wanted.timing)));
+            devices.push(Device::Disk(Box::new(Block::new(index, disk, wanted.timing))));
         }
         for port in 0..wanted.cards {
             card_devices.push(devices.len());
@@ -379,6 +445,7 @@ impl PcBoard {
             disk_delay: None,
             relay: None,
             relayed: 0,
+            faults: Faults::default(),
             unanswered: BTreeSet::new(),
             unanswered_addresses: BTreeSet::new(),
             msr_accesses: BTreeMap::new(),
@@ -402,6 +469,7 @@ impl PcBoard {
             switch: self.switch.clone(),
             card_devices: self.card_devices.clone(),
             relayed: self.relayed,
+            faults: self.faults.clone(),
             unanswered: self.unanswered.clone(),
             unanswered_addresses: self.unanswered_addresses.clone(),
             msr_accesses: self.msr_accesses.clone(),
@@ -425,6 +493,7 @@ impl PcBoard {
         self.switch = state.switch;
         self.card_devices = state.card_devices;
         self.relayed = state.relayed;
+        self.faults = state.faults;
         self.unanswered = state.unanswered;
         self.unanswered_addresses = state.unanswered_addresses;
         self.msr_accesses = state.msr_accesses;
@@ -438,6 +507,161 @@ impl PcBoard {
         let mut board = Self::build(memory, Devices::none(Seed(0)));
         board.restore(state);
         board
+    }
+
+    /// Plants faults (milestone M9): each happens at its time of the guest's clock, as an
+    /// event of the board, in the order of [`detvm_core::EventQueue`]. Faults that were
+    /// planted before stay. See [`detvm_core::faults`] for what a fault can be.
+    ///
+    /// A fault for a device the board does not have, a disk it has fewer of or a switch
+    /// without ports, does nothing but leave its line in the journal.
+    pub fn plant(&mut self, faults: &[Fault]) {
+        plant(&mut self.faults.planted, &mut self.events, faults);
+    }
+
+    /// Every fault that was planted, in the order they were.
+    #[must_use]
+    pub fn planted(&self) -> &[Fault] {
+        &self.faults.planted
+    }
+
+    /// What was broken and when, one line each: every fault as it began and as it ended,
+    /// and what each power cut did to each disk.
+    #[must_use]
+    pub fn broke(&self) -> &Log<String> {
+        &self.faults.journal
+    }
+
+    /// How many times the machine has lost its power.
+    #[must_use]
+    pub fn power_cuts(&self) -> u64 {
+        self.faults.power_cuts
+    }
+
+    /// How far faults have moved the clock on at a stroke, in all: the sum of the jumps
+    /// that have begun. This is time that passed for the guest and that the guest spent
+    /// on nothing, so whoever gives a run a budget of time leaves it out.
+    #[must_use]
+    pub fn jumped_ns(&self) -> u64 {
+        self.faults.jumped_ns
+    }
+
+    /// The disk with number `disk` among the board's disks.
+    fn disk_mut(&mut self, disk: usize) -> Option<&mut Block> {
+        self.devices
+            .iter_mut()
+            .filter_map(|device| match device {
+                Device::Disk(block) => Some(&mut **block),
+                _ => None,
+            })
+            .nth(disk)
+    }
+
+    /// A planted fault's time has come.
+    fn fault_begins(&mut self, index: usize) {
+        let Some(fault) = self.faults.planted.get(index).cloned() else { return };
+        let now_ns = self.now_ns;
+        let mut said = format!("t={now_ns} {}", fault.what);
+        match fault.what {
+            What::PowerCut { off_ns } => self.faults.power_off_ns = Some(off_ns),
+            What::Net { fault, .. } if self.switch.ports() > 0 => {
+                self.switch.set_fault(fault, now_ns);
+            }
+            What::Net { .. } => said.push_str(": the machine has no network"),
+            What::Disk { disk, fault, .. } => match self.disk_mut(disk) {
+                Some(block) => block.set_fault(fault),
+                None => said.push_str(": the machine has no such disk"),
+            },
+            What::ClockRate { ns, per, .. } => {
+                self.faults.clock_orders.push_back(ClockOrder::Rate { ns, per });
+            }
+            What::ClockJump { ns } => {
+                self.faults.clock_orders.push_back(ClockOrder::Jump { ns });
+                self.faults.jumped_ns = self.faults.jumped_ns.saturating_add(ns);
+            }
+            What::Kill { node } => self.dst.order(format!("kill {node}")),
+            What::Pause { node, .. } => self.dst.order(format!("pause {node}")),
+            What::Memory { node, bytes } => self.dst.order(format!("memory {node} {bytes}")),
+        }
+        self.faults.journal.push(said);
+    }
+
+    /// A planted fault that lasts is over.
+    fn fault_ends(&mut self, index: usize) {
+        let Some(fault) = self.faults.planted.get(index).cloned() else { return };
+        let now_ns = self.now_ns;
+        match fault.what {
+            What::Net { fault, .. } if self.switch.ports() > 0 => {
+                self.switch.clear_fault(fault, now_ns);
+            }
+            What::Disk { disk, fault, .. } => {
+                if let Some(block) = self.disk_mut(disk) {
+                    block.clear_fault(fault);
+                }
+            }
+            What::ClockRate { .. } => {
+                self.faults.clock_orders.push_back(ClockOrder::Rate { ns: 1, per: 1 });
+            }
+            What::Pause { node, .. } => self.dst.order(format!("resume {node}")),
+            _ => {}
+        }
+        self.faults.journal.push(format!("t={now_ns} over: {}", fault.what));
+    }
+
+    /// The machine has lost its power ([`Board::power_lost`]), and this is what that does
+    /// to the board. Returns for how long the power stays off: the caller moves the
+    /// clock on by that much, makes the CPU and the memory those of a cold machine, and
+    /// runs on, which is the next boot. `None`, and nothing done, when the power has not
+    /// gone.
+    ///
+    /// - **Each disk** keeps what a real disk would be sure to keep and some of the rest:
+    ///   see [`Block::power_cut`]. The journal of faults gets a line for each.
+    /// - **Every device** is what it is at power-on: the interrupt controller, the timer,
+    ///   the serial port's registers, the cards, the entropy device. Whatever was on its
+    ///   way to the guest is gone: a tick, a disk's answer, a frame.
+    /// - **What is outside the machine goes on:** the console's text so far, the journals,
+    ///   what the guest left with the monitor, the generators at the places they have got
+    ///   to, the switch's table, the faults that are on and those still to come.
+    pub fn power_cycle(&mut self) -> Option<u64> {
+        let off_ns = self.faults.power_off_ns.take()?;
+        let now_ns = self.now_ns;
+        self.faults.power_cuts += 1;
+        let mut disks = 0;
+        for device in &mut self.devices {
+            match device {
+                Device::Disk(block) => {
+                    let cut = block.power_cut();
+                    let torn = match cut.torn {
+                        Some((write, made, of)) => {
+                            format!(", write {write} torn after {made} of its {of} sectors")
+                        }
+                        None => String::new(),
+                    };
+                    self.faults.journal.push(format!(
+                        "t={now_ns} disk {disks}: {} writes were not durable: {} kept, {} lost{torn}",
+                        cut.unflushed, cut.kept, cut.lost
+                    ));
+                    disks += 1;
+                }
+                Device::Card(card, _) => card.power_cut(),
+                Device::Entropy(entropy) => entropy.power_cut(),
+            }
+        }
+        if self.switch.ports() > 0 {
+            self.switch.power_cut(now_ns);
+        }
+        self.dst.power_cut(now_ns);
+        self.pic = Pic::default();
+        self.pit = Pit::default();
+        self.rtc = Rtc::default();
+        self.serial.power_cut();
+        // Nothing of the old machine is still to come. The faults are.
+        self.events.retain(|event| {
+            matches!(event, BoardEvent::FaultBegins { .. } | BoardEvent::FaultEnds { .. })
+        });
+        self.tick = None;
+        self.reset = false;
+        Some(off_ns)
     }
 
     /// Plants a leak: every disk request takes as many nanoseconds longer as `delay`
@@ -461,7 +685,7 @@ impl PcBoard {
     /// The disks, in order, as they are now.
     pub fn disks(&self) -> impl Iterator<Item = &Block> {
         self.devices.iter().filter_map(|device| match device {
-            Device::Disk(block) => Some(block),
+            Device::Disk(block) => Some(&**block),
             _ => None,
         })
     }
@@ -640,7 +864,7 @@ impl PcBoard {
             // "No byte waiting, ready for a command": what a kernel checks before it resets.
             KEYBOARD_COMMAND | KEYBOARD_DATA => 0,
             0x70 => self.rtc.selected(),
-            0x71 => self.rtc.read(),
+            0x71 => self.rtc.read(self.now_ns),
             DELAY_PORT => 0,
             dst::BASE..=dst::LAST => self.dst.read(port),
             port if SERIAL_PORTS.contains(&port) => {
@@ -720,6 +944,8 @@ impl Board for PcBoard {
                     self.follow_line(device);
                 }
                 BoardEvent::FrameArrives { id } => self.frame_arrives(id),
+                BoardEvent::FaultBegins { index } => self.fault_begins(index),
+                BoardEvent::FaultEnds { index } => self.fault_ends(index),
             }
         }
         // The planted leak: whatever the relay has handed back by now arrives now.
@@ -764,6 +990,14 @@ impl Board for PcBoard {
 
     fn reset_requested(&self) -> bool {
         self.reset
+    }
+
+    fn power_lost(&self) -> bool {
+        self.faults.power_off_ns.is_some()
+    }
+
+    fn clock_order(&mut self) -> Option<ClockOrder> {
+        self.faults.clock_orders.pop_front()
     }
 
     fn memory_read(&mut self, addr: u64, data: &mut [u8]) -> bool {
@@ -842,6 +1076,9 @@ impl Board for PcBoard {
                 lines: self.switch.journal().to_vec(),
             });
         }
+        if !self.faults.journal.is_empty() {
+            journals.push(Journal { name: BROKE, lines: self.faults.journal.to_vec() });
+        }
         journals
     }
 
@@ -872,6 +1109,33 @@ impl Board for PcBoard {
         }
         if self.switch.ports() > 0 {
             parts.push(self.switch.state().part("switch"));
+        }
+        // A board with no fault planted has no such piece: it is the board it was before
+        // there were faults.
+        if !self.faults.planted.is_empty() {
+            let faults = &self.faults;
+            let mut bytes = StateBytes::new()
+                .name("faults planted")
+                .u64(faults.planted.len() as u64)
+                .name("the power is off for")
+                .option(faults.power_off_ns)
+                .name("power cuts")
+                .u64(faults.power_cuts)
+                .name("the clock was moved on by")
+                .u64(faults.jumped_ns)
+                .name("lines in the journal of faults")
+                .u64(faults.journal.len() as u64);
+            for (index, fault) in faults.planted.iter().enumerate() {
+                bytes = bytes.name(format!("fault {index}")).bytes(fault.to_string().as_bytes());
+            }
+            for order in &faults.clock_orders {
+                let (kind, one, two) = match *order {
+                    ClockOrder::Rate { ns, per } => (0, ns, per),
+                    ClockOrder::Jump { ns } => (1, ns, 0),
+                };
+                bytes = bytes.name("an order for the clock").u64(kind).u64(one).u64(two);
+            }
+            parts.push(bytes.part("faults"));
         }
         parts
     }
@@ -1728,5 +1992,275 @@ mod tests {
             .collect();
         assert_eq!(differing, ["timer chip"]);
         assert_ne!(board.state(), moved_on);
+    }
+
+    // ---- Faults (milestone M9) ----------------------------------------------------------
+
+    fn fault(line: &str) -> Fault {
+        Fault::parse(line).expect("a line of a schedule")
+    }
+
+    /// What the board's journal of faults holds.
+    fn broke(board: &PcBoard) -> Vec<String> {
+        board.broke().to_vec()
+    }
+
+    fn piece(board: &PcBoard, name: &str) -> Option<StatePart> {
+        board.state().into_iter().find(|part| part.name == name)
+    }
+
+    /// Sends the monitor's port a command with no message and returns the reply.
+    fn ask(board: &mut PcBoard, command: u8) -> Vec<u8> {
+        out(board, dst::COMMAND, command);
+        let len = inb(board, dst::REPLY_LEN);
+        (0..len).map(|_| inb(board, dst::DATA)).collect()
+    }
+
+    #[test]
+    fn a_fault_begins_and_ends_at_its_time_and_the_journal_says_so() {
+        let (mut board, _memory) = machine(1, 2, false, 1);
+        let quiet = piece(&board, "switch");
+        board.plant(&[fault("at 1ms net drop 100% for 2ms"), fault("at 2ms disk 0 full for 1ms")]);
+        assert_eq!(board.planted().len(), 2);
+        assert_eq!(board.next_deadline_ns(), Some(1_000_000));
+
+        board.advance(999_999);
+        assert!(broke(&board).is_empty());
+        assert_eq!(piece(&board, "switch"), quiet);
+
+        board.advance(1_000_000);
+        assert_eq!(broke(&board), ["t=1000000 net drop 100% for 2ms"]);
+        assert_ne!(piece(&board, "switch"), quiet, "the switch has the fault on");
+        assert_eq!(board.next_deadline_ns(), Some(2_000_000));
+
+        board.advance(2_000_000);
+        board.advance(3_000_000);
+        assert_eq!(
+            broke(&board)[1..],
+            [
+                "t=2000000 disk 0 full for 1ms",
+                "t=3000000 over: net drop 100% for 2ms",
+                "t=3000000 over: disk 0 full for 1ms",
+            ]
+        );
+        assert_eq!(board.next_deadline_ns(), None, "nothing else is planted");
+        // The journal is one of the board's journals, by name.
+        let journals = board.journals();
+        let named = journals.iter().find(|j| j.name == BROKE).expect("kept");
+        assert_eq!(named.lines, broke(&board));
+    }
+
+    #[test]
+    fn a_fault_whose_time_has_passed_begins_at_once_and_one_for_no_device_does_nothing() {
+        let (mut board, _memory) = machine(1, 0, false, 1);
+        board.advance(5_000_000);
+        board.plant(&[fault("at 1ms disk 3 full for 1ms"), fault("at 1ms net drop 10% for 1ms")]);
+        board.advance(5_000_000);
+        assert_eq!(
+            broke(&board),
+            [
+                "t=5000000 disk 3 full for 1ms: the machine has no such disk",
+                "t=5000000 net drop 10% for 1ms: the machine has no network",
+                "t=5000000 over: disk 3 full for 1ms",
+                "t=5000000 over: net drop 10% for 1ms",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_frame_sent_into_a_dropping_switch_is_lost_and_the_next_one_arrives() {
+        use crate::virtio::net::TRANSMIT;
+        let (mut board, memory, mut sender, mut receiver, _) = two_cards(4);
+        board.plant(&[fault("at 1us net drop 100% for 1ms")]);
+        board.advance(5_000);
+        sender.offer(&*memory, &[&broadcast(0, &[1; 30])], &[]);
+        set_register(&mut board, 0, NOTIFY, TRANSMIT as u32);
+        assert_eq!(board.switch().traffic().lost, 1);
+        // Nothing is on its way: the next thing due is the end of the fault.
+        assert_eq!(board.next_deadline_ns(), Some(1_001_000));
+
+        board.advance(1_001_000);
+        sender.offer(&*memory, &[&broadcast(0, &[2; 30])], &[]);
+        set_register(&mut board, 0, NOTIFY, TRANSMIT as u32);
+        let due = board.next_deadline_ns().expect("this one is on its way");
+        board.advance(due);
+        assert_eq!(receiver.handed_back(&*memory).len(), 1);
+        assert_eq!(board.switch().traffic().lost, 1);
+    }
+
+    #[test]
+    fn a_request_to_a_disk_that_fails_every_request_comes_back_as_an_error() {
+        let (mut board, memory) = machine(1, 0, false, 7);
+        let mut driver = bring_up(&mut board, 0, 1)[0];
+        board.plant(&[fault("at 0 disk 0 errors 100% for 1s")]);
+        board.advance(1_000);
+        let (_, buffers) = driver.offer(&*memory, &[&disk_request(0, 0)], &[512, 1]);
+        set_register(&mut board, 0, NOTIFY, 0);
+        let due = board.next_deadline_ns().expect("an error is an answer too");
+        board.advance(due);
+        assert_eq!(driver.handed_back(&*memory).len(), 1);
+        let mut said = [0xee];
+        assert!(memory.read(buffers[1], &mut said));
+        // 1 is the verdict of a request that failed.
+        assert_eq!(said, [1]);
+        assert_eq!(board.disks().next().map(|disk| disk.served().faulted), Some(1));
+    }
+
+    #[test]
+    fn faults_of_the_guests_own_become_orders_for_its_agent_in_the_order_of_their_times() {
+        let (mut board, _memory) = machine(0, 0, false, 1);
+        board.plant(&[
+            fault("at 3ms memory 0 8M"),
+            fault("at 1ms kill 0"),
+            fault("at 2ms pause 1 for 3ms"),
+        ]);
+        board.advance(2_500_000);
+        assert_eq!(board.dst.orders_waiting(), 2);
+        assert_eq!(ask(&mut board, dst::command::ORDERS), b"kill 0");
+        board.advance(6_000_000);
+        let mut orders = Vec::new();
+        loop {
+            let order = ask(&mut board, dst::command::ORDERS);
+            if order.is_empty() {
+                break;
+            }
+            orders.push(String::from_utf8(order).expect("text"));
+        }
+        assert_eq!(orders, ["pause 1", "memory 0 8388608", "resume 1"]);
+    }
+
+    #[test]
+    fn faults_of_the_clock_become_orders_for_the_run_loop() {
+        let (mut board, _memory) = machine(0, 0, false, 1);
+        board.plant(&[fault("at 1ms clock rate 2/1 for 1ms"), fault("at 3ms clock jump 5s")]);
+        assert_eq!(board.clock_order(), None);
+        board.advance(1_000_000);
+        assert_eq!(board.clock_order(), Some(ClockOrder::Rate { ns: 2, per: 1 }));
+        assert_eq!(board.clock_order(), None, "an order is handed over once");
+        board.advance(2_000_000);
+        assert_eq!(board.clock_order(), Some(ClockOrder::Rate { ns: 1, per: 1 }));
+        assert_eq!(board.jumped_ns(), 0);
+        board.advance(3_000_000);
+        assert_eq!(board.clock_order(), Some(ClockOrder::Jump { ns: 5_000_000_000 }));
+        assert_eq!(board.jumped_ns(), 5_000_000_000);
+    }
+
+    #[test]
+    fn a_power_cut_leaves_the_devices_of_a_cold_machine_and_what_is_outside_it() {
+        let (mut board, memory) = machine(1, 2, true, 7);
+        // A board nobody has touched: its chips are as they are at power-on.
+        let fresh = |name: &str| piece(&PcBoard::new(), name);
+        let mut driver = bring_up(&mut board, 0, 1)[0];
+        // The timer counts, the guest has said something, and a write is on its way.
+        out(&mut board, 0x43, 0x34);
+        out(&mut board, 0x40, 0xa5);
+        out(&mut board, 0x40, 0x12);
+        out(&mut board, 0x3f8, b'x');
+        board.advance(1_000);
+        driver.offer(&*memory, &[&disk_request(1, 0), &[0x5a; 512]], &[1]);
+        set_register(&mut board, 0, NOTIFY, 0);
+        board.plant(&[fault("at 2us power cut for 3ms"), fault("at 1s net drop 5% for 1s")]);
+        assert!(!board.power_lost());
+        assert_eq!(board.power_cycle(), None, "the power has not gone");
+
+        board.advance(2_000);
+        assert!(board.power_lost());
+        assert_eq!(board.power_cycle(), Some(3_000_000));
+
+        assert!(!board.power_lost());
+        assert_eq!((board.power_cuts(), board.dst.power_cuts()), (1, 1));
+        assert_eq!(board.power_cycle(), None, "a cut is made good once");
+        // The devices are a new machine's.
+        for name in ["timer chip", "interrupt controller", "date clock"] {
+            assert_eq!(piece(&board, name), fresh(name), "{name}");
+        }
+        // The device's status register, which a driver sets as it comes up.
+        assert_eq!(register(&mut board, 0, 0x070), 0);
+        assert!(!board.interrupt_pending());
+        // The disk's answer and the timer's tick are gone. The fault to come is not.
+        assert_eq!(board.next_deadline_ns(), Some(1_000_000_000));
+        // What is outside the machine is as it was: the console's text, the journals.
+        assert_eq!(board.console(), b"x");
+        let journal = broke(&board);
+        assert_eq!(journal[0], "t=2000 power cut for 3ms");
+        assert!(
+            journal[1].starts_with("t=2000 disk 0: 1 writes were not durable: "),
+            "{}",
+            journal[1]
+        );
+        assert_eq!(journal.len(), 2);
+        assert_eq!(
+            board.dst.journal().to_vec().last().map(String::as_str),
+            Some("t=2000 power cut 1")
+        );
+    }
+
+    #[test]
+    fn only_a_board_with_faults_has_a_piece_of_state_for_them() {
+        let (mut board, _memory) = machine(1, 2, false, 1);
+        assert_eq!(piece(&board, "faults"), None);
+        board.plant(&[fault("at 1ms net delay 2ms for 1ms")]);
+        let planted = piece(&board, "faults").expect("now there is one");
+        // The piece follows what the faults do.
+        board.advance(1_000_000);
+        assert_ne!(piece(&board, "faults"), Some(planted));
+        // Another schedule is another state from the start.
+        let (mut other, _memory) = machine(1, 2, false, 1);
+        other.plant(&[fault("at 1ms net delay 3ms for 1ms")]);
+        other.advance(1_000_000);
+        assert_ne!(piece(&other, "faults"), piece(&board, "faults"));
+    }
+
+    #[test]
+    fn a_board_put_back_has_its_faults_to_come_and_the_ones_that_are_on() {
+        let (mut board, memory) = machine(1, 2, false, 1);
+        board.plant(&[
+            fault("at 1ms net drop 50% for 4ms"),
+            fault("at 2ms clock jump 1s"),
+            fault("at 3ms kill 0"),
+            fault("at 6ms power cut"),
+        ]);
+        board.advance(1_500_000);
+        let saved = board.save();
+
+        let finish = |board: &mut PcBoard| {
+            let mut orders = Vec::new();
+            for now_ns in [2_000_000, 3_000_000, 5_000_000, 6_000_000] {
+                board.advance(now_ns);
+                orders.extend(board.clock_order());
+            }
+            let cycled = board.power_cycle();
+            (orders, cycled, broke(board), board.dst.orders_waiting(), board.state())
+        };
+        let first = finish(&mut board);
+        assert_eq!(first.0, [ClockOrder::Jump { ns: 1_000_000_000 }]);
+        assert_eq!((first.1, first.3), (Some(detvm_core::faults::POWER_OFF_NS), 0));
+        assert_eq!(first.2.len(), 6, "{:?}", first.2);
+
+        board.restore(&saved);
+        assert_eq!(board.save(), saved);
+        // The fault of 1 ms began when the board first heard of the time, at 1.5.
+        assert_eq!(broke(&board), ["t=1500000 net drop 50% for 4ms"]);
+        assert_eq!(finish(&mut board), first);
+        // A new board made from the state does the same.
+        let mut other = PcBoard::from_state(Some(copy_of(&memory)), &saved);
+        assert_eq!(finish(&mut other), first);
+    }
+
+    #[test]
+    fn a_state_with_faults_planted_in_it_is_the_state_of_a_board_they_were_planted_in() {
+        let (mut board, memory) = machine(1, 2, false, 1);
+        board.plant(&[fault("at 1ms net drop 50% for 4ms")]);
+        board.advance(2_000_000);
+        let saved = board.save();
+        let more = [fault("at 3ms power cut"), fault("at 4ms disk 0 slow 5 for 1ms")];
+
+        let branch = PcBoard::from_state(Some(copy_of(&memory)), &saved.clone().planted(&more));
+        board.plant(&more);
+        assert_eq!(branch.save(), board.save());
+        assert_eq!(branch.planted().len(), 3);
+        assert_eq!(branch.next_deadline_ns(), Some(3_000_000));
+        // And the state it was made from is untouched.
+        assert_eq!(PcBoard::from_state(None, &saved).planted().len(), 1);
     }
 }

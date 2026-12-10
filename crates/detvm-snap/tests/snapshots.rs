@@ -10,15 +10,15 @@ use detvm_core::guest::{CPUID, FlatImage, HELLO64, MSR, TICK, TSC};
 use detvm_core::spins::{self, SpinState};
 use detvm_core::twin::Checkpoint;
 use detvm_core::{
-    Exit, Preempt, Recorder, Recording, RunRecord, Seed, Stop, TraceEvent, Vcpu, VirtualClock,
-    first_difference,
+    Clock as _, Exit, ExitKind, Fault, Preempt, Recorder, Recording, RunRecord, Seed, Stop,
+    TraceEvent, Vcpu, VirtualClock, first_difference,
 };
 use detvm_devices::PcBoard;
 use detvm_kvm::{
     Counter, Error, Machine, Setup, Stops, cores_for_guests, flat_machine, on_cpu, with_memory,
 };
 use detvm_progress::MARGIN;
-use detvm_snap::{Forget, PutBack, Sealed, Seeds, Snapshot, Snapshots};
+use detvm_snap::{Forget, PutBack, Sealed, Seeds, Snapshot, Snapshots, record_through_power_cuts};
 
 fn cores() -> Vec<usize> {
     cores_for_guests().expect("the kernel says where this thread may run")
@@ -73,7 +73,7 @@ impl Run {
 
     /// A branch of `sealed`, on the calling thread.
     fn branch(sealed: &Sealed, how: Recording, seeds: Option<Seeds>) -> Result<Self, Error> {
-        let branch = sealed.branch(Setup::best_here()?, seeds)?;
+        let branch = sealed.branch(Setup::best_here()?, seeds, &[])?;
         Ok(Self {
             machine: branch.machine,
             board: branch.board,
@@ -379,7 +379,12 @@ fn a_branch_with_a_seed_of_its_own_goes_its_own_way_and_the_same_way_again() {
     })
     .expect("the guest ran under KVM");
 
-    let seeds = |seed: u64| Seeds { seed: Seed(seed), timing: Seed(seed), preempt: Seed(seed) };
+    let seeds = |seed: u64| Seeds {
+        seed: Seed(seed),
+        timing: Seed(seed),
+        preempt: Seed(seed),
+        faults: Seed(0),
+    };
     let branch = |core: usize, seed: u64| -> RunRecord {
         on_cpu(core, || Run::branch(&sealed, how, Some(seeds(seed)))?.finish())
             .expect("the branch ran under KVM")
@@ -505,4 +510,222 @@ fn taking_snapshots_changes_nothing() {
         assert_eq!(events, untouched.trace.events(), "`{}`", guest.name);
         assert_eq!(first_difference(&untouched, &record), None, "`{}`", guest.name);
     }
+}
+
+// ---- Power cuts (milestone M9) ---------------------------------------------------------
+
+fn fault(line: &str) -> Fault {
+    Fault::parse(line).expect("a line of a schedule")
+}
+
+/// How many times a record's machine lost its power.
+fn power_cuts(record: &RunRecord) -> usize {
+    record.trace.events().iter().filter(|event| event.kind == ExitKind::PowerCut).count()
+}
+
+/// The `tick` guest with a power cut in the middle of its fourth millisecond, run from
+/// before its first instruction to its end. With the record: how many times the board
+/// lost its power, and what the clock read at the end.
+fn through_a_power_cut(cpu: usize) -> (RunRecord, u64, u64) {
+    on_cpu(cpu, || {
+        let mut run = Run::start(&TICK, HOW)?;
+        run.board.plant(&[fault("at 3500us power cut for 2ms")]);
+        let record = record_through_power_cuts(
+            &mut run.machine.vcpu,
+            &mut run.board,
+            &mut run.clock,
+            HOW,
+            |_| {},
+        )?;
+        let cuts = run.board.power_cuts();
+        Ok((with_memory(record, &run.machine.vcpu)?, cuts, run.clock.now_ns()))
+    })
+    .expect("the guest ran under KVM")
+}
+
+/// A machine that loses its power is the machine from before its first instruction
+/// again, and the run goes on: the guest starts over, and the clock does not.
+#[test]
+fn a_guest_that_loses_its_power_starts_over_and_the_clock_goes_on() {
+    if !stopping("a_guest_that_loses_its_power_starts_over_and_the_clock_goes_on") {
+        return;
+    }
+    let untouched = plain(&TICK, HOW);
+    let lines: Vec<&[u8]> = untouched.console.split_inclusive(|byte| *byte == b'\n').collect();
+    assert_eq!(lines.len(), detvm_core::guest::TICK_TICKS);
+
+    let (record, cuts, ended_ns) = through_a_power_cut(cores()[0]);
+    assert_eq!((record.stop.clone(), cuts, power_cuts(&record)), (Stop::Halted, 1, 1));
+    // Three ticks came before the cut, a millisecond apart. Then all of the run, again:
+    // the same lines, since the second boot is the first one a while later.
+    let expected: Vec<u8> =
+        lines[..3].iter().chain(&lines).flat_map(|line| line.to_vec()).collect();
+    assert_eq!(
+        String::from_utf8_lossy(&record.console),
+        String::from_utf8_lossy(&expected),
+        "the console holds both boots"
+    );
+    // The clock: what it read at the cut, the time without power, and one whole run.
+    let untouched_ns = on_cpu(cores()[0], || {
+        let mut run = Run::start(&TICK, HOW)?;
+        while run.burst()?.is_none() {}
+        Ok(run.clock.now_ns())
+    })
+    .expect("the guest ran under KVM");
+    assert_eq!(ended_ns, 3_500_000 + 2_000_000 + untouched_ns);
+    // W is the cold machine's again, and the run ends with one boot's work.
+    assert_eq!(record.work, untouched.work);
+
+    // And all of that is one run: the same on another core.
+    let cores = cores();
+    let (again, ..) = through_a_power_cut(cores[cores.len() - 1]);
+    assert_eq!(first_difference(&record, &again), None);
+    assert_eq!(record.fingerprint(), again.fingerprint());
+}
+
+/// A snapshot from before a power cut can be put back after it: the machine loses its
+/// power a second time, at the same instruction, and comes to the same state.
+#[test]
+fn a_snapshot_from_before_a_power_cut_is_put_back_after_it() {
+    if !stopping("a_snapshot_from_before_a_power_cut_is_put_back_after_it") {
+        return;
+    }
+    let (expected, ..) = through_a_power_cut(cores()[0]);
+    let record = on_cpu(cores()[0], || {
+        let mut run = Run::start(&TICK, HOW)?;
+        run.board.plant(&[fault("at 3500us power cut for 2ms")]);
+        let (cold, _) = run.take()?.expect("a machine that has not run can be saved");
+
+        // To somewhere in the second millisecond, and a snapshot there.
+        while run.board.now_ns() < 1_500_000 {
+            assert_eq!(run.burst()?, None);
+        }
+        let before = loop {
+            match run.take()? {
+                Some((snapshot, _)) => break snapshot,
+                None => assert_eq!(run.burst()?, None),
+            }
+        };
+
+        // Through the cut and well into the second boot, twice from the snapshot.
+        let mut hashes = Vec::new();
+        for _ in 0..2 {
+            let mut cuts = 0;
+            while run.board.now_ns() < 8_000_000 {
+                match run.burst()? {
+                    Some(Stop::PowerCut) => {
+                        cuts += 1;
+                        let cycled = run.snapshots.power_cycle(
+                            &cold,
+                            &mut run.machine.vcpu,
+                            &mut run.board,
+                            &mut run.clock,
+                            &mut run.recorder,
+                        )?;
+                        assert!(cycled.is_some());
+                    }
+                    Some(other) => panic!("the run ended early: {other}"),
+                    None => {}
+                }
+            }
+            assert_eq!(cuts, 1);
+            hashes.push(run.checkpoint()?);
+            run.restore(&before, Forget::Nothing)?;
+        }
+        assert_eq!(hashes[0], hashes[1], "the same stretch twice, power cut and all");
+
+        // Put back once more, the run goes to its end as the run nobody rewound.
+        let stop = loop {
+            match run.burst()? {
+                Some(Stop::PowerCut) => {
+                    run.snapshots.power_cycle(
+                        &cold,
+                        &mut run.machine.vcpu,
+                        &mut run.board,
+                        &mut run.clock,
+                        &mut run.recorder,
+                    )?;
+                }
+                Some(stop) => break stop,
+                None => {}
+            }
+        };
+        run.finish_with(stop)
+    })
+    .expect("the guest ran under KVM");
+    assert_eq!(first_difference(&expected, &record), None);
+}
+
+/// A branch is given faults of its own, and loses its power where they say. What it
+/// comes back to is the first machine before its first instruction.
+#[test]
+fn a_branch_loses_its_power_where_its_own_faults_say() {
+    if !stopping("a_branch_loses_its_power_where_its_own_faults_say") {
+        return;
+    }
+    let untouched = plain(&TICK, HOW);
+    let lines: Vec<&[u8]> = untouched.console.split_inclusive(|byte| *byte == b'\n').collect();
+
+    // The first machine: saved cold, and sealed somewhere in its second millisecond.
+    let (cold, sealed) = on_cpu(cores()[0], || {
+        let mut run = Run::start(&TICK, HOW)?;
+        let (cold, _) = run.take()?.expect("a machine that has not run can be saved");
+        while run.board.now_ns() < 1_500_000 {
+            assert_eq!(run.burst()?, None);
+        }
+        let at = loop {
+            match run.take()? {
+                Some((snapshot, _)) => break snapshot,
+                None => assert_eq!(run.burst()?, None),
+            }
+        };
+        Ok((cold, at.seal()?))
+    })
+    .expect("the guest ran under KVM");
+
+    let branch = |faults: &[Fault]| {
+        on_cpu(cores()[0], || {
+            let made = sealed.branch(Setup::best_here()?, None, faults)?;
+            let mut run = Run {
+                machine: made.machine,
+                board: made.board,
+                clock: made.clock,
+                recorder: Recorder::from_mark(HOW, &made.mark),
+                snapshots: made.snapshots,
+            };
+            let stop = loop {
+                match run.burst()? {
+                    Some(Stop::PowerCut) => {
+                        run.snapshots.power_cycle(
+                            &cold,
+                            &mut run.machine.vcpu,
+                            &mut run.board,
+                            &mut run.clock,
+                            &mut run.recorder,
+                        )?;
+                    }
+                    Some(stop) => break stop,
+                    None => {}
+                }
+            };
+            let cuts = run.board.power_cuts();
+            Ok((run.finish_with(stop)?, cuts))
+        })
+        .expect("the branch ran under KVM")
+    };
+
+    // Without faults it is the first machine, to its end.
+    let (quiet, cuts) = branch(&[]);
+    assert_eq!((quiet.stop.clone(), cuts), (Stop::Halted, 0));
+    assert_eq!(quiet.console, untouched.console);
+
+    // With a power cut in its fifth millisecond: four lines, and then the run again.
+    let (cut, cuts) = branch(&[fault("at 4500us power cut")]);
+    assert_eq!((cut.stop.clone(), cuts, power_cuts(&cut)), (Stop::Halted, 1, 1));
+    let expected: Vec<u8> =
+        lines[..4].iter().chain(&lines).flat_map(|line| line.to_vec()).collect();
+    assert_eq!(String::from_utf8_lossy(&cut.console), String::from_utf8_lossy(&expected));
+    // The same branch again is the same run.
+    let (again, _) = branch(&[fault("at 4500us power cut")]);
+    assert_eq!(cut.fingerprint(), again.fingerprint());
 }

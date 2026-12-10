@@ -11,7 +11,7 @@
 # hold. Seeded preemption (--preempt) decides where threads are switched, so a run's
 # third seed decides whether it happens.
 #
-# Six parts. The first four run on a quiet host, because they measure. For the last two
+# Seven parts. The first four run on a quiet host, because they measure. For parts 5 and 6
 # the host is kept busy: one busy loop per CPU and two loops that copy memory.
 #
 # 1. How rare the race is. RUNS runs from one snapshot, each with seeds of its own and no
@@ -26,12 +26,16 @@
 # 3. One seed is one campaign. For each of CAMPAIGNS campaign seeds: a campaign of
 #    SAME_RUNS runs on every core, and the same campaign on one core. The two reports
 #    must be the same file. Later, with the host busy, the campaign on every core again:
-#    the same file once more. (Line 2.) Then the planted leak: the campaign that takes
-#    its results in the order they arrive must write another report. (Line 6.)
+#    the same file once more. (Line 2.) Then the planted leaks: the campaign that takes
+#    its results in the order they arrive must write another report. (Line 6.) And the
+#    campaign whose machines keep their timer chip from the run before, when they are
+#    used for another run, must be another campaign on every core than on one. (A worker
+#    uses one machine for run after run since milestone M9.)
 #    These campaigns preempt the guest four times as often as the others (SAME_PREEMPT)
 #    and go on after a failing run, so that their trees have a few nodes and several
 #    runs of one generation come to the same thing: that is where the order of the
-#    results decides something.
+#    results decides something. At least one of the trees must have grown past its root.
+#    For that the first machine's seed is chosen: see first_seed below.
 #
 # 4. The search finds the race. CAMPAIGNS campaigns with different seeds, each of at most
 #    BUDGET runs: every one must end with a run whose assertion did not hold. Then the
@@ -44,6 +48,12 @@
 #    boot on another core. Every replay must be the run. (Line 4.) Then the planted
 #    fault: one recipe with another seed in its last line of seeds is another run, and
 #    its replay must say so.
+#
+# 7. A guest whose kernel gives up. The plan `panic` tells the kernel to panic when it
+#    is out of memory and then holds more memory than the machine has. The campaign must
+#    call the run failed, because the guest stopped before its test ended, and the
+#    recipe must replay as that run, with the kernel's panic on its console. (Since
+#    milestone M9: M8 had the verdict and no guest that showed it.)
 #
 #   CAMPAIGNS=20       how many campaign seeds for parts 3 to 6 (default 20, the milestone's)
 #   RUNS=10000         runs for each half of part 1 (default 10000)
@@ -96,17 +106,54 @@ failed=0
 # explore <name> <words for the guest's program> <options of the campaign>...: runs one
 # campaign, with its report in $work/<name>, what it printed in $work/<name>.out and what
 # it said for people in $work/<name>.err. Returns detvm's exit status. The guest is
-# preempted every $gap units of work on average.
-gap="$preempt"
+# preempted every $gap units of work on average, and its first machine has the seed $first.
 explore() {
     name="$1"
     words="$2"
     shift 2
     rm -rf "${work:?}/$name"
     "$detvm" explore --kernel "$guest/vmlinux" --initrd "$guest/redis.cpio" --net 1 \
-        --preempt "$gap" --append "detvm.plan=planted detvm.rounds=$rounds $words" \
+        --preempt "$gap" --seed "$first" --append "detvm.plan=planted detvm.rounds=$rounds $words" \
         --budget-ms 2000 --out "$work/$name" "$@" > "$work/$name.out" 2> "$work/$name.err"
 }
+
+# first_seed <gap>: the seed for the first machine of the campaigns that are preempted every
+# <gap> units of work.
+#
+# What a campaign takes for news is what its first run did not say, the plain run with the
+# first machine's seeds. With some seeds that run itself has two threads in the first
+# section at once. No later run's first clash is news then, the tree stays at its root, and
+# the campaign is a search by seeds alone: nothing in it leaves a node, and the order in
+# which results are taken decides nothing. So the first machine gets the first seed whose
+# plain run does not say that line. (2026-12-09: with the guest of milestone M9, seed 0 and
+# a gap of 2,500,000 the plain run says it, and the twenty campaigns of part 3 had trees of
+# one node. They were the same campaign on eight cores and on one, and compared little.)
+first_seed() {
+    try=0
+    while [ "$try" -lt 16 ]; do
+        "$detvm" explore --kernel "$guest/vmlinux" --initrd "$guest/redis.cpio" --net 1 \
+            --preempt "$1" --seed "$try" --append "detvm.plan=planted detvm.rounds=$rounds detvm.stages=2" \
+            --budget-ms 2000 --most-runs 1 --cpu "$first_core" > "$work/first.out" 2> "$work/first.err"
+        status=$?
+        if [ "$status" -eq 0 ] && ! grep -q '^new in run 0: log two threads were in the first section' "$work/first.out"; then
+            echo "$try"
+            return 0
+        fi
+        # 4: the plain run of this seed has both clashes, and has failed. Anything else:
+        # the campaign could not run at all.
+        [ "$status" -eq 0 ] || [ "$status" -eq 4 ] || return 1
+        try=$((try + 1))
+    done
+    return 1
+}
+first_plain="$(first_seed "$preempt")" && first_same="$(first_seed "$same_preempt")" || {
+    echo "FAILED: no seed from 0 to 15 gives a plain run without two threads in the first section, or a campaign could not run:"
+    tail -n 3 "$work/first.err"
+    exit 1
+}
+echo "explore: the first machine's seed: $first_plain for the campaigns preempted every $preempt units of work, $first_same for those preempted every $same_preempt. They are the first seeds whose plain run does not have two threads in the first section."
+gap="$preempt"
+first="$first_plain"
 
 # The numbers of a campaign's first line: how many runs, and how many of them failed.
 ran() { sed -n '1s/^\([0-9]*\) runs in .*/\1/p' "$work/$1.out"; }
@@ -154,7 +201,9 @@ fi
 echo "=== explore: one seed is one campaign: $campaigns campaigns of $same_runs runs, on the $offered CPUs on offer ($cores) and on CPU $first_core alone"
 echo "    (preempted every $same_preempt units of work on average)"
 gap="$same_preempt"
+first="$first_same"
 same=0
+grown=0
 seed=1
 while [ "$seed" -le "$campaigns" ]; do
     explore "all-$seed" "detvm.stages=2" --campaign-seed "$seed" --most-runs "$same_runs" --keep-going
@@ -166,6 +215,7 @@ while [ "$seed" -le "$campaigns" ]; do
         && cmp -s "$work/all-$seed/campaign.report" "$work/one-$seed/campaign.report"; then
         same=$((same + 1))
         nodes="$(sed -n '1s/.*\. \([0-9]*\) nodes in the tree.*/\1/p' "$work/all-$seed.out")"
+        [ "${nodes:-1}" -gt 1 ] && grown=$((grown + 1))
         echo "seed $seed: the same campaign on $offered cores and on one: $same_runs runs, $nodes nodes, $(failures "all-$seed") runs failed, report $(cksum < "$work/all-$seed/campaign.report" | cut -d' ' -f1)"
     else
         echo "seed $seed: FAILED (exit status $all on $offered cores, $one on one)"
@@ -174,7 +224,11 @@ while [ "$seed" -le "$campaigns" ]; do
     fi
     seed=$((seed + 1))
 done
-echo "explore: $same of $campaigns campaigns are the same campaign on $offered cores and on one"
+echo "explore: $same of $campaigns campaigns are the same campaign on $offered cores and on one. $grown of them have a tree of more than its root"
+if [ "$grown" -eq 0 ]; then
+    echo "FAILED: no campaign's tree grew, so no run left a node and the order of the results decided nothing: these campaigns compared too little"
+    failed=1
+fi
 
 echo "=== explore: the planted leak: results taken in the order they arrive"
 leaked=0
@@ -198,7 +252,29 @@ else
     echo "FAILED: $((leaking - leaked)) of $leaking leaking campaigns wrote the report of the campaign with their seed"
     failed=1
 fi
+
+echo "=== explore: the planted leak: a machine that is used again keeps its timer chip from the run before"
+stale=0
+seed=1
+while [ "$seed" -le "$leaking" ]; do
+    explore "stale-all-$seed" "detvm.stages=2" --campaign-seed "$seed" --most-runs "$same_runs" --keep-going --leak stale-machine
+    explore "stale-one-$seed" "detvm.stages=2" --campaign-seed "$seed" --most-runs "$same_runs" --keep-going --leak stale-machine --cpu "$first_core"
+    if [ -f "$work/stale-all-$seed/campaign.report" ] && [ -f "$work/stale-one-$seed/campaign.report" ] \
+        && ! cmp -s "$work/stale-all-$seed/campaign.report" "$work/stale-one-$seed/campaign.report"; then
+        stale=$((stale + 1))
+    fi
+    seed=$((seed + 1))
+done
+if [ "$offered" -le 1 ]; then
+    echo "note: with one CPU on offer every run follows the same run on the same machine, and the leak cannot show"
+elif [ "$stale" -eq "$leaking" ]; then
+    echo "ok: each of $leaking leaking campaigns is another campaign on $offered cores than on one"
+else
+    echo "FAILED: $((leaking - stale)) of $leaking leaking campaigns were the same campaign on $offered cores and on one"
+    failed=1
+fi
 gap="$preempt"
+first="$first_plain"
 
 # ---- 4. The search finds the race ------------------------------------------------------------
 
@@ -261,6 +337,7 @@ fi
 
 echo "=== explore: the campaigns of part 3 again, on the $offered CPUs on offer; $busy"
 gap="$same_preempt"
+first="$first_same"
 again=0
 seed=1
 while [ "$seed" -le "$campaigns" ]; do
@@ -278,6 +355,7 @@ while [ "$seed" -le "$campaigns" ]; do
 done
 echo "explore: $again of $campaigns campaigns are the campaign they were on a quiet host"
 gap="$preempt"
+first="$first_plain"
 
 # ---- 6. The recipes --------------------------------------------------------------------------
 
@@ -326,6 +404,26 @@ else
         tail -n 4 "$work/replay"
         failed=1
     fi
+fi
+
+# ---- 7. A guest whose kernel gives up ---------------------------------------------------------
+
+echo "=== explore: a guest whose kernel panics: the campaign must call the run failed, and its recipe must replay"
+rm -rf "${work:?}/panic"
+"$detvm" explore --kernel "$guest/vmlinux" --initrd "$guest/redis.cpio" --net 1 \
+    --append "detvm.plan=panic" --most-runs 5 --out "$work/panic" > "$work/panic.out" 2> "$work/panic.err"
+status=$?
+recipe="$(ls "$work"/panic/run-*.recipe 2>/dev/null | head -n 1)"
+if [ "$status" -eq 4 ] && [ -n "$recipe" ] \
+    && grep -q 'FAILED: the guest stopped before the test ended: reset requested by the guest' "$work/panic.out" \
+    && "$detvm" replay "$recipe" --cpu "$first_core" --out "$work/panic-replay" > "$work/replay" 2>&1 \
+    && grep -q '^identical: the replay on CPU ' "$work/replay" \
+    && grep -a -q 'Kernel panic - not syncing: Out of memory' "$work/panic-replay/replay.console"; then
+    echo "ok: $(sed -n 's/^verdict: //p' "$recipe"). The replay is the run, and its console has the kernel's own words: $(grep -a -o 'Kernel panic - not syncing: [^.]*' "$work/panic-replay/replay.console" | head -n 1)"
+else
+    echo "FAILED: the guest whose kernel panics (exit status $status): $(head -n 2 "$work/panic.out" | tr '\n' ' ')"
+    tail -n 3 "$work/replay" 2>/dev/null
+    failed=1
 fi
 
 if [ "$failed" -eq 0 ]; then

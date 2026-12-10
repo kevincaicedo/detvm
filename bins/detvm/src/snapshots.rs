@@ -31,6 +31,9 @@ struct Session {
     clock: VirtualClock,
     recorder: Recorder,
     snapshots: Snapshots,
+    /// The machine before its first instruction, when it can lose its power: what the
+    /// power comes back to.
+    cold: Option<Snapshot>,
     cpu: usize,
     /// How many times a snapshot had to wait for the next burst boundary, because the CPU
     /// was not at a clean point.
@@ -41,12 +44,24 @@ impl Session {
     /// The guest's machine, new, on CPU `cpu`, to which the calling thread is pinned.
     fn start(guest: &Guest, mode: RunMode, cpu: usize) -> Result<Self, Error> {
         detvm_kvm::pin_to_cpu(cpu)?;
-        let (machine, board) = on_kvm::start(guest, mode, cpu)?;
+        let (mut machine, board) = on_kvm::start(guest, mode, cpu)?;
+        let clock = VirtualClock::on_work(mode.pace, mode.ns_per_exit);
+        let recorder = Recorder::new(on_kvm::recording_of(mode));
+        let mut snapshots = Snapshots::of(&machine.vcpu);
+        let cold = if guest.has_power_cut() {
+            let taken = snapshots.take(&mut machine.vcpu, &board, &clock, &recorder)?;
+            Some(taken.map(|taken| taken.snapshot).ok_or(Error::Unsettled(
+                "a machine that has not run could not be saved for its power cuts",
+            ))?)
+        } else {
+            None
+        };
         Ok(Self {
             _guard: on_kvm::guard(&machine, mode)?,
-            clock: VirtualClock::on_work(mode.pace, mode.ns_per_exit),
-            recorder: Recorder::new(on_kvm::recording_of(mode)),
-            snapshots: Snapshots::of(&machine.vcpu),
+            clock,
+            recorder,
+            snapshots,
+            cold,
             machine,
             board,
             cpu,
@@ -54,15 +69,17 @@ impl Session {
         })
     }
 
-    /// A branch of `sealed` on CPU `cpu`, to which the calling thread is pinned.
+    /// A branch of `sealed` on CPU `cpu`, to which the calling thread is pinned. `cold`
+    /// is the first machine before its first instruction, when it can lose its power.
     fn branch(
         sealed: &Sealed,
+        cold: Option<&Snapshot>,
         mode: RunMode,
         cpu: usize,
         seeds: Option<Seeds>,
     ) -> Result<Self, Error> {
         detvm_kvm::pin_to_cpu(cpu)?;
-        let branch = sealed.branch(on_kvm::setup_of(mode), seeds)?;
+        let branch = sealed.branch(on_kvm::setup_of(mode), seeds, &[])?;
         Ok(Self {
             _guard: on_kvm::guard(&branch.machine, mode)?,
             recorder: Recorder::from_mark(on_kvm::recording_of(mode), &branch.mark),
@@ -70,6 +87,7 @@ impl Session {
             board: branch.board,
             clock: branch.clock,
             snapshots: branch.snapshots,
+            cold: cold.cloned(),
             cpu,
             waited: 0,
         })
@@ -80,8 +98,23 @@ impl Session {
         self.board.now_ns()
     }
 
+    /// One burst. A power cut is not the end of the run: the machine boots again with
+    /// what its disks kept, and the run goes on.
     fn burst(&mut self) -> Result<Option<Stop>, Error> {
-        self.recorder.burst(&mut self.machine.vcpu, &mut self.board, &mut self.clock)
+        let stop = self.recorder.burst(&mut self.machine.vcpu, &mut self.board, &mut self.clock)?;
+        if stop == Some(Stop::PowerCut)
+            && let Some(cold) = &self.cold
+        {
+            self.snapshots.power_cycle(
+                cold,
+                &mut self.machine.vcpu,
+                &mut self.board,
+                &mut self.clock,
+                &mut self.recorder,
+            )?;
+            return Ok(None);
+        }
+        Ok(stop)
     }
 
     /// Runs bursts until the guest's time is `until_ns` or later, and at least one. Returns
@@ -549,13 +582,14 @@ struct Ran {
 /// or until the guest's time is `until_ns`.
 fn run_branch(
     sealed: &Sealed,
+    cold: Option<&Snapshot>,
     mode: RunMode,
     cpu: usize,
     seeds: Option<Seeds>,
     until_ns: Option<u64>,
 ) -> Result<Ran, Error> {
     let started = now();
-    let session = Session::branch(sealed, mode, cpu, seeds)?;
+    let session = Session::branch(sealed, cold, mode, cpu, seeds)?;
     let start = started.elapsed();
     let cpu = session.cpu;
     let started = now();
@@ -602,11 +636,12 @@ pub fn branch(options: &Options) -> Result<ExitCode, String> {
         let sealed = snapshot.seal()?;
         let seal = started.elapsed();
         let until_ns = snap.for_ms.map(|for_ms| snapshot.now_ns() + for_ms * 1_000_000);
+        let cold = session.cold.clone();
         let record = session.run_out(until_ns)?;
-        Ok(Ok((sealed, record, held, (copied, take, seal), until_ns)))
+        Ok(Ok((sealed, cold, record, held, (copied, take, seal), until_ns)))
     })()
     .map_err(|error| kvm_error(&error))?;
-    let (sealed, first, held, (copied, take, seal), until_ns) = match first {
+    let (sealed, cold, first, held, (copied, take, seal), until_ns) = match first {
         Ok(first) => first,
         Err(stop) => {
             return Err(format!(
@@ -644,7 +679,7 @@ pub fn branch(options: &Options) -> Result<ExitCode, String> {
     };
     let last = cores[cores.len() - 1];
     let same_seeds = std::thread::scope(|scope| {
-        scope.spawn(|| run_branch(&sealed, mode, last, None, until_ns)).join()
+        scope.spawn(|| run_branch(&sealed, cold.as_ref(), mode, last, None, until_ns)).join()
     })
     .map_err(|_| "a branch's thread failed".to_owned())?
     .map_err(|error| kvm_error(&error))?;
@@ -673,14 +708,18 @@ pub fn branch(options: &Options) -> Result<ExitCode, String> {
             preempt: Seed(
                 mode.preempt.map_or(mode.seed, |preempt| preempt.seed.0).wrapping_add(step),
             ),
+            // No menu: a branch's faults are the ones planted in the first machine.
+            faults: Seed(0),
         }
     };
     let started = now();
     let at_once: Vec<Result<Ran, Error>> = std::thread::scope(|scope| {
         let threads: Vec<_> = (0..count)
             .map(|index| {
-                let (sealed, cpu) = (&sealed, cores[index % cores.len()]);
-                scope.spawn(move || run_branch(sealed, mode, cpu, Some(seeds_of(index)), until_ns))
+                let (sealed, cold, cpu) = (&sealed, cold.as_ref(), cores[index % cores.len()]);
+                scope.spawn(move || {
+                    run_branch(sealed, cold, mode, cpu, Some(seeds_of(index)), until_ns)
+                })
             })
             .collect();
         threads
@@ -726,7 +765,11 @@ pub fn branch(options: &Options) -> Result<ExitCode, String> {
     for (index, ran) in at_once.iter().enumerate() {
         let cpu = cores[(index + 1) % cores.len()];
         let alone = std::thread::scope(|scope| {
-            scope.spawn(|| run_branch(&sealed, mode, cpu, Some(seeds_of(index)), until_ns)).join()
+            scope
+                .spawn(|| {
+                    run_branch(&sealed, cold.as_ref(), mode, cpu, Some(seeds_of(index)), until_ns)
+                })
+                .join()
         })
         .map_err(|_| "a branch's thread failed".to_owned())?
         .map_err(|error| kvm_error(&error))?;

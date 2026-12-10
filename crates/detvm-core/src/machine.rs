@@ -24,6 +24,11 @@ pub enum Stop {
     },
     /// The guest faulted three times in a row.
     Shutdown,
+    /// The machine lost its power: a fault that was planted for this moment of the guest's
+    /// time (milestone M9). The guest did nothing to cause it, and stands where it stood.
+    /// A caller that models the power coming back makes the machine a cold one again,
+    /// with what its disks kept, and runs on: see `detvm-snap`.
+    PowerCut,
     /// The guest touched an address that no memory backs, and the board had no answer.
     UnmappedMmio {
         /// The guest physical address.
@@ -62,6 +67,7 @@ impl fmt::Display for Stop {
             Self::Reset => f.write_str("reset requested by the guest"),
             Self::Exited { code } => write!(f, "the guest ended the run with exit code {code}"),
             Self::Shutdown => f.write_str("shutdown (triple fault)"),
+            Self::PowerCut => f.write_str("the machine lost its power"),
             Self::UnmappedMmio { addr, write: true } => {
                 write!(f, "write to unmapped address {addr:#x}")
             }
@@ -205,7 +211,13 @@ pub fn run_limited<V: Vcpu, B: Board, C: Clock>(
             return Ok((Stop::WorkLimit, exits));
         }
 
-        board.advance(clock.now_ns());
+        catch_up(board, clock);
+        // A machine without power runs nothing. The line in the trace says where the
+        // guest stood, and is no exit of its own.
+        if board.power_lost() {
+            record(vcpu, trace, ExitKind::PowerCut)?;
+            return Ok((Stop::PowerCut, exits));
+        }
         deliver_interrupt(vcpu, board, trace)?;
 
         let stop_at = where_to_stop(vcpu, board, clock, &limits);
@@ -217,9 +229,8 @@ pub fn run_limited<V: Vcpu, B: Board, C: Clock>(
             Exit::Interrupted | Exit::WorkReached => clock.now_ns(),
             _ => {
                 clock.exit_taken(work);
-                let now_ns = clock.now_ns();
-                board.advance(now_ns);
-                now_ns
+                catch_up(board, clock);
+                clock.now_ns()
             }
         };
         let (kind, next) = match exit {
@@ -329,6 +340,17 @@ pub fn run_limited<V: Vcpu, B: Board, C: Clock>(
     }
 }
 
+/// The board catches up with the clock: what came due happens. A fault among it may be
+/// one of the clock's own, a jump or another rate. The clock then does as ordered, and
+/// the board catches up again, with whatever the jump brought due.
+fn catch_up<B: Board, C: Clock>(board: &mut B, clock: &mut C) {
+    loop {
+        board.advance(clock.now_ns());
+        let Some(order) = board.clock_order() else { return };
+        clock.obey(order);
+    }
+}
+
 /// Step 2 of the loop: the W at which the CPU should stop if the guest does not exit first.
 /// It is the earliest of three: the W at which the board's next timed event is due, the
 /// next point of seeded preemption, and the end of the budget of work. `None` when there is
@@ -387,8 +409,9 @@ fn wait_for_wake_up<V: Vcpu, B: Board, C: Clock>(vcpu: &V, board: &mut B, clock:
         return false;
     }
     loop {
-        board.advance(clock.now_ns());
-        if board.interrupt_pending() {
+        catch_up(board, clock);
+        // A power cut wakes nobody, and it is the run loop's to see: back to its top.
+        if board.interrupt_pending() || board.power_lost() {
             return true;
         }
         match board.next_deadline_ns() {
@@ -1669,5 +1692,183 @@ mod tests {
         assert_eq!(stop, Ok((Stop::Halted, 1)));
         assert_eq!(trace.len(), 1);
         assert_eq!(points.reached(), 0);
+    }
+
+    /// A board on which things break at times of the clock (milestone M9): the power
+    /// goes, and the clock is given orders. It has no device that interrupts.
+    #[derive(Default)]
+    struct BreakingBoard {
+        now_ns: u64,
+        power_goes_at_ns: Option<u64>,
+        /// Orders for the clock that are still to come, earliest first.
+        orders: std::collections::VecDeque<(u64, crate::ClockOrder)>,
+        due: std::collections::VecDeque<crate::ClockOrder>,
+    }
+
+    impl PortIo for BreakingBoard {
+        fn port_out(&mut self, _port: u16, _data: &[u8]) {}
+
+        fn port_in(&mut self, _port: u16, data: &mut [u8]) {
+            data.fill(0xFF);
+        }
+    }
+
+    impl Board for BreakingBoard {
+        fn advance(&mut self, now_ns: u64) {
+            self.now_ns = now_ns;
+            while self.orders.front().is_some_and(|(at_ns, _)| *at_ns <= now_ns) {
+                self.due.extend(self.orders.pop_front().map(|(_, order)| order));
+            }
+        }
+
+        fn next_deadline_ns(&self) -> Option<u64> {
+            let power = self.power_goes_at_ns.filter(|at_ns| *at_ns > self.now_ns);
+            let order = self.orders.front().map(|(at_ns, _)| *at_ns);
+            [power, order].into_iter().flatten().min()
+        }
+
+        fn interrupt_pending(&self) -> bool {
+            false
+        }
+
+        fn acknowledge_interrupt(&mut self) -> Option<u8> {
+            None
+        }
+
+        fn power_lost(&self) -> bool {
+            self.power_goes_at_ns.is_some_and(|at_ns| self.now_ns >= at_ns)
+        }
+
+        fn clock_order(&mut self) -> Option<crate::ClockOrder> {
+            self.due.pop_front()
+        }
+    }
+
+    #[test]
+    fn a_busy_guest_loses_its_power_at_the_work_the_cut_is_due_at() {
+        // The power goes in the middle of the second stretch of work. A CPU that can be
+        // stopped is stopped there, and that is where the run ends.
+        let steps = vec![
+            Step::Work(1_000),
+            out(0x1000, COM1, b"a"),
+            Step::Work(5_000),
+            out(0x1001, COM1, b"b"),
+            hlt(0x3000),
+        ];
+        let mut vcpu = ScriptedVcpu::new(steps).stopping();
+        let mut board = BreakingBoard { power_goes_at_ns: Some(3_000), ..Default::default() };
+        let mut clock = work_clock();
+        let mut trace = Trace::new();
+        let stop = run_limited(&mut vcpu, &mut board, &mut clock, &mut trace, Limits::exits(100));
+
+        // One exit: the guest never got to its second write.
+        assert_eq!(stop, Ok((Stop::PowerCut, 1)));
+        assert_eq!(clock.now_ns(), 3_000);
+        let last = trace.events().last().expect("the cut leaves a line");
+        assert_eq!((last.kind.clone(), last.work), (ExitKind::PowerCut, 3_000));
+        assert_eq!(trace.counts().get("power-cut"), Some(&1));
+    }
+
+    #[test]
+    fn a_cpu_that_cannot_be_stopped_loses_its_power_at_its_next_exit() {
+        let steps = vec![
+            Step::Work(1_000),
+            out(0x1000, COM1, b"a"),
+            Step::Work(5_000),
+            out(0x1001, COM1, b"b"),
+            hlt(0x3000),
+        ];
+        let mut vcpu = ScriptedVcpu::new(steps);
+        let mut board = BreakingBoard { power_goes_at_ns: Some(3_000), ..Default::default() };
+        let mut clock = work_clock();
+        let mut trace = Trace::new();
+        let stop = run_limited(&mut vcpu, &mut board, &mut clock, &mut trace, Limits::exits(100));
+        // The second write happened: the cut was seen when the guest came back from it.
+        assert_eq!(stop, Ok((Stop::PowerCut, 2)));
+        assert_eq!(trace.events().last().map(|event| event.work), Some(6_000));
+    }
+
+    #[test]
+    fn a_power_cut_ends_the_wait_of_an_idle_guest() {
+        // The guest halts with interrupts on, and no device will ever interrupt it. The
+        // power cut is the next thing due, so the clock goes there, and the run ends as a
+        // power cut and not as a halt.
+        let mut vcpu = ScriptedVcpu::new(vec![Step::Interrupts { on: true }, hlt(0x2000)]);
+        let mut board = BreakingBoard { power_goes_at_ns: Some(7_000_000), ..Default::default() };
+        let mut clock = ManualClock::new();
+        let mut trace = Trace::new();
+        let stop = run(&mut vcpu, &mut board, &mut clock, &mut trace, 100);
+        assert_eq!(stop, Ok(Stop::PowerCut));
+        assert_eq!(clock.now_ns(), 7_000_000);
+        assert_eq!(trace.events().last().map(|event| event.kind.clone()), Some(ExitKind::PowerCut));
+    }
+
+    #[test]
+    fn a_machine_that_has_lost_its_power_runs_nothing_until_it_is_given_it_back() {
+        // Running on without making the machine a cold one changes nothing: the board
+        // still says that the power is gone.
+        let mut vcpu = ScriptedVcpu::new(vec![out(0x1000, COM1, b"a"), hlt(0x3000)]);
+        let mut board = BreakingBoard { power_goes_at_ns: Some(0), ..Default::default() };
+        let mut trace = Trace::new();
+        for _ in 0..2 {
+            let stop = run(&mut vcpu, &mut board, &mut ManualClock::new(), &mut trace, 100);
+            assert_eq!(stop, Ok(Stop::PowerCut));
+        }
+        assert_eq!(trace.counts().get("power-cut"), Some(&2));
+        assert_eq!(trace.counts().get("out"), None);
+    }
+
+    #[test]
+    fn a_jump_of_the_clock_happens_at_its_time_and_the_board_hears_of_it_at_once() {
+        use crate::ClockOrder;
+        // 1.5 microseconds of work, a write, the same again. The jump is due at 2.
+        let steps = vec![
+            Step::Work(1_500),
+            out(0x1000, COM1, b"a"),
+            Step::Work(1_500),
+            out(0x1001, COM1, b"b"),
+            hlt(0x3000),
+        ];
+        for stopping in [true, false] {
+            let vcpu = ScriptedVcpu::new(steps.clone());
+            let mut vcpu = if stopping { vcpu.stopping() } else { vcpu };
+            let mut board = BreakingBoard::default();
+            board.orders.push_back((2_000, ClockOrder::Jump { ns: 1_000_000 }));
+            let mut clock = work_clock();
+            let mut trace = Trace::new();
+            let stop =
+                run_limited(&mut vcpu, &mut board, &mut clock, &mut trace, Limits::exits(100));
+            assert_eq!(stop, Ok((Stop::Halted, 3)), "stopping: {stopping}");
+            // All the work, and the jump on top of it.
+            assert_eq!(clock.now_ns(), 3_000 + 1_000_000);
+            assert_eq!(clock.warp_ns(), 1_000_000);
+            // The board was told the new time before the guest ran on.
+            assert_eq!(board.now_ns, clock.now_ns());
+        }
+    }
+
+    #[test]
+    fn a_clock_told_to_run_fast_makes_the_same_work_take_longer() {
+        use crate::ClockOrder;
+        // Three stretches of the same work. The clock runs twice as fast for the second.
+        let steps = vec![
+            Step::Work(1_000),
+            out(0x1000, COM1, b"a"),
+            Step::Work(1_000),
+            out(0x1001, COM1, b"b"),
+            Step::Work(1_000),
+            out(0x1002, COM1, b"c"),
+            hlt(0x3000),
+        ];
+        let mut vcpu = ScriptedVcpu::new(steps).stopping();
+        let mut board = BreakingBoard::default();
+        board.orders.push_back((1_000, ClockOrder::Rate { ns: 2, per: 1 }));
+        board.orders.push_back((3_000, ClockOrder::Rate { ns: 1, per: 1 }));
+        let mut clock = work_clock();
+        let mut trace = Trace::new();
+        let stop = run_limited(&mut vcpu, &mut board, &mut clock, &mut trace, Limits::exits(100));
+        assert_eq!(stop, Ok((Stop::Halted, 4)));
+        // 1,000 and 2,000 and 1,000 nanoseconds, for 3,000 units of work, and no jump.
+        assert_eq!((clock.now_ns(), clock.work(), clock.warp_ns()), (4_000, 3_000, 0));
     }
 }

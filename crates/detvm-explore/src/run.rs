@@ -225,9 +225,12 @@ fn through<E: Engine>(
     };
     let mut here = task.at;
     let mut read = task.lines;
+    // How far faults have made the clock jump in this run: not time the budget counts.
+    let mut jumped_ns = 0u64;
 
     loop {
-        let left = task.budget_ns.saturating_sub(here.now_ns.saturating_sub(task.at.now_ns));
+        let spent = here.now_ns.saturating_sub(task.at.now_ns).saturating_sub(jumped_ns);
+        let left = task.budget_ns.saturating_sub(spent);
         if left == 0 {
             break;
         }
@@ -235,6 +238,7 @@ fn through<E: Engine>(
         let run = Command::Run { machine, until, at_most_ns: Some(left) };
         let Reply::Ran(ran) = worker.ask(run)? else { return Err(Error::Confused) };
         here = ran.point;
+        jumped_ns = jumped_ns.saturating_add(ran.jumped_ns);
 
         // What the guest said in this stretch, and what of it nobody knew.
         let mut fresh = Vec::new();

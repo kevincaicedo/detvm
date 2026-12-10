@@ -305,6 +305,8 @@ So one run costs one worker 27.5 ms with nothing in it and 77 ms with the test, 
 
 **The tree's memory:** 25 MiB for each node that has its snapshot, sealed whole (M7: 8 ms each, not measured again here). The campaigns of this milestone held the root and one more.
 
+> **Note, 2026-12-09 (M9).** The fixed cost is mostly gone. A worker now keeps the machine of a run that was closed and puts the next run's snapshot into it in place, so a run no longer makes a machine and takes one apart. Measured at M9's close, with M9's guest: an empty run costs one worker 5.9 ms (27.5 above), eight workers do 7.4 times one worker's empty runs (4.9 above) and 7.7 times its full ones (6.6), 11.4 billion guest instructions a second (7.2), and the first line of the table is 8,246 runs a minute (5,287). A boot for every run: 2,613 (1,746). The command's speed line now says the guest's instructions next to its time. [M9's write-up](m9-faults.md), section 20, has the table.
+
 ## 16. What running it showed
 
 On the reference box: i7-13700KF, microcode 0x133, Ubuntu's Linux 7.0.0-48 with both parts of the detvm patch in its KVM modules, guest kernel 6.18.66. The box's kernel had been updated the day before, from 7.0.0-44. The modules were built again for the new release, and E1 (50,000 rounds on each fast core) and E2 (100,000 stops for each loop) were run again at full size and passed, before any of M8 was measured. `scripts/test-kvm.sh` passes on the final code: 466 tests, 79 of them under KVM, 305 checks of the command, the same 305 again on other cores with every CPU busy, twenty seeds of preemption, ten seeds of the Redis workload under load, the snapshot script with three seeds, and M8's script with three campaign seeds. The lint is clean for four targets, and `cargo doc` builds without a warning.
@@ -319,6 +321,8 @@ The milestone's run is `scripts/explore.sh target/release/detvm guest/out`, made
 | 4. The failing run's recipe replays 20 of 20: from the boot, on another core, with the host under load | **Yes, 20 of 20.** The twenty failing runs of check 3, each replayed on one of CPUs 2 to 14, never on CPU 0 where the campaign's first machine booted, with the host under load: each ended at the same count of work and of exits as in its campaign, with the same verdict and the same fingerprint of the machine's state, memory included. Each recipe has one step: the run that wrote the halfway line, and then the run that failed. The planted fault, a recipe with another seed for its last stretch, is `DIFFERENT` |
 | 5. The numbers are recorded: runs a minute, seconds of the guest's time for one of ours, and the time to the planted bug with the tree against a boot for every run | Section 15 for the first two: 5,287 runs a minute on eight cores and 3.86 s of the guest's time for one of ours, with what that time means. The time to the bug is below |
 | 6. Planted leak: a campaign that takes its results in the order they arrive. Check 2 turns red | Yes. Three campaigns with `--leak arrival-order`, seeds 1 to 3: each wrote another report than the campaign with its seed |
+
+> **Note, 2026-12-09 (M9).** Check 2's script depended on the guest more than it showed. Its campaigns are preempted four times as often as the others so that their trees get a few nodes. With M9's guest the plain first run of those campaigns had two threads in the first section itself, nothing after it was news, and every tree stayed at its root: twenty campaigns compared equal with little in them to compare, and the check was green. `scripts/explore.sh` now gives the first machine the first seed whose plain run does not say that line, and fails when no tree grows. On M9's code: 20 of 20 the same on eight cores and on one, trees of 2 to 5 nodes, and the same under load.
 
 **How rare the race is** (step 2). Ten thousand runs from the root, each with seeds of its own, no tree:
 
@@ -422,6 +426,8 @@ The three runs took 26, 6 and 2 minutes, the first of them while the box was bus
 - **The fingerprint of a run does not cover a disk.** No guest of this milestone has one.
 - **A flat guest's campaign finds nothing,** and a campaign on a host that cannot stop a guest at a count has two seeds that do something, not three (section 17).
 - **No socket, no second client, no report for people beyond the text file.**
+
+> **Note, 2026-12-09 (M9).** Three lines of this list are no longer so. Faults are M9. A worker uses one machine for run after run. And the fingerprint of a run did cover a disk when this was written: a disk is a piece of the machine's state, and its piece is a hash over every write it was sent, though not over its content. M9 has a test of that. [M9's write-up](m9-faults.md), section 20.
 
 ## 20. Things to try
 

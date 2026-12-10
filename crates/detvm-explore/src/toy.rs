@@ -59,6 +59,9 @@ pub struct Toy {
     pub slow: u64,
     /// What holds a machine back before each burst, when a test wants to.
     pub gate: Option<Arc<Gate>>,
+    /// A planted leak: a machine that is used for a second run keeps one bit of its
+    /// first. See [`Engine::rebase`].
+    pub stale: bool,
 }
 
 impl Toy {
@@ -67,7 +70,7 @@ impl Toy {
     pub fn new(length: u64) -> Self {
         Self {
             length,
-            seeds: Seeds { seed: Seed(1), timing: Seed(2), preempt: Seed(3) },
+            seeds: Seeds { seed: Seed(1), timing: Seed(2), preempt: Seed(3), faults: Seed(0) },
             unclean_every: 0,
             breaks_in: None,
             panics_in: None,
@@ -75,6 +78,7 @@ impl Toy {
             deep: 0,
             slow: 0,
             gate: None,
+            stale: false,
         }
     }
 
@@ -185,7 +189,11 @@ impl ToyMachine {
 /// One step of a toy guest: the next number, from the last one, the seeds and how far the
 /// run has got. A generator in the manner of SplitMix64.
 fn next(value: u64, seeds: Seeds, burst: u64) -> u64 {
-    let seeds = seeds.seed.0 ^ seeds.timing.0.rotate_left(21) ^ seeds.preempt.0.rotate_left(42);
+    // The fourth seed is 0 in a run without faults, and then changes nothing here.
+    let seeds = seeds.seed.0
+        ^ seeds.timing.0.rotate_left(21)
+        ^ seeds.preempt.0.rotate_left(42)
+        ^ seeds.faults.0.rotate_left(7);
     let mut mixed = value
         .wrapping_add(0x9e37_79b9_7f4a_7c15)
         .wrapping_add(seeds.wrapping_mul(0xbf58_476d_1ce4_e5b9))
@@ -293,8 +301,8 @@ impl Machine for ToyMachine {
         Ok(())
     }
 
-    fn finish(self, stop: Stop) -> Result<ToyRecord, Broke> {
-        Ok(ToyRecord { steps: self.now.steps, stop })
+    fn finish(&mut self, stop: Stop) -> Result<ToyRecord, Broke> {
+        Ok(ToyRecord { steps: self.now.steps.clone(), stop })
     }
 }
 
@@ -325,6 +333,21 @@ impl Engine for Toy {
             now.seeds = seeds;
         }
         Ok(ToyMachine::at(self, now))
+    }
+
+    fn rebase(
+        &self,
+        machine: &mut ToyMachine,
+        from: &ToySealed,
+        seeds: Option<Seeds>,
+    ) -> Result<(), Broke> {
+        // What a toy machine keeps of its last run, when it is told to: a planted leak.
+        let stale = machine.now.value & 1;
+        machine.restore(&from.0, seeds)?;
+        if self.stale {
+            machine.now.value ^= stale;
+        }
+        Ok(())
     }
 
     // What a toy snapshot holds grows with the run it is of.

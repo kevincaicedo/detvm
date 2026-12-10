@@ -5,9 +5,11 @@ members = [
     "bins/*",
     # The programs of the guest that runs a test (milestone M6): its first program, its
     # channel to the monitor, the client of the database, and a check of io_uring. Since
-    # M8 also a program with a bug planted in it, for a search to find.
+    # M8 also a program with a bug planted in it, for a search to find. Since M9 the toy
+    # servers and the probes of a guest in which the monitor breaks things.
     "guest/agent",
     "guest/dst",
+    "guest/faulty",
     "guest/planted",
     "guest/uring",
     "guest/workload",

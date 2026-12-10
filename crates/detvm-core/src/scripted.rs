@@ -330,7 +330,10 @@ impl Vcpu for ScriptedVcpu {
             ExitKind::Unhandled { reason } => Exit::Unhandled { reason },
             // Not exits, so they cannot be scripted as one. A script that tries is wrong.
             // (The two kinds of stop are marks, and were dealt with above.)
-            ExitKind::Injected { .. } | ExitKind::Stopped | ExitKind::Preempted => {
+            ExitKind::Injected { .. }
+            | ExitKind::Stopped
+            | ExitKind::Preempted
+            | ExitKind::PowerCut => {
                 return Err(ScriptEnded);
             }
         };

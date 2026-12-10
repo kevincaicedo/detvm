@@ -1,0 +1,13 @@
+# InfinityDB under faults (milestone M9): its server on one node with a disk, and on
+# another node a client that speaks the Redis protocol. The client makes writes in a
+# durable namespace whose writes are synced before they are acknowledged, and checks,
+# whenever it finds the server again, that every acknowledged write can be read back.
+# guest/agent reads this: see its plan.rs. The server is guest/out/infinityd, which
+# guest/infinity/build.sh makes. The client is guest/faulty, its program `kv`.
+#
+# One cell: the guest has one CPU. No probe of the device at the first start: it would
+# measure the monitor's disk for seconds, and what it measures is a seed's draw.
+
+node   server  10.0.0.1  /bin/infinityd --port 6379 --cells 1 --data-dir /data/infinity --device-probe off
+ready  6379
+test   client  10.0.0.2  /bin/faulty kv --server 10.0.0.1:6379 --ops {ops:200} --namespace {namespace:orders} --fsync {fsync:always}

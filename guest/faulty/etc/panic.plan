@@ -1,0 +1,5 @@
+# A guest whose kernel gives up: for the check that a campaign calls such a run failed,
+# and can run it again. The test tells the kernel to panic when memory runs out, and then
+# holds more memory than the machine has. guest/agent reads this: see its plan.rs.
+
+test  crash  10.0.0.1  /bin/sh /etc/detvm/panic.sh {mib:120}

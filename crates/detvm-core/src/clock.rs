@@ -37,6 +37,26 @@ pub const TSC_HZ: u64 = 1_000_000_000;
 /// boot never ends.
 pub const NS_PER_EXIT: u64 = 1_000;
 
+/// Something done to a clock from outside: a fault of milestone M9. A board that has one
+/// planted hands it to the run loop when its time has come ([`crate::Board::clock_order`]),
+/// and the run loop hands it to the clock.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClockOrder {
+    /// Run at `ns` nanoseconds for every `per` nanoseconds the guest is busy, from now on.
+    /// 1 for 1 is the rate a clock starts with.
+    Rate {
+        /// The rate's top.
+        ns: u64,
+        /// The rate's bottom. Zero is read as one.
+        per: u64,
+    },
+    /// Move forward by `ns` nanoseconds at once.
+    Jump {
+        /// By how much.
+        ns: u64,
+    },
+}
+
 /// A source of time, in nanoseconds since the machine was created.
 pub trait Clock {
     /// The time now.
@@ -68,6 +88,12 @@ pub trait Clock {
     /// Called when the guest is idle and nothing can happen before `deadline_ns`. A virtual
     /// clock jumps there. It may return early, and the run loop asks again.
     fn wait_until(&mut self, deadline_ns: u64);
+
+    /// Does to the clock what a fault orders. A clock that nothing can bend leaves the
+    /// order alone, which is the default.
+    fn obey(&mut self, order: ClockOrder) {
+        let _ = order;
+    }
 
     /// What the clock stands at, as a piece of the machine's state: two machines in the same
     /// state have clocks in the same state.
@@ -107,6 +133,13 @@ impl Clock for ManualClock {
 
     fn wait_until(&mut self, deadline_ns: u64) {
         self.now_ns = self.now_ns.max(deadline_ns);
+    }
+
+    fn obey(&mut self, order: ClockOrder) {
+        // A clock that the guest's work does not move has no rate to change.
+        if let ClockOrder::Jump { ns } = order {
+            self.now_ns = self.now_ns.saturating_add(ns);
+        }
     }
 
     fn state(&self) -> StatePart {
@@ -338,6 +371,13 @@ impl Clock for VirtualClock {
         let now_ns = self.now_ns();
         if deadline_ns > now_ns {
             self.warp_ns += deadline_ns - now_ns;
+        }
+    }
+
+    fn obey(&mut self, order: ClockOrder) {
+        match order {
+            ClockOrder::Rate { ns, per } => self.set_rate(ns, per.max(1)),
+            ClockOrder::Jump { ns } => self.jump(ns),
         }
     }
 

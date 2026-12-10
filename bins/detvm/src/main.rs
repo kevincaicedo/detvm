@@ -19,16 +19,19 @@ use std::process::ExitCode;
 
 use detvm_boot::cpuid::{self, Leak};
 use detvm_core::clock::NS_PER_EXIT;
+use detvm_core::faults::{self, DiskFault, Kind as FaultKind, What};
 use detvm_core::guest::CountWork;
 use detvm_core::guest::{self, Devices, Mode};
 use detvm_core::twin::short;
-use detvm_core::{Pace, Preempt, RunRecord, Seed, Stop, WorkUnit, first_difference, msr};
+use detvm_core::{
+    Fault, Menu, Pace, Preempt, RunRecord, Seed, Stop, WorkUnit, first_difference, msr,
+};
 use detvm_devices::Disk;
 use detvm_devices::disk::{BadDisk, SECTOR};
 use detvm_explore::{Root, Search};
 
 const USAGE: &str = "\
-detvm, a deterministic virtual machine monitor (milestone M8)
+detvm, a deterministic virtual machine monitor (milestone M9)
 
 Usage:
   detvm run <guest> [--trace] [--max-exits N] [--long] [--pc]
@@ -78,7 +81,7 @@ Usage:
   detvm explore --kernel <vmlinux> ... [--campaign-seed N] [--most-runs N]
                 [--generation N] [--budget-ms N] [--search weighted|tree|seeds]
                 [--root setup|boot] [--tree-mib N] [--burst N] [--keep-going]
-                [--cpu LIST] [--out DIR]
+                [--fault-kinds LIST] [--cpu LIST] [--out DIR]
       A campaign: many runs of one guest, in search of one that fails. Boot the guest
       once, to where it tells the monitor that its set-up is complete (--root boot:
       not at all), and take a snapshot there: the root of a tree. Every run after
@@ -99,6 +102,9 @@ Usage:
       to beat). --tree-mib is the memory the tree's snapshots may hold (default
       4096). --burst is how many exits lie between two places where a machine can be
       stopped and saved (default 4).
+      With --fault-kinds every run has a fourth seed, which draws what breaks in it:
+      see the faults below. A campaign without it is the campaign it was before
+      there were faults.
       With --out, writes DIR/campaign.report, and DIR/run-N.recipe for every run
       that failed. Exit status 4 when a run failed.
 
@@ -237,6 +243,52 @@ entropy device, eight devices at most:
                         N milliseconds of the guest's time, and print the counts at
                         the end. The guest cannot tell, but runs slower.
 
+Faults for a kernel: what the monitor breaks on purpose, and when. A fault is one
+line, `at TIME WHAT`, and happens at that time of the guest's clock, so the same
+guest with the same seeds and the same faults is the same run. A TIME is a number
+with ns, us, ms or s. Each fault is in the run's journal of what the monitor broke,
+which is printed at the end and compared by twin:
+  --fault LINE          One fault. Can be given more than once.
+  --faults FILE         A file with a fault on each line. Empty lines and what
+                        follows a # are left out.
+      at T power cut [for TIME]        The machine loses its power. Its memory is
+                        gone. Each disk keeps what was flushed, and of the writes
+                        after that what the seed draws: all, none or some, and of
+                        the one the disk had not answered perhaps the first sectors
+                        only. After TIME (default 10ms) the guest boots again, with
+                        the clock where the cut left it and that time more.
+      at T net drop N% for TIME        The switch loses N of 100 frames.
+      at T net duplicate N% for TIME   It delivers N of 100 frames twice.
+      at T net reorder N% for TIME     It holds N of 100 back, and later ones pass.
+      at T net delay TIME for TIME     Every frame takes that much longer.
+      at T net partition 0,2 for TIME  Nothing passes between cards 0 and 2 and
+                        the other cards.
+      at T disk K errors N% for TIME   Disk K fails N of 100 reads and writes.
+      at T disk K slow N for TIME      It takes N times as long for each request.
+      at T disk K full for TIME        It fails every write. Reads go on.
+      at T clock rate A/B for TIME     The guest's clock runs A ns for every B.
+      at T clock jump TIME             The guest's clock jumps forward.
+      at T kill N                      The guest's agent kills the processes of node
+                        N of its plan, as kill -9 does, and starts the node again.
+      at T pause N for TIME            The agent stops them, and lets them go on.
+      at T memory N SIZE               The agent limits the memory they may hold,
+                        to a number of bytes or of K, M or G. A node that needs
+                        more is ended by the guest's kernel.
+                        The last three are orders to the agent of guest/agent, which
+                        asks for them every millisecond of a test. A test is never
+                        killed, stopped or limited.
+  For explore, faults drawn for each run in place of a list. A run's fourth seed
+  draws them, and its recipe replays them:
+  --fault-kinds LIST    The kinds to draw from, with commas between: power-cut,
+                        net-drop, net-duplicate, net-reorder, net-delay,
+                        net-partition, disk-errors, disk-slow, disk-full, clock-rate,
+                        clock-jump, kill, pause, memory. Or `all`, which like
+                        every net- and disk- kind needs --net and --disk.
+  --faults-most N       From 1 to N faults in a run (default 3).
+  --fault-window-ms N   Each begins within N milliseconds of the guest's time from
+                        where the run begins (default: the budget).
+  --fault-nodes N       kill, pause and memory are for nodes 0 to N-1 (default 1).
+
 Options that break determinism on purpose, to show that the checks catch it. --leak
 can be given more than once:
   --leak rdrand         Put the RDRAND instruction back in the CPU's description.
@@ -261,6 +313,11 @@ can be given more than once:
                         as written, which leaves out the ones only a device wrote.
   --leak arrival-order  For explore: take the results of a generation in the order
                         the workers finish, and not in the order of the plan.
+  --leak stale-machine  For explore: a machine that is used for another run keeps its
+                        timer chip as the run before left it.
+  --leak fault-host-time
+                        Begin each fault of --fault and --faults a little after its
+                        time, by a number read from the host's clock.
   --no-rng-seed         Boot the kernel without a seed for its random numbers.
 
 Exit status: 0 the guest ran and halted, or ended the run with exit code 0. 1 twin
@@ -282,6 +339,10 @@ the run with another exit code, or one of its assertions failed.
 /// - `panic=-1`: after a panic, reset at once, which ends the run.
 const DEFAULT_CMDLINE: &str =
     "console=ttyS0 earlyprintk=serial,ttyS0 noapic tsc=reliable random.trust_cpu=off panic=-1";
+
+/// The word on a kernel's command line that tells the guest's agent to ask the monitor
+/// for orders, every so often: see `guest/agent`.
+const ORDERS_WORD: &str = "detvm.orders=1";
 
 /// Exits a flat guest may cause before a run is cut short.
 const FLAT_MAX_EXITS: u64 = 1_000_000;
@@ -435,6 +496,10 @@ struct Options {
     snap: SnapOptions,
     /// For `explore`.
     explore: ExploreOptions,
+    /// The faults planted in the run, in the order they were given (milestone M9).
+    faults: Vec<Fault>,
+    /// For `explore`: the kinds of fault a run's own schedule is drawn from.
+    fault_kinds: Vec<FaultKind>,
 }
 
 /// The options of `explore`: the campaign's own, beside those of its guest's machine.
@@ -460,6 +525,13 @@ struct ExploreOptions {
     keep_going: bool,
     /// How many exits pass between two places where a machine can be stopped and saved.
     burst: u64,
+    /// The most faults a run's schedule holds.
+    faults_most: u64,
+    /// Within how much of the guest's time from a run's start its faults begin, in
+    /// milliseconds. Without it, within the run's budget.
+    fault_window_ms: Option<u64>,
+    /// How many nodes the guest's agent runs: what `kill`, `pause` and `memory` can name.
+    fault_nodes: u64,
 }
 
 /// The options of the snapshot commands, `rewind` and `branch`.
@@ -604,7 +676,12 @@ impl Options {
                 tree_mib: 4_096,
                 keep_going: false,
                 burst: 4,
+                faults_most: 3,
+                fault_window_ms: None,
+                fault_nodes: 1,
             },
+            faults: Vec::new(),
+            fault_kinds: Vec::new(),
         }
     }
 
@@ -697,6 +774,28 @@ impl Options {
                 "--tree-mib" => options.explore.tree_mib = number(arg, args.next())?,
                 "--burst" => options.explore.burst = number(arg, args.next())?,
                 "--keep-going" => options.explore.keep_going = true,
+                "--fault" => {
+                    let line = text(arg, args.next())?;
+                    let fault = Fault::parse(&line).map_err(|why| format!("--fault: {why}"))?;
+                    options.faults.push(fault);
+                }
+                "--faults" => {
+                    let path = text(arg, args.next())?;
+                    let lines = std::fs::read_to_string(&path)
+                        .map_err(|error| format!("reading `{path}` failed: {error}"))?;
+                    let schedule =
+                        faults::parse(&lines).map_err(|why| format!("`{path}`: {why}"))?;
+                    options.faults.extend(schedule);
+                }
+                "--fault-kinds" => {
+                    options.fault_kinds = Menu::kinds(&text(arg, args.next())?)
+                        .map_err(|why| format!("--fault-kinds: {why}"))?;
+                }
+                "--faults-most" => options.explore.faults_most = number(arg, args.next())?,
+                "--fault-window-ms" => {
+                    options.explore.fault_window_ms = Some(number(arg, args.next())?);
+                }
+                "--fault-nodes" => options.explore.fault_nodes = number(arg, args.next())?,
                 "--search" => {
                     options.explore.search = match text(arg, args.next())?.as_str() {
                         "seeds" => Search::Seeds,
@@ -751,7 +850,109 @@ impl Options {
         }
         options.check_events()?;
         options.check_devices()?;
+        options.check_faults()?;
         Ok(options)
+    }
+
+    /// Whether a power cut can happen in a run: one that was planted, or one that a
+    /// campaign can draw.
+    fn has_power_cuts(&self) -> bool {
+        self.faults.iter().any(|fault| matches!(fault.what, What::PowerCut { .. }))
+            || self.fault_kinds.contains(&FaultKind::PowerCut)
+    }
+
+    /// Whether a fault of a run can be an order to the guest's agent: to kill a node, to
+    /// pause one, to take memory from one.
+    fn has_orders(&self) -> bool {
+        self.faults.iter().any(|fault| fault.what.is_an_order())
+            || self.fault_kinds.iter().any(|kind| kind.is_an_order())
+    }
+
+    /// What a campaign draws each run's schedule from, when it draws any.
+    fn menu(&self) -> Option<Menu> {
+        if self.fault_kinds.is_empty() {
+            return None;
+        }
+        let asked = self.explore;
+        Some(Menu {
+            kinds: self.fault_kinds.clone(),
+            most: asked.faults_most,
+            window_ns: asked.fault_window_ms.unwrap_or(asked.budget_ms).saturating_mul(1_000_000),
+            ports: usize::try_from(self.cards).unwrap_or(usize::MAX),
+            disks: self.disks.len(),
+            nodes: usize::try_from(asked.fault_nodes).unwrap_or(usize::MAX),
+        })
+    }
+
+    /// Refuses the faults that cannot happen to the machine the options describe.
+    fn check_faults(&self) -> Result<(), String> {
+        if self.leaks.fault_time && self.faults.is_empty() {
+            return Err("--leak fault-host-time begins the faults of --fault and --faults \
+                        late, and none was given"
+                .to_owned());
+        }
+        if self.faults.is_empty() && self.fault_kinds.is_empty() {
+            return Ok(());
+        }
+        if self.kernel.is_none() && self.guest.is_some() {
+            return Err("--fault, --faults and --fault-kinds break the machine of a kernel: \
+                        a flat guest has no disk, no network and no agent"
+                .to_owned());
+        }
+        let disks = self.disks.len();
+        for fault in &self.faults {
+            match fault.what {
+                What::Net { .. } if self.cards == 0 => {
+                    return Err(format!(
+                        "`{fault}` is a fault of the network, and no --net was given"
+                    ));
+                }
+                What::Disk { disk, .. } if disk >= disks => {
+                    return Err(format!(
+                        "`{fault}` is a fault of disk {disk}, and the machine has {disks} \
+                         disk(s): give --disk"
+                    ));
+                }
+                What::Disk { fault: DiskFault::Slow { times: 0 }, .. } => {
+                    return Err(format!("`{fault}`: a disk cannot be 0 times as slow"));
+                }
+                _ => {}
+            }
+        }
+        for kind in &self.fault_kinds {
+            let name = kind.name();
+            if name.starts_with("net-") && self.cards == 0 {
+                return Err(format!(
+                    "--fault-kinds has `{name}`, a fault of the network, and no --net was given"
+                ));
+            }
+            if name.starts_with("disk-") && disks == 0 {
+                return Err(format!(
+                    "--fault-kinds has `{name}`, a fault of a disk, and no --disk was given"
+                ));
+            }
+        }
+        if self.explore.faults_most == 0 || self.explore.fault_nodes == 0 {
+            return Err("--faults-most and --fault-nodes need at least 1".to_owned());
+        }
+        if self.explore.fault_window_ms == Some(0) {
+            return Err("--fault-window-ms needs at least 1".to_owned());
+        }
+        if self.has_power_cuts() {
+            if self.leaks.host_time {
+                return Err("after a power cut the machine is the one from before its first \
+                            instruction, with the clock of the run, and --leak host-time \
+                            puts the host's clock in it: the two do not go together"
+                    .to_owned());
+            }
+            if self.dirty_every_ms.is_some() {
+                return Err("a machine that can lose its power keeps note of the pages its \
+                            guest writes to, to put them back, and --dirty-every-ms counts \
+                            the same notes: the two do not go together"
+                    .to_owned());
+            }
+        }
+        Ok(())
     }
 
     /// How many virtio devices the options ask for.
@@ -910,6 +1111,22 @@ impl Options {
             options.cards = optional("cards")?.unwrap_or(0);
             options.entropy = record.get("entropy") == Some("yes");
             options.device_seed = optional("device seed")?;
+            // Records from before milestone M9 have none of these: nothing was broken
+            // on purpose.
+            for line in record.get("faults").unwrap_or_default().split("; ") {
+                if !line.is_empty() {
+                    let fault =
+                        Fault::parse(line).map_err(|why| format!("the record's faults: {why}"))?;
+                    options.faults.push(fault);
+                }
+            }
+            if let Some(kinds) = record.get("fault kinds").filter(|kinds| !kinds.is_empty()) {
+                options.fault_kinds = Menu::kinds(kinds)
+                    .map_err(|why| format!("the record's kinds of fault: {why}"))?;
+                options.explore.faults_most = record.number("faults most")?;
+                options.explore.fault_window_ms = Some(record.number("fault window ms")?);
+                options.explore.fault_nodes = record.number("fault nodes")?;
+            }
         } else {
             options.guest = Some(record.need("guest")?.to_owned());
             options.long = record.flag("long mode")?;
@@ -923,6 +1140,7 @@ impl Options {
         options.checkpoint_every = record.number("checkpoint every")?;
         options.check_events()?;
         options.check_devices()?;
+        options.check_faults()?;
         Ok((options, kind))
     }
 
@@ -1000,7 +1218,12 @@ impl Options {
     fn kernel_cmdline(&self) -> String {
         let mut cmdline = self.cmdline.clone();
         let devices = usize::try_from(self.device_count()).unwrap_or(usize::MAX);
-        let words = [self.append.clone(), Some(detvm_devices::virtio::kernel_words(devices))];
+        // The agent asks the monitor for orders only when it is told that some may come:
+        // asking takes the guest's time, and a run without such faults is to be the run
+        // it was before there were any.
+        let orders = self.has_orders().then(|| ORDERS_WORD.to_owned());
+        let words =
+            [self.append.clone(), orders, Some(detvm_devices::virtio::kernel_words(devices))];
         for words in words.into_iter().flatten().filter(|words| !words.is_empty()) {
             cmdline.push(' ');
             cmdline.push_str(&words);
@@ -1055,6 +1278,7 @@ impl Options {
             disks: self.disks.iter().map(|given| Self::disk(given)).collect::<Result<_, _>>()?,
             cards: usize::try_from(self.cards).map_err(|_| "--net is too large".to_owned())?,
             entropy: self.entropy,
+            faults: self.faults.clone(),
         })
     }
 
@@ -1114,6 +1338,10 @@ struct Leaks {
     snapshot: Option<SnapshotLeak>,
     /// A campaign takes the results of a generation in the order they arrive.
     arrival_order: bool,
+    /// A campaign's machine keeps its timer chip from the run it did before.
+    stale_machine: bool,
+    /// A planted fault begins later than its time, by a number read from the host's clock.
+    fault_time: bool,
 }
 
 /// A piece of state that a restore leaves out on purpose: for `rewind`.
@@ -1152,6 +1380,8 @@ impl Leaks {
         names.extend(self.net_thread.then_some("net-thread"));
         names.extend(self.snapshot.map(SnapshotLeak::name));
         names.extend(self.arrival_order.then_some("arrival-order"));
+        names.extend(self.stale_machine.then_some("stale-machine"));
+        names.extend(self.fault_time.then_some("fault-host-time"));
         if names.is_empty() { "none".to_owned() } else { names.join(" ") }
     }
 
@@ -1165,6 +1395,8 @@ impl Leaks {
             "disk-host-time" => self.disk_time = true,
             "net-thread" => self.net_thread = true,
             "arrival-order" => self.arrival_order = true,
+            "stale-machine" => self.stale_machine = true,
+            "fault-host-time" => self.fault_time = true,
             _ if SnapshotLeak::ALL.iter().any(|leak| leak.name() == name) => {
                 let leak = SnapshotLeak::ALL.into_iter().find(|leak| leak.name() == name);
                 if self.snapshot.is_some_and(|planted| Some(planted) != leak) {
@@ -1179,8 +1411,8 @@ impl Leaks {
                     format!(
                         "--leak takes `rdrand`, `host-cpuid`, `host-tsc`, `host-time`, \
                          `host-work`, `no-step`, `disk-host-time`, `net-thread`, \
-                         `snapshot-timer`, `snapshot-registers`, `snapshot-device-pages` or \
-                         `arrival-order`, got `{name}`"
+                         `snapshot-timer`, `snapshot-registers`, `snapshot-device-pages`, \
+                         `arrival-order`, `stale-machine` or `fault-host-time`, got `{name}`"
                     )
                 })?;
                 if self.cpu.is_some_and(|planted| planted != leak) {
@@ -1266,6 +1498,8 @@ enum Guest {
         cards: usize,
         /// Whether there is an entropy device.
         entropy: bool,
+        /// The faults planted in the machine before its first instruction.
+        faults: Vec<Fault>,
     },
 }
 
@@ -1297,6 +1531,19 @@ impl DiskSource {
 }
 
 impl Guest {
+    /// The faults planted in the machine.
+    fn faults(&self) -> &[Fault] {
+        match self {
+            Self::Flat { .. } => &[],
+            Self::Linux { faults, .. } => faults,
+        }
+    }
+
+    /// Whether one of the planted faults is a power cut.
+    fn has_power_cut(&self) -> bool {
+        self.faults().iter().any(|fault| matches!(fault.what, What::PowerCut { .. }))
+    }
+
     fn default_max_exits(&self) -> u64 {
         match self {
             Self::Flat { .. } => FLAT_MAX_EXITS,
@@ -1676,6 +1923,18 @@ fn machine_lines(options: &Options, guest: &Guest, kind: Kind) -> saved::Header 
             record.set("cards", cards.to_string());
             record.set("entropy", yes_no(*entropy));
             record.set("device seed", or_none(options.device_seed));
+            // What was broken on purpose is part of what was run. A record of a run
+            // with nothing broken has no such line, as before there were faults.
+            if !options.faults.is_empty() {
+                let lines: Vec<String> = options.faults.iter().map(Fault::to_string).collect();
+                record.set("faults", lines.join("; "));
+            }
+            if let Some(menu) = options.menu() {
+                record.set("fault kinds", menu.kinds_text());
+                record.set("faults most", menu.most.to_string());
+                record.set("fault window ms", (menu.window_ns / 1_000_000).to_string());
+                record.set("fault nodes", menu.nodes.to_string());
+            }
         }
     }
     record.set("seed", options.seed.to_string());
@@ -2371,10 +2630,12 @@ mod on_kvm {
 
     use std::time::{Duration, Instant};
 
+    use detvm_core::faults::What;
     use detvm_core::guest::Mode;
     use detvm_core::twin::PartHash;
     use detvm_core::{
-        Board, Clock, Exit, Recording, Seed, StatePart, Vcpu as _, VirtualClock, msr,
+        Board, Clock, ClockOrder, Exit, Fault, Recording, Seed, StatePart, Vcpu as _, VirtualClock,
+        msr,
     };
     use detvm_devices::PcBoard;
     use detvm_kvm::{
@@ -2444,6 +2705,13 @@ mod on_kvm {
                 Self::Leaky(clock) => clock.wait_until(deadline_ns),
             }
         }
+
+        fn obey(&mut self, order: ClockOrder) {
+            match self {
+                Self::Virtual(clock) => clock.obey(order),
+                Self::Leaky(clock) => clock.obey(order),
+            }
+        }
     }
 
     /// Whether the note about this host's CPU has been printed. Once is enough, however
@@ -2511,7 +2779,17 @@ mod on_kvm {
                 note_second_tries(&machine.vcpu);
                 (record, work_counter, stop_numbers(&machine.vcpu), None)
             }
-            Guest::Linux { kernel, initrd, cmdline, ram_len, rng_seed, disks, cards, entropy } => {
+            Guest::Linux {
+                kernel,
+                initrd,
+                cmdline,
+                ram_len,
+                rng_seed,
+                disks,
+                cards,
+                entropy,
+                faults,
+            } => {
                 let boot = LinuxBoot {
                     kernel,
                     initrd: initrd.as_deref(),
@@ -2525,7 +2803,8 @@ mod on_kvm {
                 let _guard = guard(&machine, mode)?;
                 let work_counter = describe(&machine);
                 let wanted = devices_of(mode, disks, *cards, *entropy);
-                let (record, devices) = boot_linux(&mut machine, wanted, how, mode, &mut clock)?;
+                let (record, devices) =
+                    boot_linux(&mut machine, wanted, faults, how, mode, &mut clock)?;
                 note_second_tries(&machine.vcpu);
                 (record, work_counter, stop_numbers(&machine.vcpu), Some(devices))
             }
@@ -2587,7 +2866,17 @@ mod on_kvm {
             Guest::Flat { image, mode: cpu_mode, .. } => {
                 (detvm_kvm::flat_machine(image, *cpu_mode, setup)?, PcBoard::new())
             }
-            Guest::Linux { kernel, initrd, cmdline, ram_len, rng_seed, disks, cards, entropy } => {
+            Guest::Linux {
+                kernel,
+                initrd,
+                cmdline,
+                ram_len,
+                rng_seed,
+                disks,
+                cards,
+                entropy,
+                faults,
+            } => {
                 let boot = LinuxBoot {
                     kernel,
                     initrd: initrd.as_deref(),
@@ -2598,7 +2887,8 @@ mod on_kvm {
                 };
                 let machine = detvm_kvm::linux_machine(&boot)?;
                 let wanted = devices_of(mode, disks, *cards, *entropy);
-                let board = PcBoard::with_devices(machine.vcpu.vm().shared_ram(), wanted);
+                let mut board = PcBoard::with_devices(machine.vcpu.vm().shared_ram(), wanted);
+                board.plant(&planted(faults, mode));
                 (machine, board)
             }
         };
@@ -2610,6 +2900,19 @@ mod on_kvm {
             board.plant_packet_relay(Box::new(devices::leaks::ThreadRelay::start()));
         }
         Ok((machine, board))
+    }
+
+    /// The faults as they are planted in a run of this mode: at their times, unless the
+    /// leak is planted that begins each one when the host's clock says.
+    fn planted(faults: &[Fault], mode: RunMode) -> Vec<Fault> {
+        let mut faults = faults.to_vec();
+        if mode.leaks.fault_time {
+            let mut delay = devices::leaks::host_fault_delay();
+            for fault in &mut faults {
+                fault.at_ns = fault.at_ns.saturating_add(delay());
+            }
+        }
+        faults
     }
 
     /// Says so when instructions of the guest's needed a second try, which only the quirk
@@ -2857,11 +3160,14 @@ mod on_kvm {
     fn boot_linux(
         machine: &mut Machine,
         wanted: detvm_devices::Devices,
+        faults: &[Fault],
         how: Recording,
         mode: RunMode,
         clock: &mut RunClock,
     ) -> Result<(detvm_core::RunRecord, devices::Report), Error> {
         let mut board = PcBoard::with_devices(machine.vcpu.vm().shared_ram(), wanted);
+        board.plant(&planted(faults, mode));
+        let power_cuts = faults.iter().any(|fault| matches!(fault.what, What::PowerCut { .. }));
         if mode.leaks.disk_time {
             board.plant_disk_delay(Box::new(devices::leaks::host_disk_delay()));
         }
@@ -2886,28 +3192,39 @@ mod on_kvm {
         // The guest runs in bursts. Between two bursts it is stopped, which is where the
         // console is copied out, and later where snapshots and commands will go.
         let mut printed = 0;
-        let record =
-            detvm_core::record(&mut machine.vcpu, &mut board, clock, how, |board: &PcBoard| {
-                if mode.live {
-                    // A console that cannot be written to is no reason to stop the guest.
-                    let _ = write_stdout(&board.console()[printed..]);
-                    printed = board.console().len();
+        let after_burst = |board: &PcBoard| {
+            if mode.live {
+                // A console that cannot be written to is no reason to stop the guest.
+                let _ = write_stdout(&board.console()[printed..]);
+                printed = board.console().len();
+            }
+            if let Some((log, every_ns)) = &dirty_log
+                && board.now_ns() >= counted_at_ns + every_ns
+            {
+                match log.count() {
+                    Ok(pages) => dirty.push(devices::DirtySample {
+                        span_ns: board.now_ns() - counted_at_ns,
+                        by_guest: pages.by_guest,
+                        by_monitor: pages.by_monitor,
+                        either: pages.either,
+                    }),
+                    Err(error) => dirty_error = Some(error),
                 }
-                if let Some((log, every_ns)) = &dirty_log
-                    && board.now_ns() >= counted_at_ns + every_ns
-                {
-                    match log.count() {
-                        Ok(pages) => dirty.push(devices::DirtySample {
-                            span_ns: board.now_ns() - counted_at_ns,
-                            by_guest: pages.by_guest,
-                            by_monitor: pages.by_monitor,
-                            either: pages.either,
-                        }),
-                        Err(error) => dirty_error = Some(error),
-                    }
-                    counted_at_ns = board.now_ns();
-                }
-            })?;
+                counted_at_ns = board.now_ns();
+            }
+        };
+        let record = match clock {
+            // A machine that can lose its power is saved before its first instruction,
+            // and comes back to that with what its disks kept.
+            RunClock::Virtual(clock) if power_cuts => detvm_snap::record_through_power_cuts(
+                &mut machine.vcpu,
+                &mut board,
+                clock,
+                how,
+                after_burst,
+            )?,
+            clock => detvm_core::record(&mut machine.vcpu, &mut board, clock, how, after_burst)?,
+        };
         if let Some(error) = dirty_error {
             return Err(error);
         }
@@ -3052,20 +3369,24 @@ fn run_guest(guest: &Guest, mode: RunMode) -> Result<Ran, String> {
                 guest::LOAD_ADDR_64
             )
         }
-        Guest::Linux { kernel, initrd, cmdline, ram_len, rng_seed, disks, cards, entropy } => {
+        Guest::Linux {
+            kernel, initrd, cmdline, ram_len, rng_seed, disks, cards, entropy, ..
+        } => {
             // Every disk is looked at, as it would be for a run.
             let disk_bytes: u64 =
                 disks.iter().filter_map(|disk| disk.disk().ok()).map(|disk| disk.len()).sum();
             format!(
                 "a kernel of {} bytes with {} MiB of memory, an initramfs of {} bytes, {}, {} \
-                 disk(s) of {disk_bytes} bytes in all, {cards} network card(s), {}, and the \
-                 command line `{cmdline}`",
+                 disk(s) of {disk_bytes} bytes in all, {cards} network card(s), {}, {} \
+                 fault(s) to plant{}, and the command line `{cmdline}`",
                 kernel.len(),
                 ram_len >> 20,
                 initrd.as_ref().map_or(0, Vec::len),
                 if rng_seed.is_some() { "a random-number seed" } else { "no random-number seed" },
                 disks.len(),
                 if *entropy { "an entropy device" } else { "no entropy device" },
+                guest.faults().len(),
+                if guest.has_power_cut() { ", a power cut among them" } else { "" },
             )
         }
     };

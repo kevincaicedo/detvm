@@ -1,12 +1,13 @@
 #!/bin/sh
 # Builds the initramfs of the guest that runs a test on several nodes: the agent as the
 # first program, the channel to the monitor, the Redis server and its client, a small
-# program that tries io_uring, a program with a bug planted in it (milestone M8), busybox,
-# and the plans of the tests.
+# program that tries io_uring, a program with a bug planted in it (milestone M8), the toy
+# servers and the probes of milestone M9, busybox, and the plans of the tests.
 #
 #   guest/redis/initramfs.sh
 #
-# Writes guest/out/redis.cpio. Needs the Rust toolchain of this repository, and three files
+# Writes guest/out/redis.cpio, and guest/out/infinity.cpio when guest/infinity/build.sh has
+# left a server of InfinityDB in guest/out. Needs the Rust toolchain of this repository, and three files
 # that other scripts make once, with Docker: guest/out/dst.ko (guest/kernel/build.sh),
 # guest/out/redis-server (guest/redis/build.sh), and for the runs themselves
 # guest/out/disk.img (guest/disk/build.sh).
@@ -40,7 +41,8 @@ fi
 
 guest_target="x86_64-unknown-linux-musl"
 (cd "$repo" && cargo build --quiet --profile guest --locked --target "$guest_target" \
-    -p detvm-guest-agent -p detvm-guest-workload -p detvm-guest-uring -p detvm-guest-planted)
+    -p detvm-guest-agent -p detvm-guest-workload -p detvm-guest-uring -p detvm-guest-planted \
+    -p detvm-guest-faulty)
 built="$repo/target/$guest_target/guest"
 
 rm -rf "$root"
@@ -50,17 +52,34 @@ cp "$built/agent" "$root/init"
 cp "$built/workload" "$root/bin/workload"
 cp "$built/uring" "$root/bin/uring"
 cp "$built/planted" "$root/bin/planted"
+cp "$built/faulty" "$root/bin/faulty"
 cp "$out/redis-server" "$root/bin/redis-server"
 cp "$out/dst.ko" "$root/lib/dst.ko"
 cp "$here/etc/redis.conf" "$root/etc/redis.conf"
-cp "$here"/etc/*.plan "$here/etc/file.sh" "$repo"/guest/planted/etc/*.plan "$root/etc/detvm/"
+cp "$here"/etc/*.plan "$here/etc/file.sh" "$repo"/guest/planted/etc/*.plan \
+    "$repo"/guest/faulty/etc/*.plan "$repo"/guest/faulty/etc/*.sh "$root/etc/detvm/"
 chmod 755 "$root/init" "$root/bin/busybox" "$root/bin/workload" "$root/bin/uring" \
-    "$root/bin/planted" "$root/bin/redis-server"
+    "$root/bin/planted" "$root/bin/faulty" "$root/bin/redis-server"
 chmod 644 "$root/lib/dst.ko" "$root/etc/redis.conf" "$root"/etc/detvm/*
 
 sh "$repo/scripts/mkcpio.sh" "$root" > "$out/redis.cpio"
+
+# A second archive, with a database that is not this repository's. guest/infinity/build.sh
+# leaves InfinityDB's server in guest/out/infinityd. When it is there, the same files and
+# that server and its plan go into guest/out/infinity.cpio. redis.cpio does not change.
+if [ -f "$out/infinityd" ]; then
+    cp "$out/infinityd" "$root/bin/infinityd"
+    cp "$repo"/guest/infinity/etc/*.plan "$root/etc/detvm/"
+    chmod 755 "$root/bin/infinityd"
+    chmod 644 "$root"/etc/detvm/*.plan
+    sh "$repo/scripts/mkcpio.sh" "$root" > "$out/infinity.cpio"
+fi
 rm -rf "$root"
 echo "guest initramfs: the agent has sha256 $(sha256 "$built/agent")"
 echo "guest initramfs: the workload has sha256 $(sha256 "$built/workload")"
 echo "guest initramfs: the planted bug has sha256 $(sha256 "$built/planted")"
+echo "guest initramfs: the faulty programs have sha256 $(sha256 "$built/faulty")"
 echo "guest initramfs: $out/redis.cpio ($(wc -c < "$out/redis.cpio" | tr -d ' ') bytes, sha256 $(sha256 "$out/redis.cpio"))"
+if [ -f "$out/infinity.cpio" ] && [ -f "$out/infinityd" ]; then
+    echo "guest initramfs: $out/infinity.cpio ($(wc -c < "$out/infinity.cpio" | tr -d ' ') bytes, sha256 $(sha256 "$out/infinity.cpio"))"
+fi

@@ -1,0 +1,6 @@
+# A node that holds memory, for the monitor to put a limit on (milestone M9), and a test
+# that only waits. Under a limit below what the node holds, the kernel ends the node.
+# guest/agent reads this: see its plan.rs.
+
+node  hog   10.0.0.1  /bin/faulty hog --mib {mib:24}
+test  wait  10.0.0.2  /bin/sleep {seconds:0.5}
